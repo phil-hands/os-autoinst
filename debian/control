@@ -1,0 +1,35 @@
+Source: os-autoinst
+Section: devel
+Priority: optional
+Maintainer: Hideki Yamane <henrich@debian.org>
+Build-Depends: debhelper (>= 9), dh-autoreconf, pkg-config,
+               libtheora-dev,
+               libpng12-dev,
+               libopencv-dev,
+               libjson-perl,
+               tesseract-ocr,
+Standards-Version: 3.9.6
+Homepage: https://os-autoinst.github.io/openQA/
+Vcs-Git: git://anonscm.debian.org/collab-maint/os-autoinst.git
+Vcs-Browser: http://anonscm.debian.org/?p=collab-maint/os-autoinst.git;a=summary
+
+Package: os-autoinst
+Architecture: any
+Depends: ${shlibs:Depends}, ${misc:Depends},
+         qemu-kvm, ffmpeg2theora, optipng,
+         libmojolicious-perl, libcrypt-des-perl, libyaml-perl,
+         libdata-dump-perl, libclass-accessor-perl, libcarp-always-perl,
+         git, gocr, sox,
+Enhances: openqa
+Recommends: vinagre, multimon, eatmydata
+Description: automated testing of Operating Systems
+ The OS-autoinst project aims at providing a means to run fully automated
+ tests. Especially to run tests of basic and low-level operating system
+ components such as bootloader, kernel, installer and upgrade, which can not
+ easily and safely be tested with other automated testing frameworks.
+ However, it can just as well be used to test firefox and openoffice operation
+ on top of a newly installed OS.
+ .
+ os-autoinst can be executed alone, but is currently designed to be executed
+ together with openQA, the web user interface that allows to run more than
+ one os-autoinst instance at the same time.

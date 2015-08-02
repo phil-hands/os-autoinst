@@ -1,0 +1,5 @@
+os-autoinst (4.1-1) unstable; urgency=low
+
+  * Initial release (Closes: #690244)
+
+ -- Hideki Yamane <henrich@debian.org>  Fri, 22 May 2015 23:57:35 +0900
