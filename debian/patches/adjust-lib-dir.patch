@@ -3,16 +3,3 @@ adjust libdir location.
 on Debian amd64, libdir is /usr/lib/x86_64-linux-gnu, so adjust libdir
 location as workaround.
 
-Index: os-autoinst-4.1/cv.pm
-===================================================================
---- os-autoinst-4.1.orig/cv.pm
-+++ os-autoinst-4.1/cv.pm
-@@ -12,7 +12,7 @@ sub init() {
-     use Config;
-     my $vendorlib = $Config{installvendorlib};
-     my $libdir    = dirname(__FILE__);
--    return if ( $libdir eq "/usr/lib/os-autoinst" );
-+    return if ( $libdir eq "/usr/lib/os-autoinst" || $libdir eq "/usr/lib/x86_64-linux-gnu/os-autoinst" );
-     my @s = stat("$libdir/ppmclibs/blib/lib/tinycv.pm");
-     unless ( @s && -e "$libdir/ppmclibs/tinycv.pm" && $s[7] == ( stat(_) )[7] ) {
-         $| = 1;

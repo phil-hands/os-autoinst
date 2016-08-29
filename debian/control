@@ -2,16 +2,18 @@ Source: os-autoinst
 Section: devel
 Priority: optional
 Maintainer: Hideki Yamane <henrich@debian.org>
-Build-Depends: debhelper (>= 9), dh-autoreconf, pkg-config,
+Build-Depends: debhelper (>= 9.20160403), pkg-config,
                libtheora-dev,
-               libpng12-dev,
+               libpng-dev,
                libopencv-dev,
                libjson-perl,
                tesseract-ocr,
-Standards-Version: 3.9.6
+               libfftw3-dev,
+               libsndfile1-dev,
+Standards-Version: 3.9.8
 Homepage: https://os-autoinst.github.io/openQA/
-Vcs-Git: git://anonscm.debian.org/collab-maint/os-autoinst.git
-Vcs-Browser: http://anonscm.debian.org/?p=collab-maint/os-autoinst.git;a=summary
+Vcs-Git: https://anonscm.debian.org/git/collab-maint/os-autoinst.git
+Vcs-Browser: https://anonscm.debian.org/?p=collab-maint/os-autoinst.git;a=summary
 
 Package: os-autoinst
 Architecture: any
