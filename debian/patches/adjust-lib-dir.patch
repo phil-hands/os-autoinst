@@ -1,5 +1,0 @@
-adjust libdir location.
-
-on Debian amd64, libdir is /usr/lib/x86_64-linux-gnu, so adjust libdir
-location as workaround.
-
