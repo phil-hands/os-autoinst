@@ -1,20 +1,60 @@
+# Copyright © 2009-2013 Bernhard M. Wiedemann
+# Copyright © 2012-2015 SUSE LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, see <http://www.gnu.org/licenses/>.
+
 package distribution;
 use strict;
+use warnings;
 
 use testapi ();
 
 sub new() {
     my ($class) = @_;
 
-    my $self = bless {class => $class};
-    return $self, $class;
+    my $self = bless {}, $class;
+    $self->{consoles} = {};
+    return $self;
 }
 
-sub init() {
+sub init {
     # no cmds on default distri
 }
 
-sub x11_start_program($$$) {
+sub add_console {
+    my ($self, $testapi_console, $backend_console, $backend_args) = @_;
+
+    my %class_names = (
+        'tty-console' => 'ttyConsole',
+        'ssh-xterm'   => 'sshXtermVt',
+        'ssh-virtsh'  => 'sshVirtsh',
+        'vnc-base'    => 'vnc_base',
+        'local-Xvnc'  => 'localXvnc'
+    );
+    my $required_type = $class_names{$backend_console} || $backend_console;
+    my $location      = "consoles/$required_type.pm";
+    my $class         = "consoles::$required_type";
+
+    require $location;
+
+    my $ret = $class->new($testapi_console, $backend_args);
+    # now the backend knows which console the testapi means with $testapi_console ("bootloader", "vnc", ...)
+    $self->{consoles}->{$testapi_console} = $ret;
+    return $ret;
+}
+
+sub x11_start_program {
     my ($program, $timeout, $options) = @_;
     $timeout ||= 6;
     $options ||= {};
@@ -56,12 +96,10 @@ Wait for idle before  and after.
 
 =cut
 
-sub script_run($;$) {
+sub script_run {
 
     # start console application
     my ($self, $name, $wait) = @_;
-
-    testapi::wait_idle();
 
     testapi::type_string "$name\n";
     testapi::wait_idle($wait);
@@ -77,7 +115,7 @@ $wait_seconds
 
 =cut
 
-sub script_sudo($$) {
+sub script_sudo {
     my ($self, $prog, $wait) = @_;
 
     testapi::type_string "sudo $prog\n";

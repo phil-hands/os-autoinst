@@ -1,8 +1,22 @@
-#!/usr/bin/perl -w
+# Copyright © 2009-2013 Bernhard M. Wiedemann
+# Copyright © 2012-2015 SUSE LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, see <http://www.gnu.org/licenses/>.
 
 package backend::ipmi;
 use strict;
-use base ('backend::vnc_backend');
+use base ('backend::baseclass');
 use threads;
 use threads::shared;
 require File::Temp;
@@ -17,13 +31,15 @@ use JSON;
 require Carp;
 use Fcntl;
 use bmwqemu qw(fileContent diag save_vars diag);
-use backend::VNC;
+use testapi qw(get_required_var);
 use IPC::Run ();
+require IPC::System::Simple;
+use autodie qw(:all);
 
 sub new {
     my $class = shift;
-    my $self = bless({class => $class}, $class);
-    return $self;
+    get_required_var('WORKER_HOSTNAME');
+    return $class->SUPER::new;
 }
 
 use Time::HiRes qw(gettimeofday);
@@ -31,7 +47,7 @@ use Time::HiRes qw(gettimeofday);
 sub ipmi_cmdline {
     my ($self) = @_;
 
-    return ('ipmitool', '-H', $bmwqemu::vars{'IPMI_HOSTNAME'}, '-U', $bmwqemu::vars{'IPMI_USER'}, '-P', $bmwqemu::vars{'IPMI_PASSWORD'});
+    return ('ipmitool', '-H', $bmwqemu::vars{IPMI_HOSTNAME}, '-U', $bmwqemu::vars{IPMI_USER}, '-P', $bmwqemu::vars{IPMI_PASSWORD});
 }
 
 sub ipmitool {
@@ -46,7 +62,7 @@ sub ipmitool {
     chomp $stderr;
 
     die join(' ', @cmd) . ": $stderr" unless ($ret);
-    print "IPMI: $stdout\n";
+    bmwqemu::diag("IPMI: $stdout");
     return $stdout;
 }
 
@@ -55,42 +71,43 @@ sub restart_host {
 
     $self->ipmitool("chassis power off");
     while (1) {
-        my $ret = $self->ipmitool("chassis power status");
-        last if $ret =~ m/is off/;
-        $self->ipmitool("chassis power off");
+        my $stdout = $self->ipmitool('chassis power status');
+        last if $stdout =~ m/is off/;
+        $self->ipmitool('chassis power off');
         sleep(2);
     }
 
     $self->ipmitool("chassis power on");
     while (1) {
-        my $ret = $self->ipmitool("chassis power status");
+        my $ret = $self->ipmitool('chassis power status');
         last if $ret =~ m/is on/;
-        $self->ipmitool("chassis power on");
+        $self->ipmitool('chassis power on');
         sleep(2);
-    }
-}
-
-sub init_charmap {
-    my ($self) = @_;
-
-    $self->SUPER::init_charmap();
-    for my $c ("A" .. "Z") {
-        $self->{charmap}->{$c} = "shift-\L$c";
     }
 }
 
 sub relogin_vnc {
     my ($self) = @_;
 
-    $self->connect_vnc(
+    if ($self->{vnc}) {
+        close($self->{vnc}->socket);
+        sleep(1);
+    }
+
+    my $vnc = $testapi::distri->add_console(
+        'sut',
+        'vnc-base',
         {
-            hostname => $bmwqemu::vars{'IPMI_HOSTNAME'},
+            hostname => $bmwqemu::vars{IPMI_HOSTNAME},
             port     => 5900,
-            username => $bmwqemu::vars{'IPMI_USER'},
-            password => $bmwqemu::vars{'IPMI_PASSWORD'},
-            ikvm     => 1,
+            username => $bmwqemu::vars{IPMI_USER},
+            password => $bmwqemu::vars{IPMI_PASSWORD},
+            ikvm     => 1
         });
-    1;
+    $vnc->backend($self);
+    $self->select_console({testapi_console => 'sut'});
+
+    return 1;
 }
 
 sub do_start_vm() {
@@ -104,60 +121,50 @@ sub do_start_vm() {
     return {};
 }
 
-sub do_stop_vm() {
+sub do_stop_vm {
     my ($self) = @_;
 
     $self->ipmitool("chassis power off");
     $self->stop_serial_grab();
-}
-
-sub do_savevm($) {
-    my ($self, $args) = @_;
-    print "do_savevm ignored\n";
     return {};
 }
 
-sub do_loadvm($) {
-    my ($self, $args) = @_;
-    die "if you need loadvm, you're screwed with IPMI";
-}
-
-sub do_upload_image($) {
+sub status {
     my ($self) = @_;
-    print "do_upload_image ignored\n";
+    print "status ignored\n";
+    return;
 }
-
 
 # serial grab
 
-sub start_serial_grab() {
-    my $self = shift;
-    my $pid  = fork();
-    if ($pid == 0) {
+sub start_serial_grab {
+    my ($self) = @_;
+
+    $self->{serialpid} = fork();
+    if ($self->{serialpid} == 0) {
         setpgrp 0, 0;
-        my @cmd = $self->ipmi_cmdline();
-        push(@cmd, ("-I", "lanplus", "sol", "activate"));
-        #unshift(@cmd, ("setsid", "-w"));
-        print join(" ", @cmd);
-        # FIXME use 'socat' for this?
-        open(my $serial, '>',  $bmwqemu::serialfile) || die "can't open $bmwqemu::serialfile";
-        open(STDOUT,     ">&", $serial)              || die "can't dup stdout: $!";
-        open(STDERR,     ">&", $serial)              || die "can't dup stderr: $!";
-        open(my $zero,   '<',  '/dev/zero');
-        open(STDIN,      ">&", $zero);
-        exec("script", "-efqc", "@cmd");
+        open(my $serial, '>',  $self->{serialfile});
+        open(STDOUT,     ">&", $serial);
+        open(STDERR,     ">&", $serial);
+        my @cmd = ('/usr/sbin/ipmiconsole', '-h', $bmwqemu::vars{IPMI_HOSTNAME}, '-u', $bmwqemu::vars{IPMI_USER}, '-p', $bmwqemu::vars{IPMI_PASSWORD});
+
+        # zypper in dumponlyconsole, check devel:openQA for a patched freeipmi version that doesn't grab the terminal
+        push(@cmd, '--dumponly');
+
+        # our supermicro boards need workarounds to get SOL ;(
+        push(@cmd, qw/-W nochecksumcheck/);
+
+        exec(@cmd);
         die "exec failed $!";
     }
-    else {
-        $self->{serialpid} = $pid;
-    }
+    return;
 }
 
-sub stop_serial_grab($) {
-    my $self = shift;
+sub stop_serial_grab {
+    my ($self) = @_;
     return unless $self->{serialpid};
     kill("-TERM", $self->{serialpid});
-    waitpid($self->{serialpid}, 0);
+    return waitpid($self->{serialpid}, 0);
 }
 
 # serial grab end

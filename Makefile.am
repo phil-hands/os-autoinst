@@ -1,44 +1,38 @@
 ACLOCAL_AMFLAGS = -I m4
-SUBDIRS = t
+SUBDIRS = t debugviewer snd2png
 
 doc_DATA = \
 	README.asciidoc \
 	INSTALL.asciidoc \
 	COPYING \
 	doc/basetest.html \
-	doc/bmwqemu.html \
-	doc/debian-install-workflow.txt \
-	doc/fedora-installation.txt
-
-packagestatedir = $(localstatedir)/lib/os-autoinst
-
-packagestate_DATA_FOLDERS = \
-	audio
+	doc/testapi.html 
 
 backendexecdir = $(pkglibexecdir)/backend
 backendexec_SCRIPTS = \
 	backend/baseclass.pm \
+	backend/console_proxy.pm \
 	backend/driver.pm \
 	backend/ipmi.pm \
-	backend/kvm2usb.pm \
 	backend/qemu.pm \
 	backend/s390x.pm \
-	backend/console_proxy.pm \
-	backend/VNC.pm \
-	backend/vbox.pm \
-	backend/vnc_backend.pm
+	backend/svirt.pm
 
-backendexecs390xdir = $(pkglibexecdir)/backend/s390x
-backendexecs390x_SCRIPTS = \
-	backend/s390x/s3270.pm \
-	backend/s390x/vars.json.py
-
-backendhelpexecdir = $(pkglibexecdir)/backend/helper
-backendhelpexec_SCRIPTS = \
-	backend/helper/scancodes.pm
+consolesexecdir = $(pkglibexecdir)/consoles
+consolesexec_SCRIPTS = \
+	consoles/console.pm \
+	consoles/localXvnc.pm \
+	consoles/remoteVnc.pm \
+	consoles/remoteWindow.pm \
+	consoles/s3270.pm \
+	consoles/sshX3270.pm \
+	consoles/sshVirtsh.pm \
+	consoles/sshXtermVt.pm \
+	consoles/ttyConsole.pm \
+	consoles/vnc_base.pm \
+	consoles/VNC.pm
 
 pkglibexec_SCRIPTS = \
-	autoinstallstep.pm \
 	autotest.pm \
 	basetest.pm \
 	bmwqemu.pm \
@@ -47,7 +41,6 @@ pkglibexec_SCRIPTS = \
 	lockapi.pm \
 	commands.pm \
 	distribution.pm \
-	httpnotifyconf.pm \
 	ocr.pm \
 	cv.pm \
 	needle.pm \
@@ -57,7 +50,8 @@ pkglibexec_SCRIPTS = \
 bin_SCRIPTS = isotovideo
 
 install-exec-hook:
-	sed -i -e "s,\$$installprefix = undef;,\$$installprefix = '$(pkglibexecdir)';," $(DESTDIR)$(bindir)/isotovideo
+	sed -i -e "s,\$$installprefix = undef;,\$$installprefix = '$(pkglibexecdir)';," $(DESTDIR)$(bindir)/isotovideo && \
+	sed -i -e "s,\$$sysdir = undef;,\$$sysdir = '$(pkglibexecdir)';," $(DESTDIR)$(pkglibexecdir)/cv.pm
 
 pkglibexec_FOLDERS = \
 	distri \
@@ -86,7 +80,7 @@ CLEANFILES = \
 	$(ppmcexec_SCRIPTS) \
 	ppmclibs/tinycv_wrap.cxx \
 	doc/basetest.html \
-	doc/bmwqemu.html
+	doc/testapi.html 
 
 PERL_MODULE = ppmclibs/blib/arch/auto/tinycv/tinycv.so
 
@@ -142,6 +136,10 @@ dist-hook:
 	rm -rf `find $(distdir) -name .gitignore`
 
 distclean-local: clean-local
+
+check-local:
+	$(srcdir)/tools/tidy --check
+	PERL5LIB=tools/lib/perlcritic:$$PERL5LIB perlcritic --gentle --include Perl::Critic::Policy::HashKeyQuote $(srcdir)
 
 clean-local:
 	@if test -e ppmclibs/Makefile; then $(MAKE) -C ppmclibs distclean; fi

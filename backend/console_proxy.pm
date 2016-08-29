@@ -1,3 +1,19 @@
+# Copyright © 2009-2013 Bernhard M. Wiedemann
+# Copyright © 2012-2015 SUSE LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, see <http://www.gnu.org/licenses/>.
+
 # This is the direct companion to backend::proxy_console_call()
 #
 # "console_proxy" is a proxy object for calls to specific terminal functions
@@ -6,8 +22,9 @@
 
 package backend::console_proxy;
 use Data::Dumper qw(Dumper);
+use strict;
 
-sub new() {
+sub new {
     my ($class, $console) = @_;
 
     my $self = bless({class => $class, console => $console}, $class);
@@ -24,7 +41,8 @@ sub AUTOLOAD {
     $function =~ s,.*::,,;
 
     #<<< perltidy, this _is_ tidy...
-    no strict 'refs';  # allow symbolic references
+    # allow symbolic references
+    no strict 'refs'; ## no critic
     *$AUTOLOAD = sub {
 	my $self = shift;
 	my $args = \@_;

@@ -21,6 +21,8 @@ use warnings;
 
 use FindBin;
 use File::Find;
+require IPC::System::Simple;
+use autodie qw(:all);
 
 use constant {
     BACKEND_DIR => "$FindBin::Bin/../backend",
@@ -28,12 +30,12 @@ use constant {
 };
 use constant VARS_DOC => DOC_DIR . '/backend_vars.asciidoc';
 
-# array of ignored "backends". Write in upper case for successful match
-my @backend_blacklist = qw/BASECLASS/;
+# array of ignored "backends"
+my @backend_blacklist = qw//;
 # blacklist of vars per backend. These vars will be ignored during vars exploration
 my %var_blacklist = (QEMU => ['WORKER_ID', 'WORKER_INSTANCE']);
 # in case we want to present backend under different name, place it here
-my %backend_renames = ();
+my %backend_renames = (BASECLASS => 'Common');
 
 my %documented_vars = ();
 my %found_vars;
@@ -43,7 +45,7 @@ my $ignore_errors = 1;
 
 my $table_header = 'Variable;Values allowed;Default value;Explanation';
 
-sub say($) {
+sub say {
     my ($text) = @_;
     print STDERR "$text\n";
 }
@@ -51,7 +53,7 @@ sub say($) {
 sub read_doc {
     # read and parse old vars doc
     my $docfh;
-    open($docfh, '<', VARS_DOC) or die 'Unable to open ' . VARS_DOC;
+    open($docfh, '<', VARS_DOC);
     my $backend;
     my $reading;
     while (<$docfh>) {
@@ -81,7 +83,7 @@ sub read_doc {
 
 sub write_doc {
     my $docfh;
-    open($docfh, '>', VARS_DOC) or die 'Unable to open ' . VARS_DOC;
+    open($docfh, '>', VARS_DOC);
     print $docfh <<EO_HEADER;
 Supported variables per backend
 -------------------------------
@@ -97,6 +99,8 @@ EO_HEADER
 $table_header
 EO_BACKEND_HEADER
         for my $var (sort keys %{$found_vars{$backend}}) {
+            # skip perl variables i.e. $bmwqemu{$k}
+            next if ($var =~ /^\$[a-zA-Z]/);
             next if (grep { /$var/ } @{$var_blacklist{$backend}});
             unless ($documented_vars{$backend}{$var}) {
                 $error_found = 1;
@@ -116,11 +120,14 @@ EO_BACKEND_FOOTER
 sub read_backend_pm {
     my ($backend) = $_ =~ /^([^\.]+)\.pm/;
     return unless $backend;
+    return if (grep { /$backend/i } @backend_blacklist);
     $backend = uc $backend;
-    return if (grep { /$backend/ } @backend_blacklist);
-    $backend = $backend_renames{$backend} if $backend_renames{$backend};
+    $backend = uc $backend_renames{$backend} if $backend_renames{$backend};
     my $fh;
-    open($fh, '<', $File::Find::name) or say 'Unable to open ' . $File::Find::name && return;
+    eval { open($fh, '<', $File::Find::name) };
+    if (my $E = $@) {
+        say 'Unable to open ' . $File::Find::name && return;
+    }
     while (<$fh>) {
         my @vars = /(?:\$bmwqemu::|\$)vars(?:->)?{["']?([^}"']+)["']?}/g;
         for my $var (@vars) {

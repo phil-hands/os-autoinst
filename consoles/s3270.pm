@@ -1,19 +1,35 @@
-#!/usr/bin/perl -w
-package backend::s390x::s3270;
+# Copyright © 2009-2013 Bernhard M. Wiedemann
+# Copyright © 2012-2015 SUSE LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, see <http://www.gnu.org/licenses/>.
 
-use base qw(Class::Accessor::Fast);
+package consoles::s3270;
 
-__PACKAGE__->mk_accessors(qw(zVM_host guest_user guest_login));
-
+use base qw(consoles::localXvnc);
 use strict;
 use warnings;
-use English;
+
+use Class::Accessor "antlers";
+has zVM_host    => (is => "rw");
+has guest_user  => (is => "rw");
+has guest_login => (is => "rw");
 
 use Data::Dumper qw(Dumper);
 use Carp qw(confess cluck carp croak);
 
-use feature qw/say/;
-
+use feature qw(say);
+use testapi qw(get_required_var);
 
 require IPC::Run;
 
@@ -22,11 +38,6 @@ use IPC::Run::Debug;    # set IPCRUNDEBUG=data in shell environment for trace
 use Thread::Queue;
 
 use Time::HiRes qw(usleep);
-
-sub new() {
-    my $self = Class::Accessor::new(@_);
-    return $self;
-}
 
 sub start() {
     my $self = shift;
@@ -199,7 +210,7 @@ sub expect_3270() {
                 $we_had_new_output = 1;
             }
 
-            ### say Dumper $self->{raw_expect_queue};
+            say Dumper $self->{raw_expect_queue};
 
             # if there is MORE..., go and grab it.
             if ($status_line =~ /$arg{buffer_full}/) {
@@ -207,9 +218,9 @@ sub expect_3270() {
                 # # no screen content is lost in the video.  It is
                 # # a hacky work around until this loop is properly
                 # # integrated with the baseclass run_capture_loop
-                $self->{vnc_backend}->request_screen_update();
+                $self->{backend}->request_screen_update();
                 usleep(5_000);
-                $self->{vnc_backend}->capture_screenshot();
+                $self->{backend}->capture_screenshot();
                 $self->send_3270("Clear");
                 next;
             }
@@ -283,9 +294,9 @@ sub expect_3270() {
             # # no screen content is lost in the video.  It is
             # # a hacky work around until this loop is properly
             # # integrated with the baseclass run_capture_loop
-            $self->{vnc_backend}->request_screen_update();
+            $self->{backend}->request_screen_update();
             usleep(5_000);
-            $self->{vnc_backend}->capture_screenshot();
+            $self->{backend}->capture_screenshot();
             $self->send_3270("Clear");
         }
 
@@ -307,8 +318,6 @@ sub expect_3270() {
     say Dumper $result;
     return $result;
 }
-
-
 
 sub wait_output() {
     my ($self, $timeout) = @_;
@@ -332,17 +341,14 @@ sub wait_output() {
 sub sequence_3270() {
     my ($self, @commands) = @_;
 
-
     foreach my $command (@commands) {
         $self->send_3270($command);
     }
-
 }
 
-
+# map the terminal status of x3270 to a hash
 sub nice_3270_status() {
-    my ($status_string) = @_;
-    #CORE::say __FILE__.":".__LINE__.":".bmwqemu::pp($status_string);
+    my ($self, $status_string) = @_;
     my (@raw_status) = split(" ", $status_string);
     my @status_names = (
         'keyboard_state',
@@ -394,10 +400,7 @@ sub nice_3270_status() {
     my %nice_status;
     @nice_status{@status_names} = @raw_status;
 
-    ##return wantarray ? %nice_status : \%nice_status ;
-    my $retval = \%nice_status;
-
-    return $retval;
+    return \%nice_status;
 }
 
 
@@ -427,7 +430,6 @@ sub _connect_3270() {
 # log in
 sub _login_guest() {
     my ($self, $guest, $password) = @_;
-
 
     $self->send_3270("String($guest)");
     $self->send_3270("String($password)");
@@ -460,13 +462,12 @@ sub cp_disconnect() {
 }
 
 sub DESTROY {
-    my $self = shift;
-    IPC::Run::finish($self->{connection});
+    my ($self) = @_;
+    IPC::Run::finish($self->{connection}) if $self->{connection};
 }
 
 sub connect_and_login() {
     my ($self, $reconnect_ok) = @_;
-    #CORE::say __FILE__.":".__LINE__.":".bmwqemu::pp(\@_);
     $reconnect_ok //= 0;
     my $r;
     ###################################################################
@@ -481,7 +482,7 @@ sub connect_and_login() {
         # currently:  KILL THE GUEST
         # TODO:  think about what to really do in this case.
 
-        if (grep /(?:RECONNECT|HCPLGA).*/, @$r) {
+        if (grep { /(?:RECONNECT|HCPLGA).*/ } @$r) {
             carp                                                                                      #
               "connect_and_login: machine is in use ($self->{zVM_host} $self->{guest_login}):\n" .    #
               join("\n", @$r) . "\n";
@@ -504,6 +505,51 @@ sub connect_and_login() {
         last;
 
     }
+}
+
+
+
+###################################################################
+# create x3270 terminals, -e ssh ones and true 3270 ones.
+sub new_3270_console {
+    my ($self) = @_;
+    $self->{s3270} = [
+        qw(x3270),
+        "-display", $self->{DISPLAY},
+        qw(-script -charset us -xrm x3270.visualBell:true -xrm x3270.keypadOn:false
+          -set screenTrace -xrm x3270.traceDir:.
+          -trace -xrm x3270.traceMonitor:false),
+        # Dark arts: ancient terminals (ansi.64, vt100) don't have an
+        # Alt key.  They send Esc + the key instead.  x3270 for
+        # whichever reason can't send the Escape keysym, so we have to
+        # hard code it here (0x1b).
+        '-xrm', 'x3270.keymap.base.nvt:#replace\nAlt<Key>: Key(0x1b) Default()'
+    ];
+    $self->start();
+    my $status = $self->send_3270()->{terminal_status};
+    $status = $self->nice_3270_status($status);
+
+    $self->{window_id} = $status->{window_id};
+    return;
+}
+
+sub activate {
+    my ($self) = @_;
+
+    $self->SUPER::activate;
+
+    $self->zVM_host(get_required_var("ZVM_HOST"));
+    $self->guest_user(get_required_var("ZVM_GUEST"));
+    $self->guest_login(get_required_var("ZVM_PASSWORD"));
+    $self->new_3270_console;
+    $self->connect_and_login;
+    return;
+}
+
+sub disable() {
+    my ($self) = @_;
+    $self->cp_logoff_disconnect();
+    $self->_kill_window();
 }
 
 1;

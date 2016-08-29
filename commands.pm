@@ -1,7 +1,33 @@
+# Copyright © 2009-2013 Bernhard M. Wiedemann
+# Copyright © 2012-2015 SUSE LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, see <http://www.gnu.org/licenses/>.
+
 package commands;
 
 use threads;
 use threads::shared;
+
+use strict;
+use warnings;
+require IPC::System::Simple;
+use autodie qw(:all);
+
+BEGIN {
+    # https://github.com/os-autoinst/openQA/issues/450
+    $ENV{MOJO_REACTOR} = 'Mojo::Reactor::Poll';
+}
 
 # Automatically enables "strict", "warnings", "utf8" and Perl 5.10 features
 use Mojolicious::Lite;
@@ -9,32 +35,6 @@ use Mojo::IOLoop;
 use Mojo::Server::Daemon;
 
 use File::Basename;
-
-# make sure only our local VMs access
-sub check_authorized {
-    my ($self) = @_;
-
-    # allow remote access if they set a password and use it
-    return 1 if ($bmwqemu::vars{'CONNECT_PASSWORD'}
-        && $self->param('connect_password')
-        && $bmwqemu::vars{'CONNECT_PASSWORD'} eq $self->param('connect_password'));
-
-    my $ip = $self->tx->remote_address;
-    $self->app->log->debug("Request from $ip.");
-
-    return 1 if ($ip eq "127.0.0.1" || $ip eq "::1");
-
-    my $local_ip = $self->tx->local_address;
-    $self->app->log->debug("Request to $local_ip.");
-
-    # with TAP devices the address is not translated
-    # client 10.0.2.x connects to server 10.0.2.2
-    return 1 if ($local_ip eq "10.0.2.2");
-
-    # forbid everyone else
-    $self->render(text => "IP $ip is denied", status => 403);
-    return undef;
-}
 
 # borrowed from obs with permission from mls@suse.de to license as
 # GPLv2+
@@ -44,7 +44,7 @@ sub _makecpiohead {
     #        magic ino
     my $h = "07070100000000";
     # mode                S_IFREG
-    $h .= sprintf("%08x", 0100000 | $s->[2] & 0777);
+    $h .= sprintf("%08x", oct(100000) | $s->[2] & oct(777));
     #      uid     gid     nlink
     $h .= "000000000000000000000001";
     $h .= sprintf("%08x%08x", $s->[9], $s->[7]);
@@ -80,7 +80,8 @@ sub _test_data_dir {
         my $fn = 'data/' . substr($file, length($base));
         local $/;    # enable localized slurp mode
         my $fd;
-        unless (open($fd, '<:raw', $file)) {
+        eval { (open($fd, '<:raw', $file)) };
+        if (my $E = $@) {
             $self->app->log->error("error reading $file: $!");
             next;
         }
@@ -116,7 +117,7 @@ sub _test_data_file {
 sub test_data {
     my ($self) = @_;
 
-    my $path    = $bmwqemu::vars{'CASEDIR'} . "/data/";
+    my $path    = $bmwqemu::vars{CASEDIR} . "/data/";
     my $relpath = $self->param('relpath');
     if (defined $relpath) {
         # do not allow .. in path
@@ -133,7 +134,7 @@ sub test_data {
 sub get_asset {
     my ($self) = @_;
 
-    my $path = join '/', $bmwqemu::vars{'ASSETDIR'}, $self->param('assettype'), $self->param('assetname');
+    my $path = join '/', $bmwqemu::vars{ASSETDIR}, $self->param('assettype'), $self->param('assetname');
     my $relpath = $self->param('relpath');
     if (defined $relpath) {
         # do not allow .. in path
@@ -187,41 +188,44 @@ sub current_script {
 sub run_daemon {
     my ($port) = @_;
 
-    # we allow only localhost or openQA
-    under \&check_authorized;
+    # avoid leaking token
+    app->mode('production');
+
+    my $r          = app->routes;
+    my $token_auth = $r->route("/$bmwqemu::vars{JOBTOKEN}");
 
     # for access all data as CPIO archive
-    get '/data' => \&test_data;
+    $token_auth->get('/data' => \&test_data);
 
     # to access a single file or a subdirectory
-    get '/data/*relpath' => \&test_data;
+    $token_auth->get('/data/*relpath' => \&test_data);
 
     # uploading log files from tests
-    post '/uploadlog/#filename' => {target => 'ulogs'} => [target => [qw(ulogs)]] => \&upload_file;
+    $token_auth->post('/uploadlog/#filename' => {target => 'ulogs'} => [target => [qw(ulogs)]] => \&upload_file);
 
     # uploading assets
-    post '/upload_asset/#filename' => {target => 'assets_private'} => [target => [qw(assets_private assets_public)]] => \&upload_file;
+    $token_auth->post('/upload_asset/#filename' => {target => 'assets_private'} => [target => [qw(assets_private assets_public)]] => \&upload_file);
 
     # to get the current bash script out of the test
-    get '/current_script' => \&current_script;
+    $token_auth->get('/current_script' => \&current_script);
 
     # get asset
-    get '/assets/#assettype/#assetname'          => \&get_asset;
-    get '/assets/#assettype/#assetname/*relpath' => \&get_asset;
+    $token_auth->get('/assets/#assettype/#assetname'          => \&get_asset);
+    $token_auth->get('/assets/#assettype/#assetname/*relpath' => \&get_asset);
 
     # not known by default mojolicious
     app->types->type(oga => 'audio/ogg');
 
     # it's unlikely that we will ever use cookies, but we need a secret to shut up mojo
-    my $secret = $bmwqemu::vars{'CONNECT_PASSWORD'} || 'notsosecret';
-    app->secrets([$secret]);
+    app->secrets([$bmwqemu::vars{JOBTOKEN}]);
 
     my $daemon = Mojo::Server::Daemon->new(app => app, listen => ["http://*:$port"]);
-
+    $daemon->silent;
+    app->log->info("Daemon reachable under http://*:$port/$bmwqemu::vars{JOBTOKEN}/");
     $daemon->run;
 }
 
-sub start_server($) {
+sub start_server {
     my ($port) = @_;
 
     my $thr = threads->create(\&run_daemon, $port);

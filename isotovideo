@@ -1,7 +1,19 @@
 #!/usr/bin/perl -w
+# Copyright © 2009-2013 Bernhard M. Wiedemann
+# Copyright © 2012-2016 SUSE LLC
 #
-# Start up the VM and start feeding it the distribution test script
-# specified in the DISTRI environment variable.
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, see <http://www.gnu.org/licenses/>.
 #
 
 use strict;
@@ -26,6 +38,8 @@ use bmwqemu qw(diag);
 use needle;
 use autotest;
 use Getopt::Std;
+require IPC::System::Simple;
+use autodie qw(:all);
 
 # avoid paranoia
 $Getopt::Std::STANDARD_HELP_VERSION = 1;
@@ -37,7 +51,7 @@ sub HELP_MESSAGE {
 }
 
 # enable debug default when started from a tty
-$bmwqemu::istty = -t 1;
+$bmwqemu::istty = -t 1; ## no critic
 our ($opt_d);
 getopts('d');
 $bmwqemu::direct_output = $opt_d;
@@ -51,7 +65,6 @@ $bmwqemu::scriptdir = $installprefix;
 bmwqemu::init();
 
 # Sanity checks
-die "DISTRI environment variable not set. unknown OS?" if !defined $bmwqemu::vars{DISTRI} && !defined $bmwqemu::vars{CASEDIR};
 die "No scripts in $bmwqemu::vars{CASEDIR}" if !-e "$bmwqemu::vars{CASEDIR}";
 
 bmwqemu::clean_control_files();
@@ -97,17 +110,22 @@ $ENV{MOJO_MAX_MESSAGE_SIZE} = 107741824;
 # about the ongoing run
 use commands;
 
+$bmwqemu::vars{BACKEND} ||= "qemu";
+
 # Load the main.pm from the casedir checked by the sanity checks above
 require $bmwqemu::vars{CASEDIR}."/main.pm";
 
+# set a default distribution if the tests don't have one
+$testapi::distri ||= distribution->new;
+
 # init part
-$bmwqemu::vars{BACKEND} ||= "qemu";
 bmwqemu::save_vars();
-bmwqemu::init_backend( $bmwqemu::vars{BACKEND} );
+# make sure the needles are initialized before the backend thread is started
 needle::init();
+bmwqemu::init_backend( $bmwqemu::vars{BACKEND} );
 
 if ($init) {
-    open( my $fd, ">os-autoinst.pid" );
+    open( my $fd, ">", "os-autoinst.pid" );
     print $fd "$$\n";
     close $fd;
 
@@ -131,6 +149,10 @@ my $ct = commands::start_server($bmwqemu::vars{QEMUPORT} + 1);
 if ($ENV{RUN_VNCVIEWER}) {
   system("vncviewer -shared localhost:" . $bmwqemu::vars{VNC} . " -viewonly &");
 }
+if ($ENV{RUN_DEBUGVIEWER}) {
+  system("$bmwqemu::scriptdir/debugviewer/debugviewer qemuscreenshot/last.png &");
+}
+
 require Carp;
 
 my $r = 0;
@@ -190,7 +212,7 @@ if (!$r && (my $nd = $bmwqemu::vars{NUMDISKS})) {
 # run postrun test code after VM is stopped
 if (-f "$bmwqemu::vars{CASEDIR}/postrun.pm") {
     diag "running postrun step";
-    eval {require "$bmwqemu::vars{CASEDIR}/postrun.pm";};
+    eval { require "$bmwqemu::vars{CASEDIR}/postrun.pm"; }; ## no critic
     if ($@) {
         diag "postrun step FAIL:";
         warn $@;

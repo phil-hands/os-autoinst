@@ -1,35 +1,63 @@
-#!/usr/bin/perl -w
+# Copyright © 2009-2013 Bernhard M. Wiedemann
+# Copyright © 2012-2015 SUSE LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, see <http://www.gnu.org/licenses/>.
 
 # this is an abstract class
 package backend::baseclass;
 use strict;
+use warnings;
 use threads;
 use Carp qw(cluck carp confess);
 use JSON qw( to_json );
 use File::Copy qw(cp);
 use File::Basename;
-use Time::HiRes qw(gettimeofday);
+use Time::HiRes qw(gettimeofday tv_interval);
 use bmwqemu;
 use IO::Select;
+require IPC::System::Simple;
+use autodie qw(:all);
 
 use Data::Dumper;
 use feature qw(say);
 
 my $framecounter = 0;    # screenshot counter
-our $MAGIC_PIPE_CLOSE_STRING = "xxxQUITxxx\n";
 
 # should be a singleton - and only useful in backend thread
 our $backend;
 
+use parent qw(Class::Accessor::Fast);
+__PACKAGE__->mk_accessors(
+    qw(
+      update_request_interval last_update_request screenshot_interval
+      last_screenshot _last_screenshot_name last_image
+      reference_screenshot interactive_mode
+      assert_screen_tags assert_screen_needles assert_screen_deadline
+      assert_screen_fails assert_screen_last_check
+      ));
+
 sub new {
     my $class = shift;
     my $self = bless({class => $class}, $class);
-    $self->{started} = 0;
+    $self->{started}       = 0;
+    $self->{serialfile}    = "serial0";
+    $self->{serial_offset} = 0;
     return $self;
 }
 
 # runs in the thread to deserialize VNC commands
-sub handle_command($) {
+sub handle_command {
 
     my ($self, $cmd) = @_;
 
@@ -42,19 +70,10 @@ sub handle_command($) {
 
 sub die_handler {
     my $msg = shift;
-    #print STDERR "DIE $msg\n";
     cluck "DIE $msg\n";
     $backend->stop_vm();
     $backend->close_pipes();
 }
-
-
-use parent qw(Class::Accessor::Fast);
-__PACKAGE__->mk_accessors(
-    qw(
-      update_request_interval last_update_request
-      screenshot_interval last_screenshot)
-);
 
 sub run {
     my ($self, $cmdpipe, $rsppipe) = @_;
@@ -86,6 +105,11 @@ sub run {
     $self->screenshot_interval($bmwqemu::vars{SCREENSHOTINTERVAL} || .5);
     $self->update_request_interval($self->screenshot_interval());
 
+    for my $console (values %{$testapi::distri->{consoles}}) {
+        # tell the consoles who they need to talk to (in this thread)
+        $console->backend($self);
+    }
+
     $self->run_capture_loop($self->{select});
 
     bmwqemu::diag("management thread exit at " . POSIX::strftime("%F %T", gmtime));
@@ -101,7 +125,7 @@ use List::Util qw(min);
 
 IO::Select object that is polled when given
 
-=item timout
+=item timeout
 
 run the loop this long in seconds, indefinitely if undef, or until the
 $self->{cmdpipe} is closed, whichever occurs first.
@@ -128,10 +152,9 @@ running, e.g. to do some fast or slow motion.
 
 =cut
 
-sub run_capture_loop($;$$$$ ) {
+sub run_capture_loop {
     my ($self, $select, $timeout, $update_request_interval, $screenshot_interval) = @_;
     my $starttime = gettimeofday;
-    # say Dumper $self;
     eval {
         while (1) {
 
@@ -142,14 +165,11 @@ sub run_capture_loop($;$$$$ ) {
             my $time_to_timeout = "Inf" + 0;
             if (defined $timeout) {
                 $time_to_timeout = $timeout - ($now - $starttime);
-                #say "time_to_timeout=$time_to_timeout";
 
                 last if $time_to_timeout <= 0;
             }
 
             my $time_to_update_request = ($update_request_interval // $self->update_request_interval) - ($now - $self->last_update_request);
-            #say "time_to_update_request=$time_to_update_request";
-
             if ($time_to_update_request <= 0) {
                 $self->request_screen_update();
                 $self->last_update_request($now);
@@ -157,8 +177,6 @@ sub run_capture_loop($;$$$$ ) {
             }
 
             my $time_to_screenshot = ($screenshot_interval // $self->screenshot_interval) - ($now - $self->last_screenshot);
-            #say "time_to_screenshot=$time_to_screenshot";
-
             if ($time_to_screenshot <= 0) {
                 $self->capture_screenshot();
                 $self->last_screenshot($now);
@@ -166,67 +184,74 @@ sub run_capture_loop($;$$$$ ) {
             }
 
             my $time_to_next = min($time_to_screenshot, $time_to_update_request, $time_to_timeout);
-            #say "time_to_next=$time_to_next";
-
             if (defined $select) {
-                my @ready = $select->can_read($time_to_next);
+                my ($read_set, $write_set) = IO::Select->select($select, $select, undef, $time_to_next);
 
-                for my $fh (@ready) {
-                    unless ($self->check_socket($fh)) {
+                for my $fh (@$read_set) {
+                    unless ($self->check_socket($fh, 0)) {
                         die "huh! $fh\n";
                     }
                 }
+                for my $fh (@$write_set) {
+                    unless ($self->check_socket($fh, 1)) {
+                        die "huh! $fh\n";
+                    }
+                }
+
             }
             else {
-                select(undef, undef, undef, $time_to_next);
-                #usleep($time_to_next * 1_000_000);
+                # "select" used to emulate "sleep"
+                # (coolo) no idea why susanne did this
+                select(undef, undef, undef, $time_to_next);    ## no critic
             }
         }
     };
 
     if ($@) {
-        bmwqemu::diag "capure loop failed $@";
+        bmwqemu::diag "capture loop failed $@";
         $self->close_pipes();
     }
+    return;
 }
 
 # new api
 
-sub start_encoder() {
+sub start_encoder {
     my ($self) = @_;
 
     return if $bmwqemu::vars{NOVIDEO};
 
     my $cwd = Cwd::getcwd();
-    open($self->{encoder_pipe}, "|nice -n 19 $bmwqemu::scriptdir/videoencoder $cwd/video.ogv")
-      || die "can't call $bmwqemu::scriptdir/videoencoder";
+    open($self->{encoder_pipe}, "|-", "nice -n 19 $bmwqemu::scriptdir/videoencoder $cwd/video.ogv");
+    return;
 }
 
 sub get_last_mouse_set {
-    my $self = shift;
+    my ($self) = @_;
     return $self->{mouse};
 }
 
-sub post_start_hook($) {
+sub post_start_hook {
     my ($self) = @_;
 
     # ignored by default
     return 0;
 }
 
-sub start_vm($) {
+sub start_vm {
     my ($self) = @_;
     $self->{mouse} = {x => undef, y => undef};
     $self->{started} = 1;
-    $self->init_charmap();
     $self->start_encoder();
-    $self->do_start_vm();
+    return $self->do_start_vm();
 }
 
-sub stop_vm($) {
-    my $self = shift;
+sub stop_vm {
+    my ($self) = @_;
     if ($self->{started}) {
         close($self->{encoder_pipe}) if $self->{encoder_pipe};
+        # backend.run might have disappeared already in case of failed builds
+        no autodie qw(unlink);
         unlink('backend.run');
         $self->do_stop_vm();
         $self->{started} = 0;
@@ -235,8 +260,8 @@ sub stop_vm($) {
     return {};
 }
 
-sub alive($) {
-    my $self = shift;
+sub alive {
+    my ($self) = @_;
     if ($self->{started}) {
         if ($self->file_alive() and $self->raw_alive()) {
             return 1;
@@ -255,13 +280,9 @@ sub unlink_crash_file {
 }
 
 sub write_crash_file {
-    if (open(my $fh, ">", $iscrashedfile)) {
-        print $fh "crashed\n";
-        close $fh;
-    }
-    else {
-        warn "cannot write '$iscrashedfile'";
-    }
+    open(my $fh, ">", $iscrashedfile);
+    print $fh "crashed\n";
+    close $fh;
 }
 
 # new api end
@@ -269,128 +290,51 @@ sub write_crash_file {
 # virtual methods
 sub notimplemented() { confess "backend method not implemented" }
 
-sub power($) {
+sub power {
 
     # parameters: acpi, reset, (on), off
     notimplemented;
 }
 
-sub insert_cd($;$) { notimplemented }
-sub eject_cd(;$)   { notimplemented }
+sub insert_cd { notimplemented }
+sub eject_cd  { notimplemented }
 
-sub do_start_vm($) {
+sub do_start_vm {
     # start up the vm
     notimplemented;
 }
 
-sub do_stop_vm($) { notimplemented }
+sub do_stop_vm { notimplemented }
 
-sub stop                 { notimplemented }
-sub cont                 { notimplemented }
-sub do_savevm($)         { notimplemented }
-sub do_loadvm($)         { notimplemented }
-sub do_extract_assets($) { notimplemented }
-sub status()             { notimplemented }
+sub stop { notimplemented }
+sub cont { notimplemented }
+
+sub can_handle {
+    my ($self, $args) = @_;
+    return {};    # sorry, no
+}
+
+sub do_extract_assets { notimplemented }
+sub status            { notimplemented }
 
 ## MAY be overwritten:
 
-sub get_backend_info($) {
-
+sub get_backend_info {
     # returns hashref
-    my $self = shift;
+    my ($self) = @_;
     return {};
 }
 
-sub cpu_stat($) {
-
+sub cpu_stat {
     # vm's would return
     # (userstat, systemstat)
     return [];
 }
 
-sub init_charmap($) {
-
-    my ($self) = (@_);
-
-    ## charmap (like L => shift+l)
-    # see http://en.wikipedia.org/wiki/IBM_PC_keyboard
-    $self->{charmap} = {
-        # minus is special as it splits key combinations
-        "-" => "minus",
-        # first line of US layout
-        "~"  => "shift-`",
-        "!"  => "shift-1",
-        "@"  => "shift-2",
-        "#"  => "shift-3",
-        "\$" => "shift-4",
-        "%"  => "shift-5",
-        "^"  => "shift-6",
-        "&"  => "shift-7",
-        "*"  => "shift-8",
-        "("  => "shift-9",
-        ")"  => "shift-0",
-        "_"  => "shift-minus",
-        "+"  => "shift-=",
-
-        # second line
-        "{" => "shift-[",
-        "}" => "shift-]",
-        "|" => "shift-\\",
-
-        # third line
-        ":" => "shift-;",
-        '"' => "shift-'",
-
-        # fourth line
-        "<" => "shift-,",
-        ">" => "shift-.",
-        '?' => "shift-/",
-
-        "\t" => "tab",
-        "\n" => "ret",
-        "\b" => "backspace",
-
-        "\e" => "esc"
-    };
-    ## charmap end
-}
-
-sub map_letter($) {
-    my ($self, $letter) = @_;
-    return $self->{charmap}->{$letter} if $self->{charmap}->{$letter};
-    return $letter;
-}
-
-sub type_string($$) {
-    my ($self, $string, $maxinterval) = @_;
-
-    my $typedchars = 0;
-    for my $letter (split("", $string)) {
-        # FIXME: is this is dead code?  there ain't no plain send_key, no?
-        send_key $self->map_letter($letter), 1;
-        if ($typedchars++ >= $maxinterval) {
-            sleep 2;
-            $typedchars = 0;
-        }
-    }
-    sleep 2 if ($typedchars > 0);
-}
-
-
-my $lastscreenshot;
-my $lastscreenshotName;
-
-sub enqueue_screenshot() {
+sub enqueue_screenshot {
     my ($self, $image) = @_;
 
     return unless $image;
-
-    ## FIXME: is this still needed?
-    ## don't overdo it
-    #my $interval = $self->screenshot_interval();
-    #my $rest = $interval - $self->elapsed_time();
-    #return unless $rest < 0.05;
-    #$self->reset_timer();
 
     $image = $image->scale(1024, 768);
 
@@ -399,40 +343,37 @@ sub enqueue_screenshot() {
     my $filename = $bmwqemu::screenshotpath . sprintf("/shot-%010d.png", $framecounter);
     my $lastlink = $bmwqemu::screenshotpath . "/last.png";
 
-    #print STDERR $filename,"\n";
+    my $lastscreenshot = $self->last_image;
 
     # link identical files to save space
     my $sim = 0;
     $sim = $lastscreenshot->similarity($image) if $lastscreenshot;
 
-    #bmwqemu::diag "similarity is $sim";
     # 54 is based on t/data/user-settings-*
     if ($sim > 54) {
-        symlink(basename($lastscreenshotName), $filename) || warn "failed to create $filename symlink: $!\n";
+        symlink(basename($self->_last_screenshot_name), $filename) || warn "failed to create $filename symlink: $!\n";
     }
     else {    # new
         $image->write($filename) || die "write $filename";
-        # copy new one to shared directory, remove old one and change symlink
-        $bmwqemu::screenshotQueue->enqueue($filename);
-        $lastscreenshot     = $image;
-        $lastscreenshotName = $filename;
+        $self->last_image($image);
+        $self->_last_screenshot_name($filename);
+        no autodie qw(unlink);
         unlink($lastlink);
-        symlink(basename($lastscreenshotName), $lastlink);
-        #my $ocr=get_ocr($image);
-        #if($ocr) { diag "ocr: $ocr" }
+        symlink(basename($self->_last_screenshot_name), $lastlink);
     }
     if ($self->{encoder_pipe}) {
         if ($sim > 50) {    # we ignore smaller differences
             $self->{encoder_pipe}->print("R\n");
         }
         else {
-            $self->{encoder_pipe}->print("E $lastscreenshotName\n");
+            my $name = $self->_last_screenshot_name;
+            $self->{encoder_pipe}->print("E $name\n");
         }
         $self->{encoder_pipe}->flush();
     }
 }
 
-sub close_pipes() {
+sub close_pipes {
     my ($self) = @_;
 
     if ($self->{cmdpipe}) {
@@ -444,24 +385,25 @@ sub close_pipes() {
 
     # XXX: perl does not really close the fd here due to threads!?
     print "sending magic and exit\n";
-    $self->{rsppipe}->print($MAGIC_PIPE_CLOSE_STRING);
+    $self->{rsppipe}->print('{"QUIT":1}');
     close($self->{rsppipe}) || die "close $!\n";
     threads->exit();
 }
 
 # this is called for all sockets ready to read from
 sub check_socket {
-    my ($self, $fh) = @_;
+    my ($self, $fh, $write) = @_;
 
     if ($self->{cmdpipe} && $fh == $self->{cmdpipe}) {
+        return 1 if $write;
         my $cmd = backend::driver::_read_json($self->{cmdpipe});
 
         if ($cmd->{cmd}) {
             my $rsp = $self->handle_command($cmd);
-            #CORE::say __FILE__.":".__LINE__.":".bmwqemu::pp($rsp);
             if ($self->{rsppipe}) {    # the command might have closed it
-                $self->{rsppipe}->print(JSON::to_json({rsp => $rsp}));
-                $self->{rsppipe}->print("\n");
+                my $JSON = JSON->new()->convert_blessed();
+                my $json = $JSON->encode({rsp => $rsp});
+                $self->{rsppipe}->print("$json\n");
             }
         }
         else {
@@ -476,83 +418,119 @@ sub check_socket {
 ###################################################################
 ## access other consoles from the test case thread
 
-sub activate_console($$) {
+# There can be two vnc backends (local Xvnc or remote vnc) and
+# there can be several terminals on the local Xvnc.
+#
+# switching means: turn to the right vnc and if it's the Xvnc,
+# iconify/deiconify the right x3270 terminal window.
+#
+# FIXME? for now, we just raise the terminal window to the front on
+# the local-Xvnc DISPLAY.
+#
+# should we hide the other windows, somehow?
+#if exists $self->{current_console} ...
+# my $current_window_id = $self->{current_console}->{window_id};
+# if (defined $current_window_id) {
+#     system("DISPLAY=$display xdotool windowminimize --sync $current_window_id");
+# }
+#-> select
+
+sub select_console {
     my ($self, $args) = @_;
     my $testapi_console = $args->{testapi_console};
 
-    if (exists $self->{consoles}->{$testapi_console}) {
-        die "activate_console: console $testapi_console already activated";
-    }
+    my $selected_console = $self->console($testapi_console);
+    my $activated        = $selected_console->select;
 
-    my $new_console = $self->_new_console($args);
-    #CORE::say __FILE__.":".__LINE__.":".bmwqemu::pp($new_console);
-
-    $self->{consoles}->{$testapi_console} = $new_console;
-    $self->select_console($args);
-
-    return undef;
+    $self->{current_console} = $selected_console;
+    $self->{current_screen}  = $selected_console->screen;
+    $self->capture_screenshot();
+    return {activated => $activated};
 }
-sub _new_console($$) {
-    # create and return a new console of class
-    # $args->{backend_console} with parameters $args->{backend_args}.
-    #
-    # return console info on that new console:
-    #
-    # {
-    # 	  args      => the $args it was created with
-    # 	  window_id => x11 window id (for x3270 terminals)
-    # 	  console   => blessed console
-    # }
+
+sub reset_console {
     my ($self, $args) = @_;
-    die bmwqemu::pp($self) . "\n" .    #
-      bmwqemu::pp($args) . "\n" .      #
-      "overload _new_console in your subclass!";
+    $self->console($args->{testapi_console})->reset;
+    return;
 }
 
-sub select_console($$) {
-    my ($self, $args) = @_;
-    #CORE::say __FILE__.":".__LINE__.":".bmwqemu::pp($args);
-    my $testapi_console = $args->{testapi_console};
-    unless (exists $self->{consoles}->{$testapi_console}) {
-        die "select_console: console $args->{testapi_console} not activated";
-    }
-    my $selected_console_info = $self->{consoles}->{$testapi_console};
-    #CORE::say __FILE__.":".__LINE__.":".bmwqemu::pp($selected_console_info);
-    $self->_select_console($selected_console_info);
-    $self->{current_console} = $selected_console_info;
-    return undef;
-}
-sub _select_console($$) {
-    my ($self, $args) = @_;
-    # hook in the backend to do whatever is necessary to effectively
-    # switch the console to $args->{testapi_console}
-    die "overload _select_console in your subclass!";
-}
-sub deactivate_console($$) {
+sub deactivate_console {
     my ($self, $args) = @_;
     my $testapi_console = $args->{testapi_console};
-    unless (exists $self->{consoles}->{$testapi_console}) {
-        die "deactivate_console: console $testapi_console not activated";
-    }
-    my $console_info = $self->{consoles}->{$testapi_console};
+
+    my $console_info = $self->console($testapi_console);
     if (defined $self->{current_console} && $self->{current_console} == $console_info) {
         $self->{current_console} = undef;
     }
-    $self->_delete_console($console_info);
-    delete $self->{consoles}->{$testapi_console};
-    return undef;
+    $console_info->disable();
+    return;
 }
-sub _delete_console($$) {
-    # my ($self, $args) = @_;
-    # tear down the backend console $args->{backend_console} (disconnect, free ressources, etc).
-    die "overload _delete_console in your subclass!";
+
+sub request_screen_update {
+    my ($self) = @_;
+
+    return $self->bouncer('request_screen_update', undef);
 }
+
+sub console {
+    my ($self, $testapi_console) = @_;
+
+    my $ret = $testapi::distri->{consoles}->{$testapi_console};
+    unless ($ret) {
+        carp "console $testapi_console does not exist";
+    }
+    return $ret;
+}
+
+sub bouncer {
+    my ($self, $call, $args) = @_;
+    # forward to the current VNC console
+    return unless $self->{current_screen};
+    return $self->{current_screen}->$call($args);
+}
+
+sub send_key() {
+    my ($self, $args) = @_;
+    return $self->bouncer('send_key', $args);
+}
+
+sub type_string() {
+    my ($self, $args) = @_;
+    return $self->bouncer('type_string', $args);
+}
+
+sub mouse_set() {
+    my ($self, $args) = @_;
+    return $self->bouncer('mouse_set', $args);
+}
+
+sub mouse_hide() {
+    my ($self, $args) = @_;
+    return $self->bouncer('mouse_hide', $args);
+}
+
+sub mouse_button() {
+    my ($self, $args) = @_;
+    return $self->bouncer('mouse_button', $args);
+}
+
+
+sub capture_screenshot {
+    my ($self) = @_;
+    return unless $self->{current_screen};
+
+    my $screen = $self->{current_screen}->current_screen();
+    $self->enqueue_screenshot($screen) if $screen;
+    return;
+}
+
 ###################################################################
 # this is used by backend::console_proxy
-sub proxy_console_call($$) {
+sub proxy_console_call {
     my ($self, $wrapped_call) = @_;
 
     my ($console, $function, $args) = @$wrapped_call{qw(console function args)};
+    $console = $self->console($console);
 
     my $wrapped_result = {};
 
@@ -561,17 +539,320 @@ sub proxy_console_call($$) {
         # Move the decision to actually die to the server side instead.
         # For this ignore backend::baseclass::die_handler.
         local $SIG{__DIE__} = 'DEFAULT';
-        $wrapped_result->{result} = $self->{consoles}->{$console}->{console}->$function(@$args);
+        $wrapped_result->{result} = $console->$function(@$args);
     };
 
     if ($@) {
         $wrapped_result->{exception} = join("\n", bmwqemu::pp($wrapped_call), $@);
-        # cluck "proxy_console_call: exception caught in the backend thread\n$@\n";
     }
 
     return $wrapped_result;
 }
 
+=head2 set_serial_offset
+
+Determines the starting offset within the serial file - so that we do not check the
+previous test's serial output. Call this before you start doing something new
+
+=cut
+
+sub set_serial_offset {
+    my ($self, $args) = @_;
+
+    $self->{serial_offset} = -s $self->{serialfile};
+    return $self->{serial_offset};
+}
+
+
+=head2 serial_text
+
+Returns the output on the serial device since the last call to set_serial_offset
+
+=cut
+
+sub serial_text {
+    my ($self) = @_;
+
+    open(my $SERIAL, "<", $self->{serialfile});
+    seek($SERIAL, $self->{serial_offset}, 0);
+    local $/;
+    my $data = <$SERIAL>;
+    close($SERIAL);
+    return $data;
+}
+
+sub wait_serial {
+    my ($self, $args) = @_;
+
+    my $regexp  = $args->{regexp};
+    my $timeout = $args->{timeout};
+    my $matched = 0;
+    my $str;
+
+    if (ref $regexp ne 'ARRAY') {
+        $regexp = [$regexp];
+    }
+    my $initial_time = time;
+    while (time < $initial_time + $timeout) {
+        $str = $self->serial_text();
+        for my $r (@$regexp) {
+            if (ref $r eq 'Regexp') {
+                $matched = $str =~ $r;
+            }
+            else {
+                $matched = $str =~ m/$r/;
+            }
+            if ($matched) {
+                $regexp = "$r";
+                last;
+            }
+        }
+        last if ($matched);
+        # 1 second timeout, .19 froh's magic number :)
+        $self->run_capture_loop($self->{select}, 1, .19);
+    }
+    $self->set_serial_offset();
+    return {matched => $matched, string => $str};
+}
+
+# set_reference_screenshot and similiarity_to_reference are necessary to
+# implement wait_still and wait_changed functions in the tests without having
+# to transfer the screenshot into the test thread
+sub set_reference_screenshot {
+    my ($self, $args) = @_;
+
+    $self->reference_screenshot($self->last_image);
+    return;
+}
+
+
+sub similiarity_to_reference {
+    my ($self, $args) = @_;
+    if (!$self->reference_screenshot || !$self->last_image) {
+        return {sim => 10000};
+    }
+    return {sim => $self->reference_screenshot->similarity($self->last_image)};
+}
+
+sub wait_idle {
+    my ($self, $args) = @_;
+    my $timeout = $args->{timeout};
+
+    bmwqemu::diag("wait_idle sleeping for $timeout seconds");
+    $self->run_capture_loop($self->{select}, $timeout);
+    return;
+}
+
+sub set_tags_to_assert {
+    my ($self, $args) = @_;
+    my $mustmatch = $args->{mustmatch};
+    my $timeout = $args->{timeout} // $bmwqemu::default_timeout;
+
+    # get the array reference to all matching needles
+    my $needles = [];
+    my @tags;
+    if (ref($mustmatch) eq "ARRAY") {
+        my @a = @$mustmatch;
+        while (my $n = shift @a) {
+            if (ref($n) eq '') {
+                push @tags, split(/ /, $n);
+                $n = needle::tags($n);
+                push @a, @$n if $n;
+                next;
+            }
+            unless (ref($n) eq 'needle' && $n->{name}) {
+                warn "invalid needle passed <" . ref($n) . "> " . pp($n);
+                next;
+            }
+            push @$needles, $n;
+        }
+    }
+    elsif ($mustmatch) {
+        $needles = needle::tags($mustmatch) || [];
+        @tags = ($mustmatch);
+    }
+
+    {    # remove duplicates
+        my %h = map { $_ => 1 } @tags;
+        @tags = sort keys %h;
+    }
+    $mustmatch = join('_', @tags);
+
+    if (!@$needles) {
+        diag("NO matching needles for $mustmatch");
+    }
+
+    $self->assert_screen_deadline(time + $timeout);
+    $self->assert_screen_fails([]);
+    $self->assert_screen_needles($needles);
+    $self->assert_screen_last_check(undef);
+    # store them for needle reload event
+    $self->assert_screen_tags(\@tags);
+    return {tags => \@tags};
+}
+
+sub _time_to_assert_screen_deadline {
+    my ($self) = @_;
+
+    return $self->assert_screen_deadline - time;
+}
+
+sub _failed_screens_to_json {
+    my ($self) = @_;
+
+    my $failed_screens = $self->assert_screen_fails;
+    my $final_mismatch = $failed_screens->[-1];
+    if ($final_mismatch) {
+        _reduce_to_biggest_changes($failed_screens, 20);
+        # only append the last mismatch if it's different to the last one in the reduced list
+        my $new_final = $failed_screens->[-1];
+        if ($new_final != $final_mismatch) {
+            my $sim = $new_final->[0]->similarity($final_mismatch->[0]);
+            push(@$failed_screens, $final_mismatch) if ($sim < 50);
+        }
+    }
+
+    my @json_fails;
+    for my $l (@$failed_screens) {
+        my ($img, $failed_candidates, $testtime, $similarity, $filename) = @$l;
+        my $h = {
+            candidates => $failed_candidates,
+            filename   => $filename
+        };
+        push(@json_fails, $h);
+    }
+
+    # free memory
+    $self->assert_screen_fails([]);
+    return {timeout => 1, failed_screens => \@json_fails};
+}
+
+sub check_asserted_screen {
+    my ($self, $args) = @_;
+
+    my $img          = $self->last_image;
+    my $img_filename = $self->_last_screenshot_name;
+
+    my $n = $self->_time_to_assert_screen_deadline;
+    if ($n < 0) {
+        my ($foundneedle, $failed_candidates) = $img->search($self->assert_screen_needles, 0, 1);
+        if ($self->interactive_mode) {
+            $self->freeze_vm();
+            return {waiting_for_needle => 1, filename => $img_filename, candidates => $failed_candidates};
+        }
+        my $failed_screens = $self->assert_screen_fails;
+        if (!@$failed_screens) {
+            push(@$failed_screens, [$img, $failed_candidates, 0, 1000, $img_filename]);
+        }
+        return $self->_failed_screens_to_json;
+    }
+
+    if (!$img) {    # no screenshot yet to search on
+        return;
+    }
+    my $search_ratio = 0.02;
+    $search_ratio = 1 if ($n % 5 == 0);
+
+    my ($oldimg, $old_search_ratio) = @{$self->assert_screen_last_check || ['', 0]};
+
+    if ($img_filename eq $oldimg && $old_search_ratio >= $search_ratio) {
+        diag("no change $n");
+        return;
+    }
+
+    my ($foundneedle, $failed_candidates) = $self->last_image->search($self->assert_screen_needles, 0, $search_ratio);
+    if ($foundneedle) {
+        return {filename => $img_filename, found => $foundneedle, candidates => $failed_candidates};
+    }
+
+    if ($search_ratio == 1) {
+        # save only failures where the whole screen has been searched
+        # results of partial searching are rather confusing
+
+        # as the images create memory pressure, we only save quite different images
+        # the last screen is handled automatically and the first needle is only interesting
+        # if there are no others
+        my $sim            = 29;
+        my $failed_screens = $self->assert_screen_fails;
+        if ($failed_screens->[-1] && $n > 0) {
+            $sim = $failed_screens->[-1]->[0]->similarity($img);
+        }
+        if ($sim < 30) {
+            push(@$failed_screens, [$img, $failed_candidates, $n, $sim, $img_filename]);
+        }
+        # clean up every once in a while to avoid excessive memory consumption.
+        # The value here is an arbitrary limit.
+        if (@$failed_screens > 60) {
+            _reduce_to_biggest_changes($failed_screens, 20);
+        }
+    }
+    diag("no match $n");
+    $self->assert_screen_last_check([$img_filename, $search_ratio]);
+    return;
+}
+
+sub _reduce_to_biggest_changes {
+    my ($imglist, $limit) = @_;
+
+    return if @$imglist <= $limit;
+
+    my $first = shift @$imglist;
+    @$imglist = (sort { $b->[3] <=> $a->[3] } @$imglist)[0 .. (@$imglist > $limit ? $limit - 1 : $#$imglist)];
+    unshift @$imglist, $first;
+
+    # now sort for test time
+    @$imglist = sort { $b->[2] <=> $a->[2] } @$imglist;
+
+    # recalculate similarity
+    for (my $i = 1; $i < @$imglist; ++$i) {
+        $imglist->[$i]->[3] = $imglist->[$i - 1]->[0]->similarity($imglist->[$i]->[0]);
+    }
+
+    return;
+}
+
+sub freeze_vm {
+    my ($self) = @_;
+    bmwqemu::diag "ignored freeze_vm";
+    return;
+}
+
+sub cont_vm {
+    my ($self) = @_;
+    bmwqemu::diag "ignored cont_vm";
+    return;
+}
+
+sub last_screenshot_name {
+    my ($self, $args) = @_;
+    return {filename => $self->_last_screenshot_name};
+}
+
+sub interactive_assert_screen {
+    my ($self, $args) = @_;
+    $self->interactive_mode($args->{interactive});
+    return;
+}
+
+sub stop_assert_screen {
+    my ($self, $args) = @_;
+    return;
+}
+
+sub retry_assert_screen {
+    my ($self, $args) = @_;
+
+    if ($args->{reload_needles}) {
+        for my $n (needle->all()) {
+            $n->unregister();
+        }
+        needle::init();
+    }
+    $self->cont_vm;
+    # short timeout, we're already there
+    $self->set_tags_to_assert({mustmatch => $self->assert_screen_tags, timeout => 5});
+    return;
+}
 
 1;
 # vim: set sw=4 et:

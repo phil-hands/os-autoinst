@@ -2,11 +2,11 @@
 
 use strict;
 use warnings;
-use Test::More tests => 45;
+use Test::More tests => 49;
 
 # optional but very useful
-eval 'use Test::More::Color';
-eval 'use Test::More::Color "foreground"';
+eval 'use Test::More::Color';                 ## no critic
+eval 'use Test::More::Color "foreground"';    ## no critic
 
 BEGIN {
     unshift @INC, '..';
@@ -26,15 +26,21 @@ $img1 = tinycv::read("data/bootmenu.test.png");
 
 $needle = needle->new("data/bootmenu.ref.json");
 
+is($needle->has_tag('inst-bootmenu'), 1, "tag found");
+is($needle->has_tag('foobar'),        0, "tag not found");
+
+is($needle->has_property('glossy'), 1, "property found");
+is($needle->has_property('dull'),   0, "property not found");
+
 $res = $img1->search($needle);
 
 ok(defined $res, "match with exclude area");
 
 ($res, $cand) = $img1->search($needle);
-ok(defined $res,                           "match in array context");
-ok($res->{'ok'},                           "match in array context ok == 1");
-ok($res->{'area'}->[-1]->{result} eq 'ok', "match in array context result == ok");
-ok(!defined $cand,                         "candidates must be undefined");
+ok(defined $res,                         "match in array context");
+ok($res->{ok},                           "match in array context ok == 1");
+ok($res->{area}->[-1]->{result} eq 'ok', "match in array context result == ok");
+ok(!defined $cand,                       "candidates must be undefined");
 
 $needle = needle->new("data/bootmenu-fail.ref.json");
 $res    = $img1->search($needle);
@@ -91,7 +97,7 @@ $img1   = tinycv::read("data/glibc_i686.test.png");
 $needle = needle->new("data/glibc_i686.ref.json");
 $res    = $img1->search($needle);
 ok(!defined $res, "no found a match for an small margin");
-# We emulate assert_screen "needle", 3;
+# We emulate 'assert_screen "needle", 3'
 my $timeout = 3;
 for (my $n = 0; $n < $timeout; $n++) {
     my $search_ratio = 1.0 - ($timeout - $n) / ($timeout);

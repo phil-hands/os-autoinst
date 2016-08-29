@@ -1,3 +1,19 @@
+# Copyright © 2009-2013 Bernhard M. Wiedemann
+# Copyright © 2012-2016 SUSE LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, see <http://www.gnu.org/licenses/>.
+
 package autotest;
 use strict;
 use bmwqemu;
@@ -10,12 +26,12 @@ our %tests;        # scheduled or run tests
 our @testorder;    # for keeping them in order
 our $running;      # currently running test or undef
 
-sub loadtest($) {
+sub loadtest {
     my ($script) = @_;
     my $casedir = $bmwqemu::vars{CASEDIR};
 
     unless (-f join('/', $casedir, $script)) {
-        warn "loadtest needs a script below $casedir\n";
+        warn "loadtest needs a script below $casedir - $script is not\n";
         $script = File::Spec->abs2rel($script, $bmwqemu::vars{CASEDIR});
     }
     unless ($script =~ m,(\w+)/([^/]+)\.pm$,) {
@@ -37,7 +53,7 @@ sub loadtest($) {
         my $basename = dirname($script);
         $code .= "use lib '$casedir/$basename';";
         $code .= "require '$casedir/$script';";
-        eval $code;
+        eval $code;    ## no critic
         if ($@) {
             my $msg = "error on $script: $@";
             bmwqemu::diag($msg);
@@ -56,7 +72,7 @@ sub loadtest($) {
 
 our $current_test;
 
-sub set_current_test($) {
+sub set_current_test {
     ($current_test) = @_;
     bmwqemu::save_status();
 }
@@ -68,29 +84,50 @@ sub write_test_order() {
         push(
             @result,
             {
-                'name'     => ref($t),
-                'category' => $t->{category},
-                'flags'    => $t->test_flags(),
-                'script'   => $t->{script}});
+                name     => ref($t),
+                category => $t->{category},
+                flags    => $t->test_flags(),
+                script   => $t->{script}});
     }
     bmwqemu::save_json_file(\@result, bmwqemu::result_dir . "/test_order.json");
 
+}
+
+sub make_snapshot {
+    my ($sname) = @_;
+    bmwqemu::diag("Creating a VM snapshot $sname");
+    return $bmwqemu::backend->save_snapshot({name => $sname});
+}
+
+sub load_snapshot {
+    my ($sname) = @_;
+    bmwqemu::diag("Loading a VM snapshot $sname");
+    return $bmwqemu::backend->load_snapshot({name => $sname});
 }
 
 sub runalltests {
 
     die "ERROR: no tests loaded" unless @testorder;
 
-    my $firsttest = $bmwqemu::vars{SKIPTO} || $testorder[0]->{fullname};
-    my $vmloaded = 0;
+    my $firsttest           = $bmwqemu::vars{SKIPTO} || $testorder[0]->{fullname};
+    my $vmloaded            = 0;
+    my $snapshots_supported = $bmwqemu::backend->can_handle({function => 'snapshots'})->{ret};
 
     write_test_order();
 
     for my $t (@testorder) {
-        my $flags = $t->test_flags();
+        my $flags    = $t->test_flags();
+        my $fullname = $t->{fullname};
 
-        if (!$vmloaded && $t->{fullname} eq $firsttest) {
-            bmwqemu::load_snapshot($firsttest) if $bmwqemu::vars{SKIPTO};
+        if (!$vmloaded && $fullname eq $firsttest) {
+            if ($bmwqemu::vars{SKIPTO}) {
+                if ($bmwqemu::vars{TESTDEBUG}) {
+                    load_snapshot('lastgood');
+                }
+                else {
+                    load_snapshot($firsttest);
+                }
+            }
             $vmloaded = 1;
         }
         if ($vmloaded) {
@@ -99,32 +136,31 @@ sub runalltests {
             $t->start();
 
             # avoid erasing the good vm snapshot
-            if (($bmwqemu::vars{SKIPTO} || '') ne $t->{fullname} && $bmwqemu::vars{MAKETESTSNAPSHOTS}) {
-                bmwqemu::make_snapshot($t->{fullname});
+            if ($snapshots_supported && (($bmwqemu::vars{SKIPTO} || '') ne $fullname) && $bmwqemu::vars{MAKETESTSNAPSHOTS}) {
+                make_snapshot($t->{fullname});
             }
 
             eval { $t->runtest; };
             $t->save_test_result();
 
             if ($@) {
-
                 bmwqemu::diag $@;
-                if ($flags->{fatal}) {
+                if ($flags->{fatal} || !$snapshots_supported || $bmwqemu::vars{TESTDEBUG}) {
                     bmwqemu::stop_vm();
                     return 0;
                 }
                 elsif (!$flags->{norollback}) {
-                    bmwqemu::load_snapshot('lastgood');
+                    load_snapshot('lastgood');
                 }
             }
             else {
-                if ($flags->{milestone}) {
-                    bmwqemu::make_snapshot('lastgood');
+                if ($snapshots_supported && ($flags->{milestone} || $bmwqemu::vars{TESTDEBUG})) {
+                    make_snapshot('lastgood');
                 }
             }
         }
         else {
-            bmwqemu::diag "skiping $t->{fullname}";
+            bmwqemu::diag "skiping $fullname";
             $t->skip_if_not_running;
             $t->save_test_result();
         }
@@ -132,12 +168,12 @@ sub runalltests {
     return 1;
 }
 
-sub loadtestdir($) {
+sub loadtestdir {
     my $dir = shift;
     $dir =~ s/^\Q$bmwqemu::vars{CASEDIR}\E\/?//;    # legacy where absolute path is specified
     $dir = join('/', $bmwqemu::vars{CASEDIR}, $dir);    # always load from casedir
     die "$dir does not exist!\n" unless -d $dir;
-    foreach my $script (<$dir/*.pm>) {
+    foreach my $script (glob "$dir/*.pm") {
         loadtest($script);
     }
 }

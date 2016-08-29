@@ -1,3 +1,19 @@
+# Copyright © 2009-2013 Bernhard M. Wiedemann
+# Copyright © 2012-2015 SUSE LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, see <http://www.gnu.org/licenses/>.
+
 package needle;
 
 use strict;
@@ -7,36 +23,39 @@ use File::Find;
 use File::Spec;
 use JSON;
 use File::Basename;
+require IPC::System::Simple;
+use autodie qw(:all);
 
 our %needles;
 our %tags;
 our $needledir;
 our $cleanuphandler;
 
-sub new($;$) {
-    my $classname = shift;
-    my $jsonfile  = shift;
+sub new {
+    my ($classname, $jsonfile) = @_;
 
     my $json;
     if (ref $jsonfile eq 'HASH') {
         $json = $jsonfile;
-        $jsonfile = join('/', $needledir, $json->{'name'} . '.json');
+        $jsonfile = join('/', $needledir, $json->{name} . '.json');
     }
     else {
         local $/;
-        open(my $fh, '<', $jsonfile) || return undef;
+        # TODO preserving old behaviour, why should failing read be allowed?
+        no autodie qw(open);
+        open(my $fh, '<', $jsonfile);
         eval { $json = decode_json(<$fh>) };
         close($fh);
         if (!$json || $@) {
             warn "broken json $jsonfile: $@";
-            return undef;
+            return;
         }
     }
-    my $self = {tags => ($json->{'tags'} || [])};
-    $self->{'properties'} = $json->{'properties'} || [];
+    my $self = {tags => ($json->{tags} || [])};
+    $self->{properties} = $json->{properties} || [];
 
     my $gotmatch;
-    for my $area (@{$json->{'area'}}) {
+    for my $area (@{$json->{area}}) {
         my $a = {};
         for my $tag (qw/xpos ypos width height/) {
             $a->{$tag} = $area->{$tag} || 0;
@@ -44,20 +63,20 @@ sub new($;$) {
         for my $tag (qw/processing_flags max_offset/) {
             $a->{$tag} = $area->{$tag} if $area->{$tag};
         }
-        $a->{'match'} = $area->{'match'} if $area->{'match'};
-        $a->{'type'}   = $area->{'type'}   || 'match';
-        $a->{'margin'} = $area->{'margin'} || 50;
+        $a->{match} = $area->{match} if $area->{match};
+        $a->{type}   = $area->{type}   || 'match';
+        $a->{margin} = $area->{margin} || 50;
 
-        $gotmatch = 1 if $a->{'type'} eq 'match';
+        $gotmatch = 1 if $a->{type} eq 'match';
 
-        $self->{'area'} ||= [];
-        push @{$self->{'area'}}, $a;
+        $self->{area} ||= [];
+        push @{$self->{area}}, $a;
     }
 
     # one match is mandatory
     unless ($gotmatch) {
         warn "$jsonfile missing match area\n";
-        return undef;
+        return;
     }
 
     $self->{file} = $jsonfile;
@@ -66,7 +85,7 @@ sub new($;$) {
     $self->{png} = File::Spec->catpath('', dirname($jsonfile), $png);
     if (!-s $self->{png}) {
         warn "Can't find $self->{png}";
-        return undef;
+        return;
     }
 
     $self = bless $self, $classname;
@@ -74,11 +93,11 @@ sub new($;$) {
     return $self;
 }
 
-sub save($;$) {
-    my $self = shift;
-    my $fn = shift || $self->{'file'};
+sub save {
+    my ($self, $fn) = @_;
+    $fn ||= $self->{file};
     my @area;
-    for my $a (@{$self->{'area'}}) {
+    for my $a (@{$self->{area}}) {
         my $aa = {};
         for my $tag (qw/xpos ypos width height max_offset processing_flags match type margin/) {
             $aa->{$tag} = $a->{$tag} if defined $a->{$tag};
@@ -87,62 +106,86 @@ sub save($;$) {
     }
     my $json = JSON->new->pretty->utf8->canonical->encode(
         {
-            tags       => [sort(@{$self->{'tags'}})],
+            tags       => [sort(@{$self->{tags}})],
             area       => \@area,
-            properties => [sort(@{$self->{'properties'}})],
+            properties => [sort(@{$self->{properties}})],
         });
-    open(my $fh, '>', $fn) || die "can't open $fn for writing: $!\n";
+    open(my $fh, '>', $fn);
     print $fh $json;
     close $fh;
 }
 
-sub unregister($) {
-    my $self = shift;
-    #bmwqemu::diag("unregister $self->{name}");
+sub unregister {
+    my ($self) = @_;
     for my $g (@{$self->{tags}}) {
         @{$tags{$g}} = grep { $_ != $self } @{$tags{$g}};
         delete $tags{$g} unless (@{$tags{$g}});
     }
 }
 
-sub register($) {
-    my $self = shift;
+sub register {
+    my ($self) = @_;
+    my %check_dups;
     for my $g (@{$self->{tags}}) {
+        if ($check_dups{$g}) {
+            bmwqemu::diag("$self->{name} contains $g twice");
+            next;
+        }
+        $check_dups{$g} = 1;
         $tags{$g} ||= [];
         push(@{$tags{$g}}, $self);
     }
 }
 
-sub get_image($$) {
-    my $self = shift;
-    my $area = shift;
+sub get_image {
+    my ($self, $area) = @_;
 
-    if (!$self->{'img'}) {
-        $self->{'img'} = tinycv::read($self->{'png'});
-        for my $a (@{$self->{'area'}}) {
-            next unless $a->{'type'} eq 'exclude';
-            $self->{'img'}->replacerect($a->{'xpos'}, $a->{'ypos'}, $a->{'width'}, $a->{'height'});
+    if (!$self->{img}) {
+        $self->{img} = tinycv::read($self->{png});
+        for my $a (@{$self->{area}}) {
+            next unless $a->{type} eq 'exclude';
+            $self->{img}->replacerect($a->{xpos}, $a->{ypos}, $a->{width}, $a->{height});
         }
     }
 
-    return $self->{'img'} unless $area;
+    return $self->{img} unless $area;
 
-    if (!$area->{'img'}) {
-        $area->{'img'} = $self->{'img'}->copyrect($area->{'xpos'}, $area->{'ypos'}, $area->{'width'}, $area->{'height'});
+    if (!$area->{img}) {
+        $area->{img} = $self->{img}->copyrect($area->{xpos}, $area->{ypos}, $area->{width}, $area->{height});
     }
-    return $area->{'img'};
+    return $area->{img};
 }
 
-sub has_tag($$) {
-    my $self = shift;
-    my $tag  = shift;
+sub has_tag {
+    my ($self, $tag) = @_;
     for my $t (@{$self->{tags}}) {
         return 1 if ($t eq $tag);
     }
     return 0;
 }
 
-sub wanted_($) {
+sub has_property {
+    my ($self, $tag) = @_;
+    for my $t (@{$self->{properties}}) {
+        return 1 if ($t eq $tag);
+    }
+    return 0;
+}
+
+sub TO_JSON {
+    my ($self) = @_;
+
+    my $hash = {
+        tags       => $self->{tags},
+        properties => $self->{properties},
+        area       => $self->{area},
+        file       => $self->{file},
+        png        => $self->{png},
+        name       => $self->{name}};
+    return $hash;
+}
+
+sub wanted_ {
     return unless (m/.json$/);
     my $needle = needle->new($File::Find::name);
     if ($needle) {
@@ -150,7 +193,7 @@ sub wanted_($) {
     }
 }
 
-sub init(;$) {
+sub init {
     $needledir = shift if @_;
     $needledir //= "$bmwqemu::vars{CASEDIR}/needles/";
     $needledir = abs_path($needledir) // die "needledir not found: $needledir (check vars.json?)";
@@ -161,18 +204,12 @@ sub init(;$) {
     find({no_chdir => 1, wanted => \&wanted_, follow => 1}, $needledir);
     bmwqemu::diag(sprintf("loaded %d needles", scalar keys %needles));
 
-    #for my $k (keys %tags) {
-    #	print "$k\n";
-    #	for my $p (@{$tags{$k}}) {
-    #		print "  ", $p->{'name'}, "\n";
-    #	}
-    #}
     if ($cleanuphandler) {
         &$cleanuphandler();
     }
 }
 
-sub tags($) {
+sub tags {
     my @tags      = split(/ /, shift);
     my $first_tag = shift @tags;
     my $goods     = $tags{$first_tag};
@@ -194,10 +231,11 @@ sub tags($) {
     return \@results;
 }
 
-sub all() {
+sub all {
     return values %needles;
 }
 
 1;
 
 # vim: set sw=4 et:
+

@@ -1,5 +1,22 @@
+# Copyright © 2009-2013 Bernhard M. Wiedemann
+# Copyright © 2012-2015 SUSE LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, see <http://www.gnu.org/licenses/>.
+
 package basetest;
 use strict;
+use warnings;
 use bmwqemu ();
 use ocr;
 use Time::HiRes;
@@ -7,10 +24,10 @@ use JSON;
 use POSIX;
 use testapi ();
 
-sub new(;$) {
-    my $class    = shift;
-    my $category = shift || 'unknown';
-    my $self     = {class => $class};
+sub new {
+    my ($class, $category) = @_;
+    $category ||= 'unknown';
+    my $self = {class => $class};
     $self->{lastscreenshot}         = undef;
     $self->{details}                = [];
     $self->{result}                 = undef;
@@ -41,7 +58,7 @@ Can eg. check vars{BIGTEST}, vars{LIVETEST}
 
 =cut
 
-sub is_applicable() {
+sub is_applicable {
     return 1;
 }
 
@@ -58,7 +75,7 @@ default is obviously no flags, installation tests are 'fatal' by default
 
 =cut
 
-sub test_flags($) {
+sub test_flags {
     return {};
 }
 
@@ -68,21 +85,20 @@ Function is run after test has failed to e.g. recover log files
 
 =cut
 
-sub post_fail_hook() {
+sub post_fail_hook {
     return 1;
 }
 
-sub record_screenmatch($$;$) {
-    my $self   = shift;
-    my $img    = shift;
-    my $needle = shift;
-    my $tags   = shift || [];
+sub record_screenmatch {
+    my ($self, $img, $match, $tags, $failed_needles) = @_;
+    $tags           ||= [];
+    $failed_needles ||= [];
 
-    my $count    = ++$self->{"test_count"};
+    my $count    = ++$self->{test_count};
     my $testname = ref($self);
 
-    my $h          = $self->_serialize_match($needle);
-    my $properties = $needle->{needle}->{properties} || [];
+    my $h          = $self->_serialize_match($match);
+    my $properties = $match->{needle}->{properties} || [];
     my $result     = {
         needle     => $h->{name},
         area       => $h->{area},
@@ -92,14 +108,12 @@ sub record_screenmatch($$;$) {
         properties => [@$properties],
     };
 
-    # When found the needle had workaround property
+    # When the needle has the workaround property,
     # mark the result as dent and increase the dents
-    for my $property (@$properties) {
-        if ($property eq 'workaround') {
-            $result->{dent} = 1;
-            $self->{dents}++;
-            bmwqemu::diag "found workaround property in $h->{name}";
-        }
+    if ($match->{needle}->has_property('workaround')) {
+        $result->{dent} = 1;
+        $self->{dents}++;
+        bmwqemu::diag "needle '$h->{name}' is a workaround";
     }
 
     # Hack to make it obvious that some test passed by applying a hack
@@ -110,12 +124,20 @@ sub record_screenmatch($$;$) {
         $self->{dents}++;
     }
 
+    # also include the not matched needles
+    my $candidates;
+    for my $cand (@{$failed_needles || []}) {
+        push @$candidates, $self->_serialize_match($cand);
+    }
+    $result->{needles} = $candidates if $candidates;
+
     my $fn = join('/', bmwqemu::result_dir(), $result->{screenshot});
     $img->write_with_thumbnail($fn);
 
     $self->{result} ||= 'ok';
 
     push @{$self->{details}}, $result;
+    return $result;
 }
 
 =head2
@@ -124,12 +146,11 @@ serialize a match result from needle::search
 
 =cut
 
-sub _serialize_match($$) {
-    my $self = shift;
-    my $cand = shift;
+sub _serialize_match {
+    my ($self, $cand) = @_;
 
     my $testname = ref($self);
-    my $count    = $self->{"test_count"};
+    my $count    = $self->{test_count};
 
     my $candidates;
     my $diffcount = 0;
@@ -154,7 +175,7 @@ sub _serialize_match($$) {
     return $h;
 }
 
-sub record_screenfail($@) {
+sub record_screenfail {
     my $self    = shift;
     my %args    = @_;
     my $img     = $args{img};
@@ -163,7 +184,7 @@ sub record_screenfail($@) {
     my $status  = $args{result} || 'fail';
     my $overall = $args{overall};            # whether and how to set global test result
 
-    my $count    = ++$self->{"test_count"};
+    my $count    = ++$self->{test_count};
     my $testname = ref($self);
 
     my $candidates;
@@ -185,38 +206,39 @@ sub record_screenfail($@) {
     $self->{result} = $overall if $overall;
 
     push @{$self->{details}}, $result;
+    return $result;
 }
 
 # for interactive mode
-sub remove_last_result() {
+sub remove_last_result {
     my $self = shift;
-    --$self->{"test_count"};
-    pop @{$self->{details}};
+    --$self->{test_count};
+    return pop @{$self->{details}};
 }
 
-sub details($) {
-    my $self = shift;
+sub details {
+    my ($self) = @_;
     return $self->{details};
 }
 
-sub result($;$) {
-    my $self = shift;
-    $self->{result} = shift if @_;
+sub result {
+    my ($self, $result) = @_;
+    $self->{result} = $result if $result;
     return $self->{result} || 'na';
 }
 
 sub start() {
-    my $self = shift;
+    my ($self) = @_;
     $self->{running} = 1;
-    bmwqemu::set_serial_offset();
+    $bmwqemu::backend->set_serial_offset();
     autotest::set_current_test($self);
 }
 
 sub done() {
     my $self = shift;
     $self->{running} = 0;
-    $self->{result} ||= 'unk';
-    unless ($self->{"test_count"}) {
+    $self->{result} ||= 'ok';
+    unless ($self->{test_count}) {
         $self->take_screenshot();
     }
     autotest::set_current_test(undef);
@@ -243,40 +265,22 @@ sub timeout_screenshot() {
     $self->take_screenshot(sprintf("timeout-%02i", $n));
 }
 
-sub waitforprevimg($$;$) {
-    my $self    = shift;
-    my $previmg = shift;
-    my $timeout = shift || 5;
-
-    my $name = ref($self);
-    my $currentimg;
-
-    for (my $i = 0; $i <= $timeout; $i += 1) {
-        $currentimg = bmwqemu::getcurrentscreenshot();
-        my $sim = $currentimg->similarity($previmg);
-        bmwqemu::diag "$i: SIM $name $sim";
-        if ($sim >= 49) {
-            return undef;
-        }
-        sleep 1;
-    }
-    return $currentimg;
-}
-
 sub pre_run_hook {
     my ($self) = @_;
 
     # you should overload that in test classes
+    return;
 }
 
 sub post_run_hook {
     my ($self) = @_;
 
     # you should overload that in test classes
+    return;
 }
 
-sub runtest($$) {
-    my $self      = shift;
+sub runtest {
+    my ($self) = @_;
     my $starttime = time;
 
     my $ret;
@@ -286,13 +290,11 @@ sub runtest($$) {
         $self->run();
         $self->post_run_hook();
     };
-    $self->{result} ||= 'unk';
-
-    if ($@ || $self->{result} eq 'fail') {
+    if ($@ || ($self->{result} || '') eq 'fail') {
         my $msg = "test $name " . ($@ ? 'died: ' . $@ : 'failed');
         warn $msg;
         # add a fail screenshot in case there is none
-        if ($@ && ($self->{details}->[-1]->{result} || '') ne 'fail') {
+        if ($@ && (!@{$self->{details}} || ($self->{details}->[-1]->{result} || '') ne 'fail')) {
             my $result = $self->record_testresult('fail');
             $self->_result_add_screenshot($result);
         }
@@ -304,9 +306,7 @@ sub runtest($$) {
         die $msg . "\n";
     }
     $self->done();
-
-    #sleep 1;
-    bmwqemu::diag(sprintf("||| finished %s %s at %s (%d s)", $name, $self->{category}, POSIX::strftime("%F %T", gmtime), time - $starttime));
+    bmwqemu::diag(sprintf("||| finished %s %s at %s (%d s)", $name, $self->{category}, POSIX::strftime('%F %T', gmtime), time - $starttime));
     return $ret;
 }
 
@@ -314,21 +314,22 @@ sub save_test_result() {
     my ($self) = @_;
 
     my $result = {
-        'details' => $self->details(),
-        'result'  => $self->result(),
-        'dents'   => $self->{dents},
+        details => $self->details(),
+        result  => $self->result(),
+        dents   => $self->{dents},
     };
     $result->{extra_test_results} = $self->{extra_test_results} if $self->{extra_test_results};
 
     # be aware that $name has to be unique within one job (also assumed in several other places)
     my $fn = bmwqemu::result_dir() . sprintf("/result-%s.json", ref $self);
     bmwqemu::save_json_file($result, $fn);
+    return $result;
 }
 
-sub next_resultname($;$) {
+sub next_resultname {
     my ($self, $type, $name) = @_;
     my $testname = ref($self);
-    my $count    = ++$self->{"test_count"};
+    my $count    = ++$self->{test_count};
     if ($name) {
         return "$testname-$count.$name.$type";
     }
@@ -353,6 +354,7 @@ sub register_extra_test_results {
 
     $self->{extra_test_results} //= [];
     push @{$self->{extra_test_results}}, @$tests;
+    return;
 }
 
 =head2 record_testresult
@@ -361,7 +363,7 @@ generic function that adds a test result to results and re-computes overall stat
 
 =cut
 
-sub record_testresult($) {
+sub record_testresult {
     my ($self, $res) = @_;
 
     unless ($res && $res =~ /(ok|unk|fail)/) {
@@ -378,7 +380,7 @@ sub record_testresult($) {
     my $result = {result => $res,};
 
     push @{$self->{details}}, $result;
-    ++$self->{"test_count"};
+    ++$self->{test_count};
 
     return $result;
 }
@@ -389,12 +391,13 @@ internal function to add a screenshot to an existing result structure
 
 =cut
 
-sub _result_add_screenshot($$) {
-    my ($self, $result, $img) = @_;
+sub _result_add_screenshot {
+    my ($self, $result) = @_;
 
-    $img //= bmwqemu::getcurrentscreenshot();
+    my $img = $bmwqemu::backend->last_screenshot_name->{filename};
+    $img = tinycv::read($img);
 
-    my $count    = $self->{"test_count"};
+    my $count    = $self->{test_count};
     my $testname = ref($self);
 
     $result->{screenshot} = sprintf("%s-%d.png", $testname, $count);
@@ -411,7 +414,7 @@ add screenshot with 'unk' result
 
 =cut
 
-sub take_screenshot(;$) {
+sub take_screenshot {
     my ($self, $res) = @_;
     $res ||= 'unk';
 
@@ -421,25 +424,19 @@ sub take_screenshot(;$) {
     return $result;
 }
 
-sub start_audiocapture() {
-    my $self = shift;
-    my $fn   = ref($self) . "-captured.wav";
+sub capture_filename {
+    my ($self) = @_;
+    my $fn = ref($self) . "-captured.wav";
     die "audio capture already in progress. Stop it first!\n" if ($self->{wav_fn});
-
-    # TODO: we only support one capture atm
     $self->{wav_fn} = $fn;
-    bmwqemu::do_start_audiocapture(join('/', bmwqemu::result_dir(), $fn));
+    return $fn;
 }
 
-sub stop_audiocapture() {
-    my $self = shift;
+sub stop_audiocapture {
+    my ($self) = @_;
 
-    # XXX: if this function is supposed to support more than one
-    # capture at a time the capture index has to be determined
-    # from the recorded filename as the test doesn't know the
-    # index. We can find out the index for the capture by asking
-    # qemu "info capture"
-    bmwqemu::do_stop_audiocapture(0);
+    bmwqemu::log_call('stop_audiocapture');
+    $bmwqemu::backend->stop_audiocapture;
 
     my $result = {
         audio  => $self->{wav_fn},
@@ -451,30 +448,28 @@ sub stop_audiocapture() {
     return $result;
 }
 
-=head2 assert_DTMF
+sub verify_sound_image {
+    my ($self, $img, $mustmatch) = @_;
 
-stop audio capture and compare DTMF decoded result with reference
+    my $needles = needle::tags($mustmatch) || [];
 
-=cut
-
-sub assert_DTMF($) {
-    my $self = shift;
-    my $ref  = shift;
-
-    my $result = $self->stop_audiocapture();
-    $result->{reference_text} = $ref;
-
-    my $decoded_text = bmwqemu::decodewav(join('/', bmwqemu::result_dir(), $result->{audio}));
-    if ($decoded_text && (uc $ref) eq $decoded_text) {
-        $result->{result} = 'ok';
-        $self->{result} ||= $result->{result};
+    my ($foundneedle, $failed_candidates) = $img->search($needles, 0, 1);
+    if ($foundneedle) {
+        $self->record_screenmatch($img, $foundneedle, [$mustmatch], $failed_candidates);
+        my $lastarea = $foundneedle->{area}->[-1];
+        bmwqemu::fctres(sprintf("found %s, similarity %.2f @ %d/%d", $foundneedle->{needle}->{name}, $lastarea->{similarity}, $lastarea->{x}, $lastarea->{y}));
+        return $foundneedle;
     }
-    else {
-        $result->{result} = 'fail';
-        $self->{result}   = $result->{result};
-    }
-    $result->{decoded_text} = $decoded_text;
+    bmwqemu::fctres(sprintf("failed to find %s", $mustmatch));
 
+    $self->record_screenfail(
+        img     => $img,
+        needles => $failed_candidates,
+        tags    => [$mustmatch],
+        result  => 'fail',
+        overall => 'fail'
+    );
+    return;
 }
 
 =head2 ocr_checklist
@@ -498,7 +493,7 @@ sub ocr_checklist {
     return [];
 }
 
-sub standstill_detected($) {
+sub standstill_detected {
     my ($self, $lastscreenshot) = @_;
 
     $self->record_screenfail(
@@ -507,9 +502,10 @@ sub standstill_detected($) {
         overall => 'fail'
     );
 
-    testapi::send_key("alt-sysrq-w");
-    testapi::send_key("alt-sysrq-l");
-    testapi::send_key("alt-sysrq-d");    # only available with CONFIG_LOCKDEP
+    testapi::send_key('alt-sysrq-w');
+    testapi::send_key('alt-sysrq-l');
+    testapi::send_key('alt-sysrq-d');    # only available with CONFIG_LOCKDEP
+    return;
 }
 
 1;

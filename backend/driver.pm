@@ -1,4 +1,18 @@
-#!/usr/bin/perl -w
+# Copyright © 2009-2013 Bernhard M. Wiedemann
+# Copyright © 2012-2015 SUSE LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, see <http://www.gnu.org/licenses/>.
 
 # this class is what everyone else refers to as $bmwqemu::backend and its code runs
 # in the main thread. But its main task is to start a 2nd thread and talk to it over
@@ -9,13 +23,15 @@ package backend::driver;
 use strict;
 use threads;
 use threads::shared;
-use Carp;
+use Carp qw(cluck carp croak confess);
 use JSON qw( to_json );
 use File::Path qw(remove_tree);
 use IO::Select;
+require IPC::System::Simple;
+use autodie qw(:all);
 
 # TODO: move the whole printing out of bmwqemu
-sub diag($) {
+sub diag {
     my ($text) = @_;
 
     print "$text\n";
@@ -25,16 +41,16 @@ sub new {
     my ($class, $name) = @_;
     my $self = bless({class => $class}, $class);
 
-    require "backend/$name.pm";
-    $self->{'backend'}      = "backend::$name"->new();
-    $self->{'backend_name'} = $name;
+    require "backend/$name.pm";    ## no critic
+    $self->{backend}      = "backend::$name"->new();
+    $self->{backend_name} = $name;
 
     $self->start();
 
     return $self;
 }
 
-sub start() {
+sub start {
     my ($self) = @_;
 
     my $p1, my $p2;
@@ -50,13 +66,13 @@ sub start() {
 
     printf STDERR "$$: to_child %d, from_child %d\n", fileno($self->{to_child}), fileno($self->{from_child});
 
-    my $tid = shared_clone(threads->create(\&_run, $self->{'backend'}, fileno($self->{from_parent}), fileno($self->{to_parent})));
+    my $tid = shared_clone(threads->create(\&_run, $self->{backend}, fileno($self->{from_parent}), fileno($self->{to_parent})));
     $self->{runthread} = $tid;
 }
 
 sub extract_assets {
     my $self = shift;
-    $self->{'backend'}->do_extract_assets(@_);
+    $self->{backend}->do_extract_assets(@_);
 }
 
 # this is the backend thread
@@ -85,10 +101,10 @@ sub stop {
 
 # new api
 
-sub start_vm($) {
+sub start_vm {
     my $self = shift;
     my $json = to_json($self->get_info());
-    open(my $runf, ">", 'backend.run') or die "can not write 'backend.run'";
+    open(my $runf, ">", 'backend.run');
     print $runf "$json\n";
     close $runf;
 
@@ -97,7 +113,7 @@ sub start_vm($) {
     remove_tree($bmwqemu::screenshotpath);
     mkdir $bmwqemu::screenshotpath;
 
-    $self->_send_json({'cmd' => "start_vm"}) || die "failed to start VM";
+    $self->_send_json({cmd => 'start_vm'}) || die "failed to start VM";
     # the backend thread might have added some defaults for the backend
     bmwqemu::load_vars();
 
@@ -105,33 +121,35 @@ sub start_vm($) {
     return 1;
 }
 
-sub stop_thread($) {
-    my $self = shift;
-    unlink('backend.run');
+sub stop_thread {
+    my ($self) = @_;
     $self->stop_vm();
+    # remove if still existant
+    unlink('backend.run') if -e 'backend.run';
+    return;
 }
 
-sub get_info() {
+sub get_info {
     my ($self) = @_;
-    $self->{'infos'} ||= {
-        'backend'      => $self->{'backend_name'},
-        'backend_info' => $self->get_backend_info()};
-    return $self->{'infos'};
+    $self->{infos} ||= {
+        backend      => $self->{backend_name},
+        backend_info => $self->get_backend_info()};
+    return $self->{infos};
 }
 
 # new api end
 
-sub send_key($) {
+sub send_key {
     my ($self, $key) = @_;
-    return $self->_send_json({'cmd' => "send_key", 'arguments' => {'key' => $key}});
+    return $self->_send_json({cmd => 'send_key', arguments => {key => $key}});
 }
 
-sub mouse_button($$$) {
+sub mouse_button {
     my ($self, $button, $bstate) = @_;
-    return $self->_send_json({'cmd' => "mouse_button", 'arguments' => {'button' => $button, 'bstate' => $bstate}});
+    return $self->_send_json({cmd => 'mouse_button', arguments => {button => $button, bstate => $bstate}});
 }
 
-sub mouse_hide(;$) {
+sub mouse_hide {
     my ($self, $border_offset) = @_;
     $border_offset ||= 0;
 
@@ -139,7 +157,7 @@ sub mouse_hide(;$) {
     my $counter = 0;
     my $rsp;
     while ($counter < 10) {
-        $rsp = $self->_send_json({'cmd' => "mouse_hide", 'arguments' => {'border_offset' => $border_offset}});
+        $rsp = $self->_send_json({cmd => 'mouse_hide', arguments => {border_offset => $border_offset}});
         last if $rsp->{absolute} ne '0';
         sleep 1;
         $counter++;
@@ -158,8 +176,9 @@ sub AUTOLOAD {
         carp "we require a hash as arguments for $cmd";
     }
 
-    no strict 'refs';    # allow symbolic references
-    *$AUTOLOAD = sub { my ($self, $args) = @_; return $self->_send_json({'cmd' => $cmd, 'arguments' => $args}); };
+    # allow symbolic references
+    no strict 'refs';    ## no critic
+    *$AUTOLOAD = sub { my ($self, $args) = @_; return $self->_send_json({cmd => $cmd, arguments => $args}); };
     goto &$AUTOLOAD;     # Restart the new routine.
 }
 
@@ -176,50 +195,67 @@ sub _send_json {
     my $json = $JSON->encode($cmd);
 
     croak "no backend running" unless ($self->{to_child});
-    my $wb = syswrite($self->{to_child}, "$json\n");
-    die "syswrite failed $!" unless ($wb == length($json) + 1);
+    my $wb = syswrite($self->{to_child}, "$json");
+    die "syswrite failed $!" unless ($wb == length($json));
 
     my $rsp = _read_json($self->{from_child});
     unless ($rsp) {
         close($self->{from_child});
         $self->{from_child} = undef;
         $self->stop();
-        return undef;
+        return;
     }
-    return $rsp->{'rsp'};
+    return $rsp->{rsp};
 }
 
+# hash for keeping state
+our $sockets;
+
 # utility function
-sub _read_json($) {
+sub _read_json {
     my ($socket) = @_;
 
-    my $rsp = '';
-    my $s   = IO::Select->new();
+    my $fd = fileno($socket);
+    if (!exists $sockets->{$fd}) {
+        $sockets->{$fd} = JSON->new();
+    }
+
+    my $JSON = $sockets->{$fd};
+
+    my $s = IO::Select->new();
     $s->add($socket);
 
     my $hash;
 
-    # make sure we read the answer completely
-    while (!$hash) {
-        # starting a IPMI host can take a while, so we need to be patient
-        my @res = $s->can_read(300);
+    # starting a IPMI host can take a while, so we need to be patient
+
+    # the goal here is to find the end of the next valid JSON - and don't
+    # add more data to it. As the backend sends things unasked, we might
+    # run into the next message otherwise
+    while (1) {
+        $hash = $JSON->incr_parse();
+        if ($hash) {
+            if ($hash->{QUIT}) {
+                print "received magic close\n";
+                return;
+            }
+            return $hash;
+        }
+
+        # wait for next read
+        my @res = $s->can_read;
         unless (@res) {
+            my $E = $!;    # save the error
             backend::baseclass::write_crash_file();
-            confess "ERROR: timeout reading JSON reply: $!\n";
+            confess "ERROR: timeout reading JSON reply: $E\n";
         }
+
         my $qbuffer;
-        my $bytes = sysread($socket, $qbuffer, 1);
-        if (!$bytes) { diag("sysread failed: $!"); return undef; }
-        $rsp .= $qbuffer;
-        if ($rsp eq $backend::baseclass::MAGIC_PIPE_CLOSE_STRING) {
-            print "received magic close\n";
-            return undef;
-        }
-        if ($rsp !~ m/\n/) { next; }
-        $hash = eval { JSON::decode_json($rsp); };
+        my $bytes = sysread($socket, $qbuffer, 8000);
+        if (!$bytes) { diag("sysread failed: $!"); return; }
+        $JSON->incr_parse($qbuffer);
     }
 
-    #print STDERR "read json " . JSON::to_json($hash) . "\n";
     return $hash;
 }
 

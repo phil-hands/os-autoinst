@@ -1,22 +1,54 @@
-package backend::vnc_backend;
-use strict;
-use base ('backend::baseclass');
+# Copyright © 2009-2013 Bernhard M. Wiedemann
+# Copyright © 2012-2015 SUSE LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along
+# with this program; if not, see <http://www.gnu.org/licenses/>.
 
+package consoles::vnc_base;
+use strict;
+use warnings;
+use base ('consoles::console');
+
+use consoles::VNC;
 use Time::HiRes qw(usleep gettimeofday);
 
 use feature qw/say/;
 use Data::Dumper qw(Dumper);
 use Carp qw(confess cluck carp croak);
 
-sub connect_vnc($$) {
-    my ($self, $args) = @_;
-    if ($self->{vnc}) {
-        close($self->{vnc}->socket);
-        sleep(1);
-    }
+sub screen {
+    my ($self) = @_;
+    return $self;
+}
 
-    $self->{vnc} = backend::VNC->new($args);
-    # try to log in; this may fail a few times
+sub activate {
+    my ($self) = @_;
+    $self->connect_vnc($self->{args});
+    return $self->SUPER::activate;
+}
+
+sub disable() {
+    my ($self) = @_;
+    close($self->{vnc}->socket) if ($self->{vnc} && $self->{vnc}->socket);
+    $self->{vnc} = undef;
+}
+
+sub connect_vnc {
+    my ($self, $args) = @_;
+
+    CORE::say __FILE__. ":" . __LINE__ . ":" . bmwqemu::pp($args);
+    $self->{vnc} = consoles::VNC->new($args);
+    # try to log in, this may fail a few times
     for my $i (1 .. 10) {
         my @connection_error;
         eval {
@@ -26,7 +58,7 @@ sub connect_vnc($$) {
         if ($@) {
             push @connection_error, $@;
             if ($i > 7) {
-                $self->close_pipes();
+                $self->disable();
                 die join("\n", @connection_error);
             }
             else {
@@ -38,19 +70,19 @@ sub connect_vnc($$) {
         }
     }
 
-    $self->capture_screenshot();
     return $self->{vnc};
 }
 
-sub request_screen_update($ ) {
+sub request_screen_update {
     my ($self) = @_;
     return unless $self->{vnc};
     # drain the VNC socket before polling for a new update
     $self->{vnc}->update_framebuffer();
     $self->{vnc}->send_update_request();
+    return;
 }
 
-sub capture_screenshot($ ) {
+sub current_screen {
     my ($self) = @_;
     return unless $self->{vnc};
 
@@ -68,41 +100,10 @@ sub capture_screenshot($ ) {
 
     $self->{vnc}->update_framebuffer();
     return unless $self->{vnc}->_framebuffer;
-    $self->enqueue_screenshot($self->{vnc}->_framebuffer);
+    return $self->{vnc}->_framebuffer;
 }
 
-# this is called for all sockets ready to read from. return 1 for success.
-sub check_socket {
-    my ($self, $fh) = @_;
-
-    if ($self->{vnc}) {
-        if ($fh == $self->{vnc}->socket) {
-            # FIXME: polling the VNC socket is not part of the backend
-            # select loop, because IO::Select and read() should not be
-            # mixed, according to the docs.  So this should be dead
-            # code.  Remove once no tests die here for a while.
-            die "this should be dead code.";
-        }
-    }
-    # This was not for me.  Try baseclass.
-    return $self->SUPER::check_socket($fh);
-}
-
-sub close_pipes() {
-    my ($self) = @_;
-
-    close($self->{vnc}->socket) if ($self->{vnc} && $self->{vnc}->socket);
-    $self->{vnc} = undef;
-
-    $self->SUPER::close_pipes();
-}
-
-# to be overwritten e.g. in qemu to check stderr
-sub special_socket($) {
-    return 0;
-}
-
-sub type_string($$) {
+sub type_string {
     my ($self, $args) = @_;
 
     # speed limit: 15bps.  VNC has key up and key down over the wire,
@@ -131,21 +132,27 @@ sub type_string($$) {
     }
 
     for my $letter (split("", $args->{text})) {
-        $letter = $self->map_letter($letter);
-        $self->{vnc}->send_mapped_key($letter);
-        $self->run_capture_loop(undef, $seconds_per_keypress, $seconds_per_keypress * .9);
+        my $charmap = {
+            "-"  => 'minus',
+            "\t" => 'tab',
+            "\n" => 'ret',
+            "\b" => 'backspace',
+            "\e" => 'esc'
+        };
+        $letter = $charmap->{$letter} || $letter;
+        $self->{vnc}->map_and_send_key($letter);
+        $self->{backend}->run_capture_loop(undef, $seconds_per_keypress, $seconds_per_keypress * .9);
     }
     return {};
 }
 
-sub send_key($) {
+sub send_key {
     my ($self, $args) = @_;
 
-    bmwqemu::diag "send_mapped_key '" . $args->{key} . "'";
     # FIXME the max_interval logic from type_string should go here, no?
     # and really, the screen should be checked for settling after key press...
-    $self->{vnc}->send_mapped_key($args->{key});
-    $self->run_capture_loop(undef, .2, .19);
+    $self->{vnc}->map_and_send_key($args->{key});
+    $self->backend->run_capture_loop(undef, .2, .19);
     return {};
 }
 
@@ -161,7 +168,7 @@ sub mouse_hide {
 
     bmwqemu::diag "mouse_move $self->{mouse}->{x}, $self->{mouse}->{y}";
     $self->{vnc}->mouse_move_to($self->{mouse}->{x}, $self->{mouse}->{y});
-    return {'absolute' => $self->{vnc}->absolute};
+    return {absolute => $self->{vnc}->absolute};
 
 }
 
