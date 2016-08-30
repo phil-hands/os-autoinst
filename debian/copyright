@@ -3,11 +3,12 @@ Upstream-Name: os-autoinst
 Source: https://github.com/os-autoinst/os-autoinst
 
 Files: *
-Copyright: ??
+Copyright: 2009-2013 Bernhard M. Wiedemann
+           2012-2016 SUSE LLC
 License: GPL-2+
 
 Files: debian/*
-Copyright: 2015 Hideki Yamane <henrich@debian.org>
+Copyright: 2015-2016 Hideki Yamane <henrich@debian.org>
 License: GPL-2+
 
 License: GPL-2+
