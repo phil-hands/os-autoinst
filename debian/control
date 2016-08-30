@@ -10,6 +10,17 @@ Build-Depends: debhelper (>= 9.20160403), pkg-config,
                tesseract-ocr,
                libfftw3-dev,
                libsndfile1-dev,
+               libfile-which-perl,
+               libmojolicious-perl,
+               libtest-compile-perl,
+               libipc-system-simple-perl,
+               libclass-accessor-perl,
+               libperl-critic-perl,
+               libnet-dbus-perl,
+               libcrypt-des-perl,
+               libipc-run-perl,
+               libnet-ssh2-perl,
+               libxml-libxml-perl,
 Standards-Version: 3.9.8
 Homepage: https://os-autoinst.github.io/openQA/
 Vcs-Git: https://anonscm.debian.org/git/collab-maint/os-autoinst.git
