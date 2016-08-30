@@ -32,7 +32,7 @@ Depends: ${shlibs:Depends}, ${misc:Depends},
          qemu-kvm, ffmpeg2theora, optipng,
          libmojolicious-perl, libcrypt-des-perl, libyaml-perl,
          libdata-dump-perl, libclass-accessor-perl, libcarp-always-perl,
-         git, gocr, sox,
+         git, gocr, sox, python,
 Enhances: openqa
 Recommends: vinagre, multimon, eatmydata
 Description: automated testing of Operating Systems
