@@ -28,3 +28,8 @@ override_dh_auto_install:
 	    $(CURDIR)/debian/os-autoinst/usr/bin/isotovideo.real
 	install -m 0755 $(CURDIR)/debian/isotovideo.sh \
 	    $(CURDIR)/debian/os-autoinst/usr/bin/isotovideo
+
+override_dh_fixperms:
+	dh_fixperms
+	find $(CURDIR)/debian/os-autoinst/usr/lib/*/os-autoinst/ \
+             -name "*.pm" -exec chmod -x {} \;
