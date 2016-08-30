@@ -44,5 +44,5 @@ Description: automated testing of Operating Systems
  on top of a newly installed OS.
  .
  os-autoinst can be executed alone, but is currently designed to be executed
- together with openQA, the web user interface that allows to run more than
+ together with openQA, the web user interface that allows one to run more than
  one os-autoinst instance at the same time.
