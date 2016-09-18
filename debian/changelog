@@ -1,10 +1,11 @@
-os-autoinst (4.3-2) UNRELEASED; urgency=medium
+os-autoinst (4.3+git20160919-1) UNRELEASED; urgency=medium
 
+  * taken from git repo
   * debian/control
     - fix Vcs-Browser 
     - change "Depends: qemu-kvm | qemu" to satisfy dependency in some arch.
 
- -- Hideki Yamane <henrich@debian.org>  Mon, 19 Sep 2016 04:31:57 +0900
+ -- Hideki Yamane <henrich@debian.org>  Mon, 19 Sep 2016 04:42:30 +0900
 
 os-autoinst (4.3-1) unstable; urgency=medium
 
