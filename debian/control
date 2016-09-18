@@ -21,6 +21,13 @@ Build-Depends: debhelper (>= 9.20160403), pkg-config,
                libipc-run-perl,
                libnet-ssh2-perl,
                libxml-libxml-perl,
+               libdevel-cover-perl,
+               libtest-output-perl,
+               libtest-pod-perl,
+               libtry-tiny-perl,
+               libpod-coverage-perl,
+               libtest-fatal-perl,
+               libtest-mockmodule-perl,
 Standards-Version: 3.9.8
 Homepage: https://os-autoinst.github.io/openQA/
 Vcs-Git: https://anonscm.debian.org/git/collab-maint/os-autoinst.git

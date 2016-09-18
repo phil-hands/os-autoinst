@@ -4,6 +4,9 @@ os-autoinst (4.3+git20160919-1) UNRELEASED; urgency=medium
   * debian/control
     - fix Vcs-Browser 
     - change "Depends: qemu-kvm | qemu" to satisfy dependency in some arch.
+    - add Build-Depends: libdevel-cover-perl,libtest-output-perl, 
+      libtest-pod-perl, libtry-tiny-perl, libpod-coverage-perl,
+      libtest-mockmodule-perl and libtest-fatal-perl to enable tests
   * debian/patches
     - drop 0001-use-fputs-rather-than-fprintf-to-avoid-format-not-a-.patch
       merged upstream.
