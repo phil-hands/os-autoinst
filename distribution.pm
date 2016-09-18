@@ -36,11 +36,12 @@ sub add_console {
     my ($self, $testapi_console, $backend_console, $backend_args) = @_;
 
     my %class_names = (
-        'tty-console' => 'ttyConsole',
-        'ssh-xterm'   => 'sshXtermVt',
-        'ssh-virtsh'  => 'sshVirtsh',
-        'vnc-base'    => 'vnc_base',
-        'local-Xvnc'  => 'localXvnc'
+        'tty-console'  => 'ttyConsole',
+        'ssh-xterm'    => 'sshXtermVt',
+        'ssh-virtsh'   => 'sshVirtsh',
+        'vnc-base'     => 'vnc_base',
+        'local-Xvnc'   => 'localXvnc',
+        'ssh-iucvconn' => 'sshIucvconn'
     );
     my $required_type = $class_names{$backend_console} || $backend_console;
     my $location      = "consoles/$required_type.pm";
@@ -59,7 +60,7 @@ sub x11_start_program {
     $timeout ||= 6;
     $options ||= {};
 
-    bmwqemu::mydie("TODO: implement x11 start for your distri " . testapi::get_var('DISTRI'));
+    die "TODO: implement x11_start_program for your distri " . testapi::get_var('DISTRI');
 }
 
 sub ensure_installed {
@@ -72,17 +73,17 @@ sub ensure_installed {
         testapi::x11_start_program("su -c 'yum -y install @pkglist'", 4, {terminal => 1});
     }
     else {
-        bmwqemu::mydie("TODO: implement package install for your distri " . testapi::get_var('DISTRI'));
+        die "TODO: implement 'ensure_installed' for your distri " . testapi::get_var('DISTRI');
     }
     if ($testapi::password) { testapi::type_password; testapi::send_key("ret", 1); }
     wait_still_screen(7, 90);    # wait for install
 }
 
-sub become_root() {
+sub become_root {
     my ($self) = @_;
 
     testapi::script_sudo("bash", 0);    # become root
-    testapi::script_run("test $(id -u) -eq 0 && echo 'imroot' > /dev/$testapi::serialdev");
+    testapi::script_run("test $(id -u) -eq 0 && echo 'imroot' > /dev/$testapi::serialdev", 0);
     testapi::wait_serial("imroot", 5) || die "Root prompt not there";
     testapi::script_run("cd /tmp");
 }
@@ -91,18 +92,32 @@ sub become_root() {
 
 script_run($program, [$wait_seconds])
 
-Run $program (by assuming the console prompt and typing it).
-Wait for idle before  and after.
+Run I<$program> (by assuming the console prompt and typing the command). After that, echo
+hashed command to serial line and wait for it in order to detect execution is finished.
+To avoid waiting, use I<$wait_seconds> 0.
+
+<Returns> exit code received from I<$program>, or 0 in case of C<not> waiting for I<$program>
+to return.
 
 =cut
 
 sub script_run {
-
     # start console application
-    my ($self, $name, $wait) = @_;
+    my ($self, $cmd, $wait) = @_;
+    $wait //= $bmwqemu::default_timeout;
 
-    testapi::type_string "$name\n";
-    testapi::wait_idle($wait);
+    testapi::type_string "$cmd";
+    if ($wait > 0) {
+        my $str = testapi::hashed_string("SR$cmd$wait");
+        testapi::type_string " ; echo $str-\$?- > /dev/$testapi::serialdev\n";
+        my $res = testapi::wait_serial(qr/$str-\d+-/, $wait);
+        return unless $res;
+        return ($res =~ /$str-(\d+)-/)[0];
+    }
+    else {
+        testapi::send_key 'ret';
+        return;
+    }
 }
 
 =head2 script_sudo
@@ -118,12 +133,22 @@ $wait_seconds
 sub script_sudo {
     my ($self, $prog, $wait) = @_;
 
+    $wait //= 10;
+
+    my $str;
+    if ($wait > 0) {
+        $str  = testapi::hashed_string("SS$prog$wait");
+        $prog = "$prog; echo $str > /dev/$testapi::serialdev";
+    }
     testapi::type_string "sudo $prog\n";
     if (testapi::check_screen "sudo-passwordprompt", 3) {
         testapi::type_password;
         testapi::send_key "ret";
     }
-    testapi::wait_idle($wait);
+    if ($str) {
+        return testapi::wait_serial($str, $wait);
+    }
+    return;
 }
 
 1;

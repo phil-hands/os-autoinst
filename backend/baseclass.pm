@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2015 SUSE LLC
+# Copyright © 2012-2016 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -18,23 +18,24 @@
 package backend::baseclass;
 use strict;
 use warnings;
-use threads;
 use Carp qw(cluck carp confess);
 use JSON qw( to_json );
 use File::Copy qw(cp);
 use File::Basename;
 use Time::HiRes qw(gettimeofday tv_interval);
+use POSIX qw(_exit);
 use bmwqemu;
 use IO::Select;
 require IPC::System::Simple;
 use autodie qw(:all);
+use myjsonrpc;
 
-use Data::Dumper;
+use Net::SSH2;
 use feature qw(say);
 
 my $framecounter = 0;    # screenshot counter
 
-# should be a singleton - and only useful in backend thread
+# should be a singleton - and only useful in backend process
 our $backend;
 
 use parent qw(Class::Accessor::Fast);
@@ -42,9 +43,9 @@ __PACKAGE__->mk_accessors(
     qw(
       update_request_interval last_update_request screenshot_interval
       last_screenshot _last_screenshot_name last_image
-      reference_screenshot interactive_mode
-      assert_screen_tags assert_screen_needles assert_screen_deadline
-      assert_screen_fails assert_screen_last_check
+      reference_screenshot assert_screen_tags assert_screen_needles assert_screen_deadline
+      assert_screen_fails assert_screen_last_check stall_detected
+      reload_needles
       ));
 
 sub new {
@@ -56,9 +57,8 @@ sub new {
     return $self;
 }
 
-# runs in the thread to deserialize VNC commands
+# runs in the backend process to deserialize VNC commands
 sub handle_command {
-
     my ($self, $cmd) = @_;
 
     my $func = $cmd->{cmd};
@@ -75,6 +75,12 @@ sub die_handler {
     $backend->close_pipes();
 }
 
+sub backend_signalhandler {
+    my ($sig) = @_;
+    bmwqemu::diag("backend got $sig");
+    $backend->stop_vm;
+}
+
 sub run {
     my ($self, $cmdpipe, $rsppipe) = @_;
 
@@ -82,6 +88,7 @@ sub run {
     $backend = $self;
 
     $SIG{__DIE__} = \&die_handler;
+    $SIG{TERM}    = \&backend_signalhandler;
 
     my $io = IO::Handle->new();
     $io->fdopen($cmdpipe, "r") || die "r fdopen $!";
@@ -95,13 +102,13 @@ sub run {
 
     printf STDERR "$$: cmdpipe %d, rsppipe %d\n", fileno($self->{cmdpipe}), fileno($self->{rsppipe});
 
-    bmwqemu::diag "started mgmt loop with thread id " . threads->tid();
+    bmwqemu::diag "started mgmt loop with pid $$";
 
     $self->{select} = IO::Select->new();
     $self->{select}->add($self->{cmdpipe});
 
     $self->last_update_request("-Inf" + 0);
-    $self->last_screenshot("-Inf" + 0);
+    $self->last_screenshot(undef);
     $self->screenshot_interval($bmwqemu::vars{SCREENSHOTINTERVAL} || .5);
     $self->update_request_interval($self->screenshot_interval());
 
@@ -112,7 +119,7 @@ sub run {
 
     $self->run_capture_loop($self->{select});
 
-    bmwqemu::diag("management thread exit at " . POSIX::strftime("%F %T", gmtime));
+    bmwqemu::diag("management process exit at " . POSIX::strftime("%F %T", gmtime));
 }
 
 use List::Util qw(min);
@@ -155,6 +162,12 @@ running, e.g. to do some fast or slow motion.
 sub run_capture_loop {
     my ($self, $select, $timeout, $update_request_interval, $screenshot_interval) = @_;
     my $starttime = gettimeofday;
+
+    if (!$self->last_screenshot) {
+        my $now = gettimeofday;
+        $self->last_screenshot($now);
+    }
+
     eval {
         while (1) {
 
@@ -176,6 +189,12 @@ sub run_capture_loop {
                 $time_to_update_request = ($update_request_interval // $self->update_request_interval);
             }
 
+            # if we got stalled for a long time, we assume bad hardware and report it
+            if ($self->assert_screen_last_check && $now - $self->last_screenshot > $self->screenshot_interval * 20) {
+                $self->stall_detected(1);
+                bmwqemu::diag sprintf("WARNING: There is some problem with your environment, we detected a stall for %d seconds", $now - $self->last_screenshot);
+            }
+
             my $time_to_screenshot = ($screenshot_interval // $self->screenshot_interval) - ($now - $self->last_screenshot);
             if ($time_to_screenshot <= 0) {
                 $self->capture_screenshot();
@@ -186,23 +205,26 @@ sub run_capture_loop {
             my $time_to_next = min($time_to_screenshot, $time_to_update_request, $time_to_timeout);
             if (defined $select) {
                 my ($read_set, $write_set) = IO::Select->select($select, $select, undef, $time_to_next);
-
                 for my $fh (@$read_set) {
                     unless ($self->check_socket($fh, 0)) {
                         die "huh! $fh\n";
                     }
+                    # don't check for further sockets after this one as
+                    # check_socket can have side effects on the sockets
+                    # (e.g. console resets), so better take the next socket
+                    # next time
+                    $write_set = [];
+                    last;
                 }
                 for my $fh (@$write_set) {
                     unless ($self->check_socket($fh, 1)) {
                         die "huh! $fh\n";
                     }
+                    last;
                 }
-
             }
             else {
-                # "select" used to emulate "sleep"
-                # (coolo) no idea why susanne did this
-                select(undef, undef, undef, $time_to_next);    ## no critic
+                sleep($time_to_next);
             }
         }
     };
@@ -226,21 +248,8 @@ sub start_encoder {
     return;
 }
 
-sub get_last_mouse_set {
-    my ($self) = @_;
-    return $self->{mouse};
-}
-
-sub post_start_hook {
-    my ($self) = @_;
-
-    # ignored by default
-    return 0;
-}
-
 sub start_vm {
     my ($self) = @_;
-    $self->{mouse} = {x => undef, y => undef};
     $self->{started} = 1;
     $self->start_encoder();
     return $self->do_start_vm();
@@ -257,7 +266,7 @@ sub stop_vm {
         $self->{started} = 0;
     }
     $self->close_pipes();    # does not return
-    return {};
+    return;
 }
 
 sub alive {
@@ -268,7 +277,7 @@ sub alive {
         }
         else {
             bmwqemu::diag("ALARM: backend.run got deleted! - exiting...");
-            alarm 3;
+            _exit(1);
         }
     }
     return 0;
@@ -311,19 +320,16 @@ sub cont { notimplemented }
 
 sub can_handle {
     my ($self, $args) = @_;
-    return {};    # sorry, no
+    return;    # sorry, no
 }
 
 sub do_extract_assets { notimplemented }
-sub status            { notimplemented }
+
+sub is_shutdown {
+    return -1;
+}
 
 ## MAY be overwritten:
-
-sub get_backend_info {
-    # returns hashref
-    my ($self) = @_;
-    return {};
-}
 
 sub cpu_stat {
     # vm's would return
@@ -331,10 +337,24 @@ sub cpu_stat {
     return [];
 }
 
+# helper function to make sure a screenshot is written
+sub write_img {
+    my ($self, $image, $filename) = @_;
+
+    return if (!$image);
+
+    if ($filename && !-f $filename) {
+        $image->write($filename) || return;
+    }
+    return $filename;
+}
+
 sub enqueue_screenshot {
     my ($self, $image) = @_;
 
     return unless $image;
+
+    my $starttime = gettimeofday;
 
     $image = $image->scale(1024, 768);
 
@@ -349,18 +369,19 @@ sub enqueue_screenshot {
     my $sim = 0;
     $sim = $lastscreenshot->similarity($image) if $lastscreenshot;
 
+    my $mt1 = gettimeofday;
+
     # 54 is based on t/data/user-settings-*
-    if ($sim > 54) {
-        symlink(basename($self->_last_screenshot_name), $filename) || warn "failed to create $filename symlink: $!\n";
-    }
-    else {    # new
-        $image->write($filename) || die "write $filename";
+    if ($sim <= 54) {
+        # don't write a new screenshot by default not to waste cycles
+        $self->write_img($image, $filename) || die "write $filename";
         $self->last_image($image);
         $self->_last_screenshot_name($filename);
         no autodie qw(unlink);
         unlink($lastlink);
         symlink(basename($self->_last_screenshot_name), $lastlink);
     }
+
     if ($self->{encoder_pipe}) {
         if ($sim > 50) {    # we ignore smaller differences
             $self->{encoder_pipe}->print("R\n");
@@ -371,6 +392,11 @@ sub enqueue_screenshot {
         }
         $self->{encoder_pipe}->flush();
     }
+    my $d = gettimeofday - $starttime;
+    if ($d > $self->screenshot_interval) {
+        bmwqemu::diag sprintf("WARNING: enqueue_screenshot took %.2f seconds - slow IO? (opencv: %.2f - encoder: %.2f)", $d, $mt1 - $starttime, gettimeofday - $mt1);
+    }
+    return;
 }
 
 sub close_pipes {
@@ -383,11 +409,10 @@ sub close_pipes {
 
     return unless $self->{rsppipe};
 
-    # XXX: perl does not really close the fd here due to threads!?
-    print "sending magic and exit\n";
+    bmwqemu::diag "sending magic and exit";
     $self->{rsppipe}->print('{"QUIT":1}');
     close($self->{rsppipe}) || die "close $!\n";
-    threads->exit();
+    _exit(0);
 }
 
 # this is called for all sockets ready to read from
@@ -396,14 +421,15 @@ sub check_socket {
 
     if ($self->{cmdpipe} && $fh == $self->{cmdpipe}) {
         return 1 if $write;
-        my $cmd = backend::driver::_read_json($self->{cmdpipe});
+        my $cmd = myjsonrpc::read_json($self->{cmdpipe});
 
         if ($cmd->{cmd}) {
-            my $rsp = $self->handle_command($cmd);
+            my $rsp = {rsp => ($self->handle_command($cmd) // 0)};
+            $rsp->{json_cmd_token} = $cmd->{json_cmd_token};
             if ($self->{rsppipe}) {    # the command might have closed it
                 my $JSON = JSON->new()->convert_blessed();
-                my $json = $JSON->encode({rsp => $rsp});
-                $self->{rsppipe}->print("$json\n");
+                my $json = $JSON->encode($rsp);
+                $self->{rsppipe}->print($json);
             }
         }
         else {
@@ -416,7 +442,7 @@ sub check_socket {
 }
 
 ###################################################################
-## access other consoles from the test case thread
+## access other consoles from the test case process
 
 # There can be two vnc backends (local Xvnc or remote vnc) and
 # there can be several terminals on the local Xvnc.
@@ -446,6 +472,17 @@ sub select_console {
     $self->{current_screen}  = $selected_console->screen;
     $self->capture_screenshot();
     return {activated => $activated};
+}
+
+sub reset_consoles {
+    my ($self, $args) = @_;
+
+    # we iterate through all consoles
+    for my $console (keys %{$testapi::distri->{consoles}}) {
+        #next if ($console eq 'x3270');
+        $self->reset_console({testapi_console => $console});
+    }
+    return;
 }
 
 sub reset_console {
@@ -494,6 +531,16 @@ sub send_key() {
     return $self->bouncer('send_key', $args);
 }
 
+sub hold_key() {
+    my ($self, $args) = @_;
+    return $self->bouncer('hold_key', $args);
+}
+
+sub release_key() {
+    my ($self, $args) = @_;
+    return $self->bouncer('release_key', $args);
+}
+
 sub type_string() {
     my ($self, $args) = @_;
     return $self->bouncer('type_string', $args);
@@ -514,6 +561,10 @@ sub mouse_button() {
     return $self->bouncer('mouse_button', $args);
 }
 
+sub get_last_mouse_set() {
+    my ($self, $args) = @_;
+    return $self->bouncer('get_last_mouse_set', $args);
+}
 
 sub capture_screenshot {
     my ($self) = @_;
@@ -617,14 +668,13 @@ sub wait_serial {
 
 # set_reference_screenshot and similiarity_to_reference are necessary to
 # implement wait_still and wait_changed functions in the tests without having
-# to transfer the screenshot into the test thread
+# to transfer the screenshot into the test process
 sub set_reference_screenshot {
     my ($self, $args) = @_;
 
     $self->reference_screenshot($self->last_image);
     return;
 }
-
 
 sub similiarity_to_reference {
     my ($self, $args) = @_;
@@ -645,8 +695,9 @@ sub wait_idle {
 
 sub set_tags_to_assert {
     my ($self, $args) = @_;
-    my $mustmatch = $args->{mustmatch};
-    my $timeout = $args->{timeout} // $bmwqemu::default_timeout;
+    my $mustmatch     = $args->{mustmatch};
+    my $timeout       = $args->{timeout} // $bmwqemu::default_timeout;
+    my $reloadneedles = $args->{reloadneedles} || 0;
 
     # get the array reference to all matching needles
     my $needles = [];
@@ -679,13 +730,15 @@ sub set_tags_to_assert {
     $mustmatch = join('_', @tags);
 
     if (!@$needles) {
-        diag("NO matching needles for $mustmatch");
+        bmwqemu::diag("NO matching needles for $mustmatch");
     }
 
     $self->assert_screen_deadline(time + $timeout);
     $self->assert_screen_fails([]);
     $self->assert_screen_needles($needles);
     $self->assert_screen_last_check(undef);
+    $self->stall_detected(0);
+    $self->reload_needles($reloadneedles);
     # store them for needle reload event
     $self->assert_screen_tags(\@tags);
     return {tags => \@tags};
@@ -695,6 +748,13 @@ sub _time_to_assert_screen_deadline {
     my ($self) = @_;
 
     return $self->assert_screen_deadline - time;
+}
+
+sub reduce_deadline {
+    my ($self) = @_;
+
+    $self->assert_screen_deadline(time);
+    return;
 }
 
 sub _failed_screens_to_json {
@@ -717,8 +777,7 @@ sub _failed_screens_to_json {
         my ($img, $failed_candidates, $testtime, $similarity, $filename) = @$l;
         my $h = {
             candidates => $failed_candidates,
-            filename   => $filename
-        };
+            filename   => $self->write_img($img, $filename)};
         push(@json_fails, $h);
     }
 
@@ -730,39 +789,59 @@ sub _failed_screens_to_json {
 sub check_asserted_screen {
     my ($self, $args) = @_;
 
-    my $img          = $self->last_image;
-    my $img_filename = $self->_last_screenshot_name;
-
-    my $n = $self->_time_to_assert_screen_deadline;
-    if ($n < 0) {
-        my ($foundneedle, $failed_candidates) = $img->search($self->assert_screen_needles, 0, 1);
-        if ($self->interactive_mode) {
-            $self->freeze_vm();
-            return {waiting_for_needle => 1, filename => $img_filename, candidates => $failed_candidates};
-        }
-        my $failed_screens = $self->assert_screen_fails;
-        if (!@$failed_screens) {
-            push(@$failed_screens, [$img, $failed_candidates, 0, 1000, $img_filename]);
-        }
-        return $self->_failed_screens_to_json;
-    }
-
+    my $img = $self->last_image;
     if (!$img) {    # no screenshot yet to search on
         return;
     }
+
+    my $img_filename = $self->_last_screenshot_name;
+
+    my $n = $self->_time_to_assert_screen_deadline;
+
     my $search_ratio = 0.02;
     $search_ratio = 1 if ($n % 5 == 0);
 
     my ($oldimg, $old_search_ratio) = @{$self->assert_screen_last_check || ['', 0]};
 
-    if ($img_filename eq $oldimg && $old_search_ratio >= $search_ratio) {
-        diag("no change $n");
-        return;
+    if ($n < 0) {
+        # one last big search
+        $search_ratio = 1;
+    }
+    else {
+        if ($img_filename eq $oldimg && $old_search_ratio >= $search_ratio) {
+            bmwqemu::diag("no change $n");
+            return;
+        }
     }
 
-    my ($foundneedle, $failed_candidates) = $self->last_image->search($self->assert_screen_needles, 0, $search_ratio);
+    my $starttime = gettimeofday;
+
+    my ($foundneedle, $failed_candidates) = $img->search($self->assert_screen_needles, 0, $search_ratio);
+
     if ($foundneedle) {
-        return {filename => $img_filename, found => $foundneedle, candidates => $failed_candidates};
+        $self->assert_screen_last_check(undef);
+        return {filename => $self->write_img($img, $img_filename), found => $foundneedle, candidates => $failed_candidates};
+    }
+
+    my $d = gettimeofday - $starttime;
+    if ($d > $self->screenshot_interval) {
+        bmwqemu::diag sprintf("WARNING: check_asserted_screen took %.2f seconds - make your needles more specific", $d);
+    }
+
+    if ($n < 0) {
+        # make sure we recheck later
+        $self->assert_screen_last_check(undef);
+
+        if ($self->stall_detected) {
+            backend::baseclass::write_crash_file();
+            bmwqemu::mydie "assert_screen fails, but we detected a timeout in the process, so we abort";
+        }
+        my $failed_screens = $self->assert_screen_fails;
+        # store the final mismatch
+        push(@$failed_screens, [$img, $failed_candidates, 0, 1000, $img_filename]);
+        my $hash = $self->_failed_screens_to_json;
+        $hash->{filename} = $self->write_img($img, $img_filename);
+        return $hash;
     }
 
     if ($search_ratio == 1) {
@@ -770,7 +849,7 @@ sub check_asserted_screen {
         # results of partial searching are rather confusing
 
         # as the images create memory pressure, we only save quite different images
-        # the last screen is handled automatically and the first needle is only interesting
+        # the last screen is handled automatically and the first screen is only interesting
         # if there are no others
         my $sim            = 29;
         my $failed_screens = $self->assert_screen_fails;
@@ -786,7 +865,7 @@ sub check_asserted_screen {
             _reduce_to_biggest_changes($failed_screens, 20);
         }
     }
-    diag("no match $n");
+    bmwqemu::diag("no match $n");
     $self->assert_screen_last_check([$img_filename, $search_ratio]);
     return;
 }
@@ -825,19 +904,24 @@ sub cont_vm {
 
 sub last_screenshot_name {
     my ($self, $args) = @_;
-    return {filename => $self->_last_screenshot_name};
+    return {filename => $self->write_img($self->last_image, $self->_last_screenshot_name)};
 }
 
-sub interactive_assert_screen {
+sub verify_image {
     my ($self, $args) = @_;
-    $self->interactive_mode($args->{interactive});
-    return;
+    my $imgpath   = $args->{imgpath};
+    my $mustmatch = $args->{mustmatch};
+
+    my $img = tinycv::read($imgpath);
+    my $needles = needle::tags($mustmatch) || [];
+
+    my ($foundneedle, $failed_candidates) = $img->search($needles, 0, 1);
+    if ($foundneedle) {
+        return {found => $foundneedle, candidates => $failed_candidates};
+    }
+    return {candidates => $failed_candidates};
 }
 
-sub stop_assert_screen {
-    my ($self, $args) = @_;
-    return;
-}
 
 sub retry_assert_screen {
     my ($self, $args) = @_;
@@ -848,9 +932,96 @@ sub retry_assert_screen {
         }
         needle::init();
     }
+    # reset timeout otherwise continue wait_forneedle might just fail if stopped too long than timeout
+    if ($args->{timeout}) {
+        $self->assert_screen_deadline(time + $args->{timeout});
+    }
     $self->cont_vm;
-    # short timeout, we're already there
-    $self->set_tags_to_assert({mustmatch => $self->assert_screen_tags, timeout => 5});
+    # do not need to retry in 5 seconds but contining SUT if continue_waitforneedle
+    if ($args->{reload_needles}) {
+        # short timeout, we're already there
+        $self->set_tags_to_assert({mustmatch => $self->assert_screen_tags, timeout => 5, reloadneedles => 1});
+
+    }
+    return;
+}
+
+# shared between svirt and s390 backend
+sub new_ssh_connection {
+    my ($self, %args) = @_;
+
+    my $ssh = Net::SSH2->new;
+
+    # Retry 5 times, in case of the guest is not running yet
+    my $counter = 5;
+    while ($counter > 0) {
+        if ($ssh->connect($args{hostname})) {
+            $args{username} ||= 'root';
+
+            if ($args{password}) {
+                $ssh->auth(username => $args{username}, password => $args{password});
+            }
+            else {
+                # this relies on agent to be set up correctly
+                $ssh->auth_agent($args{username});
+            }
+            bmwqemu::diag "Connection to $args{username}\@$args{hostname} established" if $ssh->auth_ok;
+            last;
+        }
+        else {
+            bmwqemu::diag "Could not connect to $args{username}\@$args{hostname}, Retry";
+            sleep(10);
+            $counter--;
+            next;
+        }
+    }
+    die "Failed to login to $args{username}\@$args{hostname}" unless $ssh->auth_ok;
+
+    return $ssh;
+}
+
+# open another ssh connection to grab the serial console
+sub start_ssh_serial {
+    my ($self, %args) = @_;
+
+    $self->stop_ssh_serial;
+
+    $self->{serial} = $self->new_ssh_connection(%args);
+    my $chan = $self->{serial}->channel();
+    die "No channel found" unless $chan;
+    $self->{serial_chan} = $chan;
+    $chan->blocking(0);
+    $chan->pty(1);
+    $self->{select}->add($self->{serial}->sock);
+    return $chan;
+}
+
+sub check_ssh_serial {
+    my ($self, $fh) = @_;
+
+    if ($self->{serial} && $self->{serial}->sock == $fh) {
+        my $chan = $self->{serial_chan};
+        my $line = <$chan>;
+        if ($line) {
+            print $line;
+            open(my $serial, '>>', $self->{serialfile});
+            print $serial $line;
+            close($serial);
+        }
+        return 1;
+    }
+    return;
+}
+
+sub stop_ssh_serial {
+    my ($self) = @_;
+
+    if (!$self->{serial}) {
+        return;
+    }
+    $self->{select}->remove($self->{serial}->sock);
+    $self->{serial}->disconnect;
+    $self->{serial} = undef;
     return;
 }
 

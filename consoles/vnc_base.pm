@@ -25,6 +25,7 @@ use Time::HiRes qw(usleep gettimeofday);
 use feature qw/say/;
 use Data::Dumper qw(Dumper);
 use Carp qw(confess cluck carp croak);
+use Try::Tiny;
 
 sub screen {
     my ($self) = @_;
@@ -43,34 +44,44 @@ sub disable() {
     $self->{vnc} = undef;
 }
 
+sub get_last_mouse_set {
+    my ($self) = @_;
+    return $self->{mouse};
+}
+
 sub connect_vnc {
     my ($self, $args) = @_;
 
+    $self->{mouse} = {x => undef, y => undef};
+
     CORE::say __FILE__. ":" . __LINE__ . ":" . bmwqemu::pp($args);
     $self->{vnc} = consoles::VNC->new($args);
+    my $endtime = time + ($args->{connect_timeout} || 10);
+
     # try to log in, this may fail a few times
-    for my $i (1 .. 10) {
+    while (1) {
         my @connection_error;
-        eval {
+        my $vnc = try {
+            print "trying to login\n";
             local $SIG{__DIE__};
             $self->{vnc}->login();
-        };
-        if ($@) {
+            CORE::say __FILE__. ":" . __LINE__ . ":done\n";
+            return $self->{vnc};
+        }
+        catch {
             push @connection_error, $@;
-            if ($i > 7) {
+            if (time > $endtime) {
+                printf "%d $endtime\n", time;
                 $self->disable();
                 die join("\n", @connection_error);
             }
-            else {
-                sleep 1;
-            }
-        }
-        else {
-            last;
-        }
+            sleep 1;
+            return;
+        };
+        return $vnc if $vnc;
     }
-
-    return $self->{vnc};
+    # impossible to reach
+    return;
 }
 
 sub request_screen_update {
@@ -156,15 +167,32 @@ sub send_key {
     return {};
 }
 
+sub hold_key {
+    my ($self, $args) = @_;
+    $self->{vnc}->map_and_send_key($args->{key}, 1);
+    $self->backend->run_capture_loop(undef, .2, .19);
+    return {};
+}
+
+sub release_key {
+    my ($self, $args) = @_;
+    $self->{vnc}->map_and_send_key($args->{key}, 0);
+    $self->backend->run_capture_loop(undef, .2, .19);
+    return {};
+}
+
 sub mouse_hide {
     my ($self, $args) = @_;
+    $args->{border_offset} //= 0;
 
     $self->{mouse}->{x} = $self->{vnc}->width - 1;
     $self->{mouse}->{y} = $self->{vnc}->height - 1;
 
-    my $border_offset = int($args->{border_offset});
-    $self->{mouse}->{x} -= $border_offset;
-    $self->{mouse}->{y} -= $border_offset;
+    if (defined $args->{border_offset}) {
+        my $border_offset = int($args->{border_offset});
+        $self->{mouse}->{x} -= $border_offset;
+        $self->{mouse}->{y} -= $border_offset;
+    }
 
     bmwqemu::diag "mouse_move $self->{mouse}->{x}, $self->{mouse}->{y}";
     $self->{vnc}->mouse_move_to($self->{mouse}->{x}, $self->{mouse}->{y});
@@ -174,6 +202,7 @@ sub mouse_hide {
 
 sub mouse_set {
     my ($self, $args) = @_;
+    die "Need x/y arguments" unless (defined $args->{x} && defined $args->{y});
 
     # TODO: for framebuffers larger than 1024x768, we need to upscale
     $self->{mouse}->{x} = int($args->{x});

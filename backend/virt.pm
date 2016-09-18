@@ -1,5 +1,4 @@
-# Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2015 SUSE LLC
+# Copyright © 2016 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -14,23 +13,22 @@
 # You should have received a copy of the GNU General Public License along
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 
-# This provides a mean to test things without requiring a real backend
-package t::test_driver;
-
+package backend::virt;
 use strict;
-use Carp;
+use warnings;
+use base ('backend::baseclass');
+use testapi qw/get_var/;
+use bmwqemu;
 
 sub new {
-    my $class = shift;
-
-    my $hash;
-    $hash->{cmds} = [];
-    return bless $hash, $class;
+    my ($class) = @_;
+    my $self = $class->SUPER::new;
+    $bmwqemu::vars{QEMURAM}  //= 1024;
+    $bmwqemu::vars{QEMUCPUS} //= 1;
+    return $self;
 }
 
-sub type_string {
-    my ($self, $args) = @_;
-    push(@{$self->{cmds}}, 'type_string', $args);
-}
 
 1;
+# vim: set sw=4 et:
+

@@ -18,14 +18,8 @@ package bmwqemu;
 use strict;
 use warnings;
 use Time::HiRes qw(sleep gettimeofday);
-use Digest::MD5;
 use IO::Socket;
 
-use ocr;
-use cv;
-use needle;
-use threads;
-use threads::shared;
 use Thread::Queue;
 use POSIX;
 use Term::ANSIColor;
@@ -38,39 +32,24 @@ use base 'Exporter';
 use Exporter;
 
 our $VERSION;
-our @EXPORT = qw(diag fileContent save_vars);
+our @EXPORT    = qw(fileContent save_vars);
+our @EXPORT_OK = qw(diag);
 
 use backend::driver;
 require IPC::System::Simple;
 use autodie qw(:all);
 
-use distribution;
-
 sub mydie;
 
 $| = 1;
 
-# shared vars
 
 our $default_timeout = 30;    # assert timeout, 0 is a valid timeout
 our $idle_timeout    = 19;    # wait_idle 0 makes no sense
-my $prestandstillwarning : shared = 0;
 
 my @ocrrect;
-share(@ocrrect);
 
-our $interactive_mode;
-our $waiting_for_new_needle;
 our $screenshotpath = "qemuscreenshot";
-
-# shared vars end
-
-# list of files that are used to control the behavior
-our %control_files = (
-    reload_needles_and_retry => "reload_needles_and_retry",
-    interactive_mode         => "interactive_mode",
-    stop_waitforneedle       => "stop_waitforneedle",
-);
 
 # global vars
 
@@ -110,8 +89,6 @@ sub save_vars() {
     return;
 }
 
-share($vars{SCREENSHOTINTERVAL});    # to adjust at runtime
-
 sub result_dir() {
     return "testresults";
 }
@@ -123,6 +100,8 @@ our $scriptdir;
 
 sub init {
     load_vars();
+
+    $bmwqemu::vars{BACKEND} ||= "qemu";
 
     # remove directories for asset upload
     remove_tree("assets_public");
@@ -143,9 +122,6 @@ sub init {
     $| = 1;
     select($oldfh);
 
-    cv::init();
-    require tinycv;
-
     die "DISTRI undefined\n" . pp(\%vars) . "\n" unless $vars{DISTRI};
 
     unless ($vars{CASEDIR}) {
@@ -159,8 +135,6 @@ sub init {
         }
         die "can't determine test directory for $vars{DISTRI}\n" unless $vars{CASEDIR};
     }
-
-    testapi::init();
 
     # defaults
     $vars{QEMUPORT} ||= 15222;
@@ -210,18 +184,23 @@ sub set_ocr_rect {
 
 # util and helper functions
 
+sub get_timestamp {
+    my $t = gettimeofday;
+    return sprintf "%s.%04d ", (POSIX::strftime "%H:%M:%S", gmtime($t)), 10000 * ($t - int($t));
+}
+
 sub print_possibly_colored {
     my ($text, $color) = @_;
 
     if (($direct_output && !$istty) || !$direct_output) {
-        $logfd && print $logfd "$text\n";
+        $logfd && print $logfd get_timestamp() . "$$ $text\n";
     }
     if ($istty || !$logfd) {
         if ($color) {
-            print STDERR colored($text, $color) . "\n";
+            print STDERR colored(get_timestamp() . "$$ " . $text, $color) . "\n";
         }
         else {
-            print STDERR "$text\n";
+            print STDERR get_timestamp() . "$$ $text\n";
         }
     }
     return;
@@ -233,30 +212,31 @@ sub diag {
 }
 
 sub fctres {
-    my $fname   = shift;
-    my @fparams = @_;
-    print_possibly_colored ">>> $fname: @fparams", 'green';
+    my ($text, $fname) = @_;
+
+    $fname //= (caller(1))[3];
+    print_possibly_colored ">>> $fname: $text", 'green';
     return;
 }
 
 sub fctinfo {
-    my $fname   = shift;
-    my @fparams = @_;
+    my ($text, $fname) = @_;
 
-    print_possibly_colored "::: $fname: @fparams", 'yellow';
+    $fname //= (caller(1))[3];
+    print_possibly_colored "::: $fname: $text", 'yellow';
     return;
 }
 
 sub fctwarn {
-    my $fname   = shift;
-    my @fparams = @_;
+    my ($text, $fname) = @_;
 
-    print_possibly_colored "!!! $fname: @fparams", 'red';
+    $fname //= (caller(1))[3];
+    print_possibly_colored "!!! $fname: $text", 'red';
     return;
 }
 
 sub modstart {
-    my $text = sprintf "\n||| %s at %s", join(' ', @_), POSIX::strftime("%F %T", gmtime);
+    my $text = sprintf "||| %s at %s", join(' ', @_), POSIX::strftime("%F %T", gmtime);
     print_possibly_colored $text, 'bold';
     return;
 }
@@ -274,7 +254,7 @@ sub update_line_number {
         my ($package, $filename, $line, $subroutine, $hasargs, $wantarray, $evaltext, $is_require, $hints, $bitmask, $hinthash) = caller($i);
         last unless $filename;
         next unless $filename =~ m/$ending$/;
-        print "Debug: $filename:$line called $subroutine\n";
+        print get_timestamp() . "Debug: $filename:$line called $subroutine\n";
         last;
     }
     return;
@@ -289,7 +269,7 @@ sub pp {
 }
 
 sub log_call {
-    my $fname = shift;
+    my $fname = (caller(1))[3];
     update_line_number();
     my @result;
     while (my ($key, $value) = splice(@_, 0, 2)) {
@@ -315,17 +295,6 @@ sub fileContent {
 
 # backend management
 
-sub init_backend {
-    my ($name) = @_;
-    $backend = backend::driver->new($name);
-    return $backend;
-}
-
-sub start_vm() {
-    return unless $backend;
-    return $backend->start_vm();
-}
-
 sub stop_vm() {
     return unless $backend;
     my $ret = $backend->stop();
@@ -337,20 +306,10 @@ sub stop_vm() {
 }
 
 sub mydie {
-    log_call('mydie', cause_of_death => \@_);
+    my ($cause_of_death) = @_;
+    log_call(cause_of_death => $cause_of_death);
     croak "mydie";
 }
-
-sub alive() {
-    if (defined $backend) {
-
-        # backend will kill me when
-        # backend.run has been deleted
-        return $backend->alive();
-    }
-    return 0;
-}
-
 
 # runtime information gathering functions end
 
@@ -365,30 +324,17 @@ sub save_json_file {
     return rename("$fn.new", $fn);
 }
 
-sub save_status {
-    my $result = {};
-    $result->{interactive} = $interactive_mode       ? 1                 : 0;
-    $result->{needinput}   = $waiting_for_new_needle ? 1                 : 0;
-    $result->{running}     = current_test            ? ref(current_test) : '';
-    $result->{backend} = $backend->get_info() if $backend;
-
-    return save_json_file($result, result_dir . "/status.json");
-}
-
-sub clean_control_files {
-    no autodie qw(unlink);    # control files might not exist
-    for my $file (values %control_files) {
-        unlink($file);
-    }
-    return;
-}
-
 sub scale_timeout {
     my ($timeout) = @_;
     return $timeout * ($vars{TIMEOUT_SCALE} // 1);
 }
 
-# just a random string useful for pseudo security or temporary files
+=head2 random_string
+
+  random_string([$count]);
+
+Just a random string useful for pseudo security or temporary files.
+=cut
 sub random_string {
     my ($count) = @_;
     $count //= 4;
@@ -396,6 +342,16 @@ sub random_string {
     my @chars = ('a' .. 'z', 'A' .. 'Z');
     $string .= $chars[rand @chars] for 1 .. $count;
     return $string;
+}
+
+sub hashed_string {
+    fctwarn '@DEPRECATED: Use testapi::hashed_string instead';
+    return testapi::hashed_string(@_);
+}
+
+sub wait_for_one_more_screenshot {
+    # sleeping for one second should ensure that one more screenshot is taken
+    sleep 1;
 }
 
 1;

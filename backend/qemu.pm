@@ -16,8 +16,7 @@
 
 package backend::qemu;
 use strict;
-use base ('backend::baseclass');
-use threads;
+use base ('backend::virt');
 use File::Path qw/mkpath/;
 use File::Temp ();
 use Time::HiRes qw(sleep gettimeofday);
@@ -40,10 +39,6 @@ sub new {
     $self->{pid}         = undef;
     $self->{children}    = [];
     $self->{pidfilename} = 'qemu.pid';
-
-    # make sure to set environment variables in the main thread
-    # exec uses the %ENV of the main thread
-    $ENV{QEMU_AUDIO_DRV} = "none";
 
     return $self;
 }
@@ -79,13 +74,13 @@ sub power {
         $self->_send_hmp("system_reset");
     }
     elsif ($action eq 'off') {
-        $self->handle_qmp_command({"execute" => "quit"});
+        $self->handle_qmp_command({execute => 'quit'});
     }
 }
 
 sub eject_cd {
     my $self = shift;
-    $self->handle_qmp_command({"execute" => "eject", "arguments" => {"device" => "cd0"}});
+    $self->handle_qmp_command({execute => 'eject', arguments => {device => 'cd0'}});
 }
 
 sub cpu_stat {
@@ -110,15 +105,15 @@ sub kill_qemu {
 
     # already gone?
     my $ret = waitpid($pid, WNOHANG);
-    print STDERR "waitpid for $pid returned $ret\n";
+    diag "waitpid for $pid returned $ret";
     return if ($ret == $pid || $ret == -1);
 
-    printf STDERR "sending TERM to qemu pid: %d\n", $pid;
+    diag "sending TERM to qemu pid: $pid";
     kill('TERM', $pid);
     for my $i (1 .. 5) {
         sleep 1;
         $ret = waitpid($pid, WNOHANG);
-        print STDERR "waitpid for $pid returned $ret\n";
+        diag "waitpid for $pid returned $ret";
         last if ($ret == $pid);
     }
     unless ($ret == $pid) {
@@ -132,7 +127,7 @@ sub kill_qemu {
         kill('TERM', $pid);
         for my $i (1 .. 5) {
             $ret = waitpid($pid, WNOHANG);
-            print STDERR "waitpid for $pid returned $ret\n";
+            diag "waitpid for $pid returned $ret";
             last if ($ret == $pid);
             sleep 1;
         }
@@ -150,7 +145,8 @@ sub do_stop_vm {
 
 sub can_handle {
     my ($self, $args) = @_;
-    if ($args->{function} eq 'snapshots') {
+    my $vars = \%bmwqemu::vars;
+    if ($args->{function} eq 'snapshots' && $vars->{HDDFORMAT} ne 'raw') {
         return {ret => 1};
     }
     return;
@@ -160,7 +156,7 @@ sub save_snapshot {
     my ($self, $args) = @_;
     my $vmname = $args->{name};
     my $rsp    = $self->_send_hmp("savevm $vmname");
-    bmwqemu::diag "SAVED $vmname $rsp";
+    diag "SAVED $vmname $rsp";
     die unless ($rsp eq "savevm $vmname");
     return;
 }
@@ -170,15 +166,16 @@ sub load_snapshot {
     my $vmname = $args->{name};
     my $rsp    = $self->_send_hmp("loadvm $vmname");
     die unless ($rsp eq "loadvm $vmname");
-    $rsp = $self->handle_qmp_command({"execute" => "stop"});
-    $rsp = $self->handle_qmp_command({"execute" => "cont"});
+    $rsp = $self->handle_qmp_command({execute => 'stop'});
+    $rsp = $self->handle_qmp_command({execute => 'cont'});
     sleep(10);
     return $rsp;
 }
 
 sub runcmd {
     diag "running " . join(' ', @_);
-    return system(@_);
+    local $SIG{CHLD} = 'IGNORE';
+    return CORE::system(@_);
 }
 
 sub do_extract_assets {
@@ -186,13 +183,12 @@ sub do_extract_assets {
     my $hdd_num = $args->{hdd_num};
     my $name    = $args->{name};
     my $img_dir = $args->{dir};
-    $name =~ /\.([[:alnum:]]+)$/;
-    my $format = $1;
+    my $format  = $args->{format};
     if (!$format || $format !~ /^(raw|qcow2)$/) {
-        bmwqemu::diag "do_extract_assets: only raw and qcow2 formats supported $name $format\n";
+        bmwqemu::diag "do_extract_assets: only raw and qcow2 formats supported $name $format";
     }
     elsif (-f "raid/l$hdd_num") {
-        bmwqemu::diag "preparing hdd $hdd_num for upload as $name\n";
+        bmwqemu::diag "preparing hdd $hdd_num for upload as $name in $format";
         mkpath($img_dir);
         my @cmd = ('nice', 'ionice', 'qemu-img', 'convert', '-O', $format, "raid/l$hdd_num", "$img_dir/$name");
         if ($format eq 'raw') {
@@ -210,7 +206,7 @@ sub do_extract_assets {
         }
     }
     else {
-        bmwqemu::diag "do_extract_assets: hdd $hdd_num does not exist\n";
+        bmwqemu::diag "do_extract_assets: hdd $hdd_num does not exist";
     }
 }
 
@@ -282,30 +278,39 @@ sub start_qemu {
         die "no dmi data for '$vars->{LAPTOP}'\n" unless -d "$bmwqemu::scriptdir/dmidata/$vars->{LAPTOP}";
     }
 
+    if ($vars->{BOOT_HDD_IMAGE}) {
+        # skip dvd boot menu and boot directly from hdd
+        $vars->{BOOTFROM} //= 'c';
+    }
+
     my $iso = $vars->{ISO};
     # disk settings
     $vars->{NUMDISKS}  ||= 1;
     $vars->{HDDSIZEGB} ||= 10;
-    $vars->{CDMODEL}   ||= "virtio-scsi-pci";
+    $vars->{CDMODEL}   ||= "scsi-cd";
     if ($vars->{MULTIPATH}) {
-        $vars->{HDDMODEL}  ||= "virtio-scsi-pci";
+        $vars->{HDDMODEL}  ||= "scsi-hd";
         $vars->{HDDFORMAT} ||= "raw";
         $vars->{PATHCNT}   ||= 2;
     }
     $vars->{HDDMODEL}  ||= "virtio-blk";
     $vars->{HDDFORMAT} ||= "qcow2";
 
-    # TODO: we shouldn't use HDDMODEL resp CDMODEL to specify the
-    # controller.
-    # XXX: it is undefined if HDDMODEL and CDMODEL would use
-    # different kinds of virtio scsi
-    my $virtio_scsi_controller;
+    # Deprecated behaviour: set scsi controller using the value of the HDD or CD Model.
+    # Then set the HDD or CD model to an actual drive type.
     for my $var (qw/HDDMODEL CDMODEL/) {
         if ($vars->{$var} =~ /virtio-scsi.*/) {
-            $virtio_scsi_controller = $vars->{$var};
+            $vars->{SCSICONTROLLER} = $vars->{$var};
             $vars->{$var} = sprintf "scsi-%sd", lc substr $var, 0, 1;
         }
     }
+
+    # New behaviour: create default scsi controller for common scsi devices or use the
+    # controller type specified by the user.
+    if ($vars->{CDMODEL} eq 'scsi-cd' || $vars->{HDDMODEL} eq 'scsi-hd') {
+        $vars->{SCSICONTROLLER} ||= "virtio-scsi-pci";
+    }
+
     # network settings
     $vars->{NICMODEL} ||= "virtio-net";
     $vars->{NICTYPE}  ||= "user";
@@ -328,14 +333,15 @@ sub start_qemu {
     }
     elsif ($vars->{OFW}) {
         $vars->{QEMUVGA} ||= "std";
+        $vars->{QEMUMACHINE} = "usb=off";
         push(@vgaoptions, '-g', '1024x768');
+        $use_usb_kbd = 1;
     }
     else {
         $vars->{QEMUVGA} ||= "cirrus";
     }
     push(@vgaoptions, "-vga", $vars->{QEMUVGA}) if $vars->{QEMUVGA};
 
-    $vars->{QEMUCPUS} ||= 1;
     if (defined($vars->{RAIDLEVEL})) {
         $vars->{NUMDISKS} = 4;
     }
@@ -344,11 +350,13 @@ sub start_qemu {
     my @nicvlan;
     my @tapdev;
     my @tapscript;
+    my @tapdownscript;
 
-    @nicmac    = split /\s*,\s*/, $vars->{NICMAC}    if $vars->{NICMAC};
-    @nicvlan   = split /\s*,\s*/, $vars->{NICVLAN}   if $vars->{NICVLAN};
-    @tapdev    = split /\s*,\s*/, $vars->{TAPDEV}    if $vars->{TAPDEV};
-    @tapscript = split /\s*,\s*/, $vars->{TAPSCRIPT} if $vars->{TAPSCRIPT};
+    @nicmac        = split /\s*,\s*/, $vars->{NICMAC}        if $vars->{NICMAC};
+    @nicvlan       = split /\s*,\s*/, $vars->{NICVLAN}       if $vars->{NICVLAN};
+    @tapdev        = split /\s*,\s*/, $vars->{TAPDEV}        if $vars->{TAPDEV};
+    @tapscript     = split /\s*,\s*/, $vars->{TAPSCRIPT}     if $vars->{TAPSCRIPT};
+    @tapdownscript = split /\s*,\s*/, $vars->{TAPDOWNSCRIPT} if $vars->{TAPDOWNSCRIPT};
 
     my $num_networks = 1;
     $num_networks = @nicmac  if $num_networks < @nicmac;
@@ -368,13 +376,15 @@ sub start_qemu {
 
         $nicvlan[$i] //= 0;
     }
-    push @tapscript, "no" until @tapscript >= $num_networks;    #no TAPSCRIPT by default
+    push @tapscript,     "no" until @tapscript >= $num_networks;        #no TAPSCRIPT by default
+    push @tapdownscript, "no" until @tapdownscript >= $num_networks;    #no TAPDOWNSCRIPT by default
 
     # put it back to the vars for save_vars()
-    $vars->{NICMAC}    = join ',', @nicmac;
-    $vars->{NICVLAN}   = join ',', @nicvlan;
-    $vars->{TAPDEV}    = join ',', @tapdev if $vars->{NICTYPE} eq "tap";
-    $vars->{TAPSCRIPT} = join ',', @tapscript if $vars->{NICTYPE} eq "tap";
+    $vars->{NICMAC}        = join ',', @nicmac;
+    $vars->{NICVLAN}       = join ',', @nicvlan;
+    $vars->{TAPDEV}        = join ',', @tapdev if $vars->{NICTYPE} eq "tap";
+    $vars->{TAPSCRIPT}     = join ',', @tapscript if $vars->{NICTYPE} eq "tap";
+    $vars->{TAPDOWNSCRIPT} = join ',', @tapdownscript if $vars->{NICTYPE} eq "tap";
 
 
     if ($vars->{NICTYPE} eq "vde") {
@@ -423,11 +433,19 @@ sub start_qemu {
             runcmd("/bin/dd", "if=/dev/zero", "count=1", "of=$basedir/l1");    # for LVM
         }
         elsif ($vars->{"HDD_$i"}) {
-            runcmd($qemuimg, "create", "$basedir/$i", "-f", "qcow2", "-b", $vars->{"HDD_$i"});
+            # default: same size as the original image
+            my @sizeopt = ();
+            # HDD_$i specific size
+            @sizeopt = ($vars->{"HDDSIZEGB_$i"} . "G") if $vars->{"HDDSIZEGB_$i"};
+            runcmd($qemuimg, "create", "$basedir/$i", "-f", "qcow2", "-b", $vars->{"HDD_$i"}, @sizeopt);
             symlink($i, "$basedir/l$i") or die "$!\n";
         }
         else {
-            runcmd($qemuimg, "create", "$basedir/$i", "-f", $vars->{HDDFORMAT}, $vars->{HDDSIZEGB} . "G");
+            # default: generic hdd size
+            my @sizeopt = ($vars->{HDDSIZEGB} . "G");
+            # HDD_$i specific size
+            @sizeopt = ($vars->{"HDDSIZEGB_$i"} . "G") if $vars->{"HDDSIZEGB_$i"};
+            runcmd($qemuimg, "create", "$basedir/$i", "-f", $vars->{HDDFORMAT}, @sizeopt);
             symlink($i, "$basedir/l$i") or die "$!\n";
         }
     }
@@ -451,7 +469,7 @@ sub start_qemu {
         $SIG{__DIE__} = undef;    # overwrite the default - just exit
         my @params = ("-serial", "file:serial0", "-soundhw", "ac97", "-global", "isa-fdc.driveA=", @vgaoptions);
 
-        push(@params, '-m', $vars->{QEMURAM} || '1024');
+        push(@params, '-m', $vars->{QEMURAM});
 
         if ($vars->{QEMUMACHINE}) {
             push(@params, "-machine", $vars->{QEMUMACHINE});
@@ -461,12 +479,17 @@ sub start_qemu {
             push(@params, "-cpu", $vars->{QEMUCPU});
         }
 
+        if ($vars->{QEMU_VIRTIO_RNG}) {
+            push(@params, '-device', 'virtio-rng-pci');
+        }
+
         for (my $i = 0; $i < $num_networks; $i++) {
             if ($vars->{NICTYPE} eq "user") {
-                push(@params, '-netdev', "user,id=qanet$i");
+                my $nictype_user_options = $vars->{NICTYPE_USER_OPTIONS} ? ',' . $vars->{NICTYPE_USER_OPTIONS} : '';
+                push(@params, '-netdev', "user,id=qanet$i$nictype_user_options");
             }
             elsif ($vars->{NICTYPE} eq "tap") {
-                push(@params, '-netdev', "tap,id=qanet$i,ifname=$tapdev[$i],script=$tapscript[$i],downscript=no");
+                push(@params, '-netdev', "tap,id=qanet$i,ifname=$tapdev[$i],script=$tapscript[$i],downscript=$tapdownscript[$i]");
             }
             elsif ($vars->{NICTYPE} eq "vde") {
                 push(@params, '-netdev', "vde,id=qanet0,sock=$vars->{VDE_SOCKETDIR}/vde.ctl,port=$vars->{VDE_PORT}");
@@ -484,12 +507,17 @@ sub start_qemu {
             }
         }
 
-        if ($virtio_scsi_controller) {
+        if ($vars->{NBF}) {
+            push(@params, '-kernel', '/usr/share/qemu/ipxe.lkrn');
+            push(@params, '-append', "dhcp && sanhook iscsi:$vars->{WORKER_HOSTNAME}::3260:1:$vars->{NBF}");
+        }
+
+        if ($vars->{SCSICONTROLLER}) {
             # scsi devices need SCSI controller
-            push(@params, "-device", "$virtio_scsi_controller,id=scsi0");
+            push(@params, "-device", "$vars->{SCSICONTROLLER},id=scsi0");
             if ($vars->{MULTIPATH}) {
                 # add the second HBA
-                push(@params, "-device", "$virtio_scsi_controller,id=scsi1");
+                push(@params, "-device", "$vars->{SCSICONTROLLER},id=scsi1");
             }
         }
 
@@ -509,7 +537,7 @@ sub start_qemu {
             }
         }
 
-
+        my $cdbus = $vars->{CDMODEL} ne 'ide-cd' ? ',bus=scsi0.0' : '';
         if ($iso) {
             if ($vars->{USBBOOT}) {
                 push(@params, "-drive",  "if=none,id=usbstick,file=$iso,snapshot=on");
@@ -521,7 +549,7 @@ sub start_qemu {
                 # XXX: workaround for OVMF wanting to write NVvars into first FAT partition
                 # we need to replace -bios with proper pflash drive specification
                 $params[-1] .= ',snapshot=on' if $vars->{UEFI};
-                push(@params, '-device', "$vars->{CDMODEL},drive=cd0,bus=scsi0.0");
+                push(@params, '-device', "$vars->{CDMODEL},drive=cd0" . $cdbus);
             }
         }
 
@@ -530,7 +558,7 @@ sub start_qemu {
             my $i        = $k;
             $i =~ s/^ISO_//;
             push(@params, '-drive',  "media=cdrom,if=none,id=cd$i,format=raw,file=$addoniso");
-            push(@params, '-device', "$vars->{CDMODEL},drive=cd$i,bus=scsi0.0");
+            push(@params, '-device', "$vars->{CDMODEL},drive=cd$i" . $cdbus);
         }
 
         if ($arch_supports_boot_order) {
@@ -567,7 +595,10 @@ sub start_qemu {
         }
         if ($vars->{OFW}) {
             no warnings 'qw';
-            push(@params, qw/-device usb-ehci -device usb-tablet,bus=usb-bus.0/);
+            push(@params, qw/-device nec-usb-xhci -device usb-tablet/);
+        }
+        elsif ($vars->{ARCH} eq 'aarch64') {
+            push(@params, qw/-device nec-usb-xhci -device usb-tablet/);
         }
         else {
             push(@params, qw/-device usb-ehci -device usb-tablet/);
@@ -618,6 +649,9 @@ sub start_qemu {
         }
         bmwqemu::diag("starting: " . join(" ", @params));
 
+        # don't try to talk to the host's PA
+        $ENV{QEMU_AUDIO_DRV} = "none";
+
         # redirect qemu's output to the parent pipe
         open(STDOUT, ">&", $writer);
         open(STDERR, ">&", $writer);
@@ -640,6 +674,7 @@ sub start_qemu {
         {
             hostname => 'localhost',
             port     => 5900 + $bmwqemu::vars{VNC}});
+
     $vnc->backend($self);
     $self->select_console({testapi_console => 'sut'});
 
@@ -665,7 +700,7 @@ sub start_qemu {
     $flags = fcntl($self->{qmpsocket}, Fcntl::F_GETFL, 0) or die "can't getfl(): $!\n";
     $flags = fcntl($self->{qmpsocket}, Fcntl::F_SETFL, $flags | Fcntl::O_NONBLOCK) or die "can't setfl(): $!\n";
 
-    STDERR->printf("$$: hmpsocket %d, qmpsocket %d\n", fileno($self->{hmpsocket}), fileno($self->{qmpsocket}));
+    diag sprintf("hmpsocket %d, qmpsocket %d", fileno($self->{hmpsocket}), fileno($self->{qmpsocket}));
 
     fcntl($self->{qemupipe}, Fcntl::F_SETFL, Fcntl::O_NONBLOCK) or die "can't setfl(): $!\n";
 
@@ -673,10 +708,10 @@ sub start_qemu {
     my $line = $self->_read_hmp;
     print "WELCOME $line\n";
 
-    my $init = backend::driver::_read_json($self->{qmpsocket});
-    my $hash = $self->handle_qmp_command({"execute" => "qmp_capabilities"});
+    my $init = myjsonrpc::read_json($self->{qmpsocket});
+    my $hash = $self->handle_qmp_command({execute => 'qmp_capabilities'});
     if (0) {
-        $hash = $self->handle_qmp_command({"execute" => "query-commands"});
+        $hash = $self->handle_qmp_command({execute => 'query-commands'});
         die "no commands!" unless ($hash);
         print "COMMANDS " . JSON::to_json($hash, {pretty => 1}) . "\n";
     }
@@ -706,7 +741,7 @@ sub start_qemu {
     }
 
     print "Start CPU";
-    $self->handle_qmp_command({"execute" => "cont"});
+    $self->handle_qmp_command({execute => 'cont'});
 
     $self->{select}->add($self->{qemupipe});
 }
@@ -775,7 +810,7 @@ sub handle_qmp_command {
 
     my $hash;
     while (!$hash) {
-        $hash = backend::driver::_read_json($self->{qmpsocket});
+        $hash = myjsonrpc::read_json($self->{qmpsocket});
         if ($hash->{event}) {
             bmwqemu::diag "EVENT " . JSON::to_json($hash);
             # ignore
@@ -831,17 +866,17 @@ sub _send_hmp {
     return $self->_read_hmp;
 }
 
-sub status {
+sub is_shutdown {
     my ($self) = @_;
-    my $ret = $self->handle_qmp_command({"execute" => "query-status"});
-    return $ret->{return}->{status};
+    my $ret = $self->handle_qmp_command({execute => 'query-status'});
+    return ($ret->{return}->{status} || '') eq 'shutdown';
 }
 
 sub handle_hmp_command {
     my ($self, $hmp) = @_;
 
     my $line = $self->_send_hmp($hmp);
-    $self->{rsppipe}->print(JSON::to_json({"rsp" => $line}));
+    $self->{rsppipe}->print(JSON::to_json({rsp => $line}));
 }
 
 # this is called for all sockets ready to read from. return 1 if socket
@@ -890,12 +925,12 @@ sub wait_idle {
 sub freeze_vm {
     my ($self) = @_;
     # qemu specific - all other backends will crash
-    return $self->handle_qmp_command({"execute" => "stop"});
+    return $self->handle_qmp_command({execute => 'stop'});
 }
 
 sub cont_vm {
     my ($self) = @_;
-    return $self->handle_qmp_command({"execute" => "cont"});
+    return $self->handle_qmp_command({execute => 'cont'});
 }
 
 1;

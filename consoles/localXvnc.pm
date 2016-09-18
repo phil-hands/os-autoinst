@@ -62,6 +62,9 @@ sub activate {
     $self->{DISPLAY} = $display;
     sleep 1;
 
+    # we need a window manager for fullscreen apps to work
+    system("DISPLAY=$display icewm -c $bmwqemu::scriptdir/consoles/icewm.cfg &");
+
     return;
 }
 

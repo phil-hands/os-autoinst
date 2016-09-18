@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2015 SUSE LLC
+# Copyright © 2012-2016 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -72,7 +72,6 @@ sub finish() {
 #    terminal_status => "s3270 status line, see man s3270",
 # }
 
-
 sub send_3270() {
     my ($self, $command, %arg) = @_;
     $command //= '';
@@ -111,64 +110,67 @@ sub send_3270() {
     return $out;
 }
 
+sub ensure_screen_update {
+    my ($self) = @_;
+    # # TODO we capture_screenshot here to ensure
+    # # no screen content is lost in the video.  It is
+    # # a hacky work around until this loop is properly
+    # # integrated with the baseclass run_capture_loop
+    $self->{backend}->request_screen_update();
+    usleep(5_000);
+    $self->{backend}->capture_screenshot();
+    $self->send_3270("Clear");
+}
+
 ###################################################################
 # expect_3270
 #       [, buffer_full => qr/MORE\.\.\./]
 #       [, buffer_ready => qr/RUNNING/ ]
+#       [, expected_status => qr/X E D I T/ ]
 #       [, output_delim => "one-line NEEDLE"]
-#       [, flush_lines => qr/^ +$/]
+#       [, delete_lines => qr/^ +$/]
 #       [, timeout => 1 ]
 #       [, clear_buffer => 0 ]
 
-# Pretend the 3270 was a serial terminal where you can wait for some
-# specific output to show up.  Return all output up to that match.
-# Save remaining screen content for the next call.
+# Pretending the 3270 was a serial terminal where you can wait for some
+# specific output to show up. Returns all output up to that match.
+# Saves remaining screen content for the next call.
 
-# Assume the screen to be partitioned in three areas:
+# Assuming the screen to be partitioned in three areas:
 #    output (all but the last two lines)
 #    input  (second to last line)
 #    status (last line)
 
-# If no output_delim is given, return as soon as the expected status
-# is reached (expected_status matches).
+# If no output_delim is given, returns as soon as the expected status
+# is reached ('expected_status' matches).
 
-# If the status line matches 'buffer_full', hit clear to get a re-draw
+# If the status line matches 'buffer_full', clear is called to get a re-draw
 # of pending further output, until the status line matches
 # 'buffer_ready'.
 
-# Flush all lines matching 'flush_lines'.
+# Deletes all lines from buffer matching 'delete_lines'.
 
-# Return stretch from last expect_3270 call up to & including line
-# matching 'output_delim', as array of lines.
+# Returns stretch from last expect_3270 call up to & including line
+# matching 'output_delim' as array of lines.
 
-# flush history since last expect_3270 call if(clear_buffer)
+# Clears buffer history since last expect_3270 call if(clear_buffer)
 
-# Die when timing out
+# Dies when timing out
 
-## FIXME FIXME FIXME redesign with three goals
-##
-##   1. only clear the screen when it's full, not all the time, thus
-##      cope with new incremental input in addition to something that
-##      is already captured.
-##
-##   2. don't block screenshots (see vnc_backend.pm type_string)
-##
-##   3. get something like expect_3270 for ssh sessions, too: no
-##      status line, no input line, no MORE...
+# potential point for improvement:
+#  - only clear the screen when it's full, not all the time, thus
+#    cope with new incremental input in addition to something that
+#    is already captured.
 sub expect_3270() {
     my ($self, %arg) = @_;
-    ### say Dumper \%arg;
 
-    $arg{buffer_full}  //= qr/MORE\.\.\./;
-    $arg{buffer_ready} //= qr/RUNNING/;
-    $arg{timeout}      //= 7;
-    $arg{clear_buffer} //= 0;
-    $arg{output_delim} //= undef;
-    if (!exists $arg{flush_lines}) {
-        $arg{flush_lines} = qr/^ +$/;
-    }
-
-    ### say Dumper \%arg;
+    $arg{buffer_full}     //= qr/MORE\.\.\./;
+    $arg{buffer_ready}    //= qr/RUNNING/;
+    $arg{expected_status} //= $arg{buffer_ready};
+    $arg{timeout}         //= 7;
+    $arg{clear_buffer}    //= 0;
+    $arg{output_delim}    //= undef;
+    $arg{delete_lines}    //= qr/^ +$/;
 
     if ($arg{clear_buffer}) {
         my $n = $self->{raw_expect_queue}->pending();
@@ -176,13 +178,9 @@ sub expect_3270() {
             $self->{raw_expect_queue}->dequeue_nb($n);
         }
     }
-
-    my $result = [];
-
+    my $result     = [];
     my $start_time = time();
-
     while (1) {
-
         my $r;
 
         my $we_had_new_output = 0;
@@ -200,9 +198,8 @@ sub expect_3270() {
             my @output_area = @$co;
 
 
-            if (defined $arg{flush_lines}) {
-                ### say Dumper $arg{flush_lines};
-                @output_area = grep !/$arg{flush_lines}/, @output_area;
+            if (defined $arg{delete_lines}) {
+                @output_area = grep !/$arg{delete_lines}/, @output_area;
             }
 
             if (@output_area > 0) {
@@ -214,25 +211,11 @@ sub expect_3270() {
 
             # if there is MORE..., go and grab it.
             if ($status_line =~ /$arg{buffer_full}/) {
-                # # FIXME: we capture_screenshot here to ensure
-                # # no screen content is lost in the video.  It is
-                # # a hacky work around until this loop is properly
-                # # integrated with the baseclass run_capture_loop
-                $self->{backend}->request_screen_update();
-                usleep(5_000);
-                $self->{backend}->capture_screenshot();
-                $self->send_3270("Clear");
+                $self->ensure_screen_update();
                 next;
             }
 
-            ### say Dumper \@output_area;
-            ### say Dumper $input_line;
-            ### say Dumper $status_line;
-
-            # If the status line is not buffer_ready, some computation
-            # is still going on.  Wait for more Output.
-
-            if ($status_line !~ /$arg{buffer_ready}/) {
+            if ($status_line !~ /$arg{expected_status}/) {
                 # if the timeout is not over, wait for more output
                 my $elapsed_time = time() - $start_time;
                 if ($elapsed_time < $arg{timeout}) {
@@ -245,19 +228,18 @@ sub expect_3270() {
                 while (my $line = $self->{raw_expect_queue}->dequeue_nb()) {
                     push @$result, $line;
                 }
-
-                confess "status line matches neither buffer_ready nor buffer_full:\n" . Dumper($result) . $status_line;
+                confess "expect_3270: timed out waiting for 'expected_status'.\n" . "  waiting for ${\Dumper \%arg}\n" . "  last output:\n" . Dumper($result) . $status_line;
             }
 
+            die "status line must match 'buffer_ready'" unless ($status_line =~ /$arg{buffer_ready}/);
         }
 
-        # No more host output is pending.  The status line matches
-        # buffer_ready.  We have some output in the raw_expect_queue,
-        # possibly from a previous run, btw!
+        # No more host output is pending. We have some output in the raw_expect_queue,
+        # possibly from a previous run
 
-        # If we are looking for an output_delimiter, look for that.
+        # If *not* looking for output_delim, we reached 'buffer_ready' and just return the output buffer
         if (!defined $arg{output_delim}) {
-            # no need to wait for something special.  just return what you have...
+            # no need to wait for something special. We just return what we have...
             while (my $line = $self->{raw_expect_queue}->dequeue_nb()) {
                 push @$result, $line;
             }
@@ -277,31 +259,19 @@ sub expect_3270() {
             last;
         }
 
-        # The queue is empty!
+        # The queue is empty. If we got so far and we had some output on the
+        # screen the last time, clear the screen so we don't grab the same
+        # stuff again.
 
-        # If we got so far and we had some output on the screen the
-        # last time, clear the screen so we don't grab the same stuff
-        # again.
-
-        # FIXME: The better alternative solution to the same problem
+        # TODO The better alternative solution to the same problem
         # would be to remember lines that were not updated since the
         # last Snap(Ascii) and to thus avoid duplicate lines.
 
         # For now we have to live with having a clear screen.
 
         if ($we_had_new_output) {
-            # # FIXME: we capture_screenshot here to ensure
-            # # no screen content is lost in the video.  It is
-            # # a hacky work around until this loop is properly
-            # # integrated with the baseclass run_capture_loop
-            $self->{backend}->request_screen_update();
-            usleep(5_000);
-            $self->{backend}->capture_screenshot();
-            $self->send_3270("Clear");
+            $self->ensure_screen_update();
         }
-
-        ### say "===================================================================";
-        ### say Dumper %arg;
 
         # wait for new output from the host.
         my $elapsed_time = time() - $start_time;
@@ -310,8 +280,6 @@ sub expect_3270() {
         {
             confess "expect_3270: timed out.\n" . "  waiting for ${\Dumper \%arg}\n" . "  last output:\n" . Dumper($result);
         }
-        next;
-
     }
 
     # tracing output
@@ -329,11 +297,9 @@ sub wait_output() {
     }
     else {
         return 0
-          unless $r->{command_output}[0] ne 'Wait: Timed out';
+          if $r->{command_output}[0] eq 'Wait: Timed out';
         confess "has the s3270 wait timeout failure response changed?\n" . Dumper $r;
     }
-
-
 }
 
 ###################################################################
@@ -403,9 +369,6 @@ sub nice_3270_status() {
     return \%nice_status;
 }
 
-
-###################################################################
-# connect to the host
 sub _connect_3270() {
     my ($self, $host) = @_;
 
@@ -426,8 +389,6 @@ sub _connect_3270() {
     return $r;
 }
 
-###################################################################
-# log in
 sub _login_guest() {
     my ($self, $guest, $password) = @_;
 
@@ -471,7 +432,7 @@ sub connect_and_login() {
     $reconnect_ok //= 0;
     my $r;
     ###################################################################
-    # try to connect exactly twice
+    # try to connect exactly trice
     for (my $count = 0; $count += 1;) {
 
         $r = $self->_connect_3270($self->{zVM_host});
@@ -480,7 +441,8 @@ sub connect_and_login() {
 
         # bail out if the host is in use
         # currently:  KILL THE GUEST
-        # TODO:  think about what to really do in this case.
+        # this should be fine as s390x guests should be reserved for
+        # os-autoinst use
 
         if (grep { /(?:RECONNECT|HCPLGA).*/ } @$r) {
             carp                                                                                      #
@@ -488,25 +450,23 @@ sub connect_and_login() {
               join("\n", @$r) . "\n";
 
             if ($count == 2) {
-                die                                                                                   #
-                  "Could not reclaim guest despite hard_shutdown.  this is odd.\n" .                  #
-                  "Is this machine possibly connected on another terminal?\n";
+                carp "Still connected, it's s390, so ... let's wait a bit\n";
+                # arbitrary
+                sleep 7;
+            }
+            elsif ($count == 3) {
+                die "Could not reclaim guest despite hard_shutdown and retrying multiple times. this is odd.\n" . "Is this machine possibly connected on another terminal?\n";
             }
 
             last if $reconnect_ok;
 
-            # shut down and reconnect
-            carp "trying hard shutdown...\n";
+            carp "trying hard shutdown and reconnect...\n";
             $self->cp_logoff_disconnect();
-
             next;
         }
-
         last;
-
     }
 }
-
 
 
 ###################################################################

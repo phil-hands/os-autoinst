@@ -1,5 +1,6 @@
 ACLOCAL_AMFLAGS = -I m4
 SUBDIRS = t debugviewer snd2png
+COVERAGE_THRESHOLD = 30.1
 
 doc_DATA = \
 	README.asciidoc \
@@ -9,41 +10,54 @@ doc_DATA = \
 	doc/testapi.html 
 
 backendexecdir = $(pkglibexecdir)/backend
-backendexec_SCRIPTS = \
+backendexec_DATA = \
 	backend/baseclass.pm \
 	backend/console_proxy.pm \
 	backend/driver.pm \
+	backend/generalhw.pm \
 	backend/ipmi.pm \
 	backend/qemu.pm \
 	backend/s390x.pm \
-	backend/svirt.pm
+	backend/svirt.pm \
+	backend/pvm.pm \
+	backend/virt.pm
 
 consolesexecdir = $(pkglibexecdir)/consoles
-consolesexec_SCRIPTS = \
+consolesexec_DATA = \
 	consoles/console.pm \
+	consoles/icewm.cfg \
 	consoles/localXvnc.pm \
 	consoles/remoteVnc.pm \
-	consoles/remoteWindow.pm \
 	consoles/s3270.pm \
 	consoles/sshX3270.pm \
 	consoles/sshVirtsh.pm \
+	consoles/sshIucvconn.pm \
 	consoles/sshXtermVt.pm \
 	consoles/ttyConsole.pm \
 	consoles/vnc_base.pm \
 	consoles/VNC.pm
 
-pkglibexec_SCRIPTS = \
+openqaexecdir = $(pkglibexecdir)/OpenQA
+openqaexec_DATA = \
+	OpenQA/Exceptions.pm
+
+# circumvent automake's test - possibly we really shouldn't install in /usr/lib though
+perlexecdir = $(pkglibexecdir)
+perlexec_DATA = \
 	autotest.pm \
 	basetest.pm \
 	bmwqemu.pm \
 	testapi.pm \
+	myjsonrpc.pm \
 	mmapi.pm \
 	lockapi.pm \
 	commands.pm \
 	distribution.pm \
 	ocr.pm \
 	cv.pm \
-	needle.pm \
+	needle.pm
+
+pkglibexec_SCRIPTS = \
 	crop.py \
 	os-autoinst-openvswitch
 
@@ -54,7 +68,6 @@ install-exec-hook:
 	sed -i -e "s,\$$sysdir = undef;,\$$sysdir = '$(pkglibexecdir)';," $(DESTDIR)$(pkglibexecdir)/cv.pm
 
 pkglibexec_FOLDERS = \
-	distri \
 	tools \
 	inst \
 	inst.d \
@@ -83,6 +96,7 @@ CLEANFILES = \
 	doc/testapi.html 
 
 PERL_MODULE = ppmclibs/blib/arch/auto/tinycv/tinycv.so
+OPENVSWITCH_SERVICE = systemd/os-autoinst-openvswitch.service
 
 ppmclibs/Makefile: ppmclibs/Makefile.PL
 	cd ppmclibs && \
@@ -90,6 +104,11 @@ ppmclibs/Makefile: ppmclibs/Makefile.PL
 
 $(PERL_MODULE): ppmclibs/Makefile
 	$(MAKE) -C ppmclibs
+
+$(OPENVSWITCH_SERVICE):
+	rm -f $@ $@.tmp
+	sed -e 's,@pkglibexecdir[@],$(pkglibexecdir),g' '$(top_srcdir)/$@.in' > '$(top_srcdir)/$@.tmp'
+	mv '$(top_srcdir)/$@.tmp' '$(top_srcdir)/$@'
 
 install-exec-local: $(PERL_MODULE)
 	$(MAKE) -C ppmclibs pure_install DESTDIR="$(DESTDIR)" INSTALLDIRS="$(INSTALLDIRS)"
@@ -99,7 +118,7 @@ all-local: $(PERL_MODULE)
 doc/%.html: %.pm
 	pod2html $< > $@
 
-install-data-local:
+install-data-local: $(OPENVSWITCH_SERVICE)
 	$(MKDIR_P) $(DESTDIR)/$(packagestatedir) ; \
 	for i in $(packagestate_DATA_FOLDERS) ; do \
 		cp -r $(top_srcdir)/$$i "$(DESTDIR)/$(packagestatedir)" ; \
@@ -108,9 +127,8 @@ install-data-local:
 	for i in $(pkglibexec_FOLDERS) ; do \
 		cp -r $(top_srcdir)/$$i "$(DESTDIR)/$(pkglibexecdir)" ; \
 	done
-	install -D -m 644 $(top_srcdir)/etc/os-autoinst/kvm2usb.yml "$(DESTDIR)/etc/os-autoinst/kvm2usb.yml"
 	install -D -m 644 $(top_srcdir)/etc/dbus-1/system.d/org.opensuse.os_autoinst.switch.conf "$(DESTDIR)/etc/dbus-1/system.d/org.opensuse.os_autoinst.switch.conf"
-	install -D -m 644 $(top_srcdir)/systemd/os-autoinst-openvswitch.service "$(DESTDIR)/usr/lib/systemd/system/os-autoinst-openvswitch.service"
+	install -D -m 644 "$(top_srcdir)/$(OPENVSWITCH_SERVICE)" "$(DESTDIR)/usr/lib/systemd/system/os-autoinst-openvswitch.service"
 
 uninstall-local:
 	for i in $(packagestate_DATA_FOLDERS) ; do \
@@ -140,7 +158,38 @@ distclean-local: clean-local
 check-local:
 	$(srcdir)/tools/tidy --check
 	PERL5LIB=tools/lib/perlcritic:$$PERL5LIB perlcritic --gentle --include Perl::Critic::Policy::HashKeyQuote $(srcdir)
+	$(MAKE) check-doc
+
+.PHONY: check-doc
+check-doc: check-doc-testapi
+
+.PHONY: check-doc-testapi
+check-doc-testapi:
+	[ -z "$$(podspell testapi.pm | spell)" ]
 
 clean-local:
 	@if test -e ppmclibs/Makefile; then $(MAKE) -C ppmclibs distclean; fi
 	-rm -rf *.tar.*
+	-rm -rf t/cover_db/
+
+t/cover_db/: check
+
+.PHONY: coverage-test
+coverage-test: t/cover_db/
+
+.PHONY: coverage
+coverage: coverage-html
+
+.PHONY: coverage-coveralls
+coverage-coveralls: t/cover_db/
+	(cd t && cover ${COVER_OPTS} -report coveralls)
+
+t/cover_db/coverage.html: t/cover_db/
+	(cd t && cover ${COVER_OPTS} -report html)
+
+.PHONY: coverage-html
+coverage-html: t/cover_db/coverage.html
+
+.PHONY: coverage-check
+coverage-check: t/cover_db/coverage.html
+	(cd t && ../tools/check_coverage ${COVERAGE_THRESHOLD})

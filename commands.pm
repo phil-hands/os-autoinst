@@ -16,13 +16,14 @@
 
 package commands;
 
-use threads;
-use threads::shared;
-
 use strict;
 use warnings;
 require IPC::System::Simple;
+use Try::Tiny;
+use Socket;
+use POSIX qw(_exit);
 use autodie qw(:all);
+use myjsonrpc;
 
 BEGIN {
     # https://github.com/os-autoinst/openQA/issues/450
@@ -35,6 +36,9 @@ use Mojo::IOLoop;
 use Mojo::Server::Daemon;
 
 use File::Basename;
+
+# a socket opened to isotovideo
+my $isotovideo;
 
 # borrowed from obs with permission from mls@suse.de to license as
 # GPLv2+
@@ -170,26 +174,55 @@ sub upload_file {
         mkdir($target) or die "$!";
     }
 
-    my $upname = basename($self->param('filename'));
+    my $upname   = $self->param('upname');
+    my $filename = basename($self->param('filename'));
+    # Only renaming the file if upname parameter has posted ie. from upload_logs()
+    # With this it won't renamed the file in case upload_assert and autoyast profile
+    # as those are not called from upload_logs.
+    if ($upname) {
+        $filename = basename($upname);
+    }
 
-    $upload->move_to("$target/$upname");
+    $upload->move_to("$target/$filename");
 
-    return $self->render(text => "OK: $upname\n");
+    return $self->render(text => "OK: $filename\n");
 }
-
-
-our $current_test_script : shared;
 
 sub current_script {
     my ($self) = @_;
-    return $self->render(data => $current_test_script);
+    return $self->reply->asset(Mojo::Asset::File->new(path => 'current_script'));
+}
+
+sub isotovideo_command {
+    # $c is the lite controller - not the package
+    my ($c, $commands) = @_;
+    my $cmd = $c->param('command');
+    return $c->reply->not_found unless grep { $cmd eq $_ } @$commands;
+    myjsonrpc::send_json($isotovideo, {cmd => $cmd, params => $c->req->query_params->to_hash});
+    $c->render(json => myjsonrpc::read_json($isotovideo));
+    return;
+}
+
+sub isotovideo_get {
+    my ($c) = @_;
+    return isotovideo_command($c, [qw/status version/]);
+}
+
+sub isotovideo_post {
+    my ($c) = @_;
+    return isotovideo_command($c, [qw/interactive stop_waitforneedle continue_waitforneedle reload_needles/]);
 }
 
 sub run_daemon {
     my ($port) = @_;
 
+    # allow up to 20GB - hdd images
+    $ENV{MOJO_MAX_MESSAGE_SIZE}   = 1024 * 1024 * 1024 * 20;
+    $ENV{MOJO_INACTIVITY_TIMEOUT} = 300;
+
     # avoid leaking token
     app->mode('production');
+    app->log->level('info');
 
     my $r          = app->routes;
     my $token_auth = $r->route("/$bmwqemu::vars{JOBTOKEN}");
@@ -213,23 +246,55 @@ sub run_daemon {
     $token_auth->get('/assets/#assettype/#assetname'          => \&get_asset);
     $token_auth->get('/assets/#assettype/#assetname/*relpath' => \&get_asset);
 
+    $token_auth->get('/isotovideo/#command' => \&isotovideo_get);
+    $token_auth->post('/isotovideo/#command' => \&isotovideo_post);
+
     # not known by default mojolicious
     app->types->type(oga => 'audio/ogg');
 
     # it's unlikely that we will ever use cookies, but we need a secret to shut up mojo
     app->secrets([$bmwqemu::vars{JOBTOKEN}]);
 
-    my $daemon = Mojo::Server::Daemon->new(app => app, listen => ["http://*:$port"]);
+    # listen to all IPv4 and IPv6 interfaces
+    my $daemon = Mojo::Server::Daemon->new(app => app, listen => ["http://[::]:$port"]);
     $daemon->silent;
     app->log->info("Daemon reachable under http://*:$port/$bmwqemu::vars{JOBTOKEN}/");
-    $daemon->run;
+    try {
+        $daemon->run;
+    }
+    catch {
+        print "failed to run daemon $_\n";
+        _exit(1);
+    };
 }
 
 sub start_server {
     my ($port) = @_;
 
-    my $thr = threads->create(\&run_daemon, $port);
-    return $thr;
+    my $child;
+    socketpair($child, $isotovideo, AF_UNIX, SOCK_STREAM, PF_UNSPEC)
+      or die "socketpair: $!";
+
+    $child->autoflush(1);
+    $isotovideo->autoflush(1);
+
+    my $pid = fork();
+    die "fork failed" unless defined $pid;
+
+    if ($pid == 0) {
+        $SIG{TERM} = 'DEFAULT';
+        $SIG{INT}  = 'DEFAULT';
+        $SIG{HUP}  = 'DEFAULT';
+        $SIG{CHLD} = 'DEFAULT';
+
+        close($child);
+        $0 = "$0: commands";
+        run_daemon($port);
+        _exit(0);
+    }
+    close($isotovideo);
+
+    return ($pid, $child);
 }
 
 1;

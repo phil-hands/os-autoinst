@@ -37,14 +37,12 @@ sub new {
     my $json;
     if (ref $jsonfile eq 'HASH') {
         $json = $jsonfile;
-        $jsonfile = join('/', $needledir, $json->{name} . '.json');
+        $jsonfile = $json->{file} || join('/', $needledir, $json->{name} . '.json');
     }
     else {
         local $/;
-        # TODO preserving old behaviour, why should failing read be allowed?
-        no autodie qw(open);
         open(my $fh, '<', $jsonfile);
-        eval { $json = decode_json(<$fh>) };
+        $json = decode_json(<$fh>);
         close($fh);
         if (!$json || $@) {
             warn "broken json $jsonfile: $@";

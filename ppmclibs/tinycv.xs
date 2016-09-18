@@ -8,6 +8,7 @@
 #include "tinycv.h"
 
 typedef Image *tinycv__Image;
+typedef VNCInfo *tinycv__VNCInfo;
 
 MODULE = tinycv     PACKAGE = tinycv
 
@@ -27,6 +28,22 @@ tinycv::Image read(const char *file)
   OUTPUT:
     RETVAL
 
+tinycv::VNCInfo new_vncinfo(bool do_endian_conversion, bool true_color, unsigned int bytes_per_pixel, unsigned int red_mask, unsigned int red_shift, unsigned int green_mask, unsigned int green_shift, unsigned int blue_mask, unsigned int blue_shift)
+   CODE:
+     RETVAL = image_vncinfo(do_endian_conversion,
+			    true_color,
+			    bytes_per_pixel,
+			    red_mask, red_shift,
+			    green_mask, green_shift,
+			    blue_mask, blue_shift);
+
+   OUTPUT:
+     RETVAL
+
+void set_colour(tinycv::VNCInfo info, unsigned int index, unsigned red, unsigned green, unsigned blue)
+   CODE:
+     image_set_vnc_color(info, index, red, green, blue);
+     
 MODULE = tinycv     PACKAGE = tinycv::Image  PREFIX = Image
 
 bool write(tinycv::Image self, const char *file)
@@ -68,27 +85,28 @@ tinycv::Image copyrect(tinycv::Image self, long x, long y, long width, long heig
   OUTPUT:
     RETVAL
 
-void map_raw_data(tinycv::Image self, unsigned char *data)
+void map_raw_data(tinycv::Image self, unsigned char *data, unsigned int x, unsigned int y, unsigned int w, unsigned h, tinycv::VNCInfo info)
   CODE:
-    image_map_raw_data(self, data);
+    image_map_raw_data(self, data, x, y, w, h, info);
 
 void map_raw_data_rgb555(tinycv::Image self, unsigned char *data)
   CODE:
     image_map_raw_data_rgb555(self, data);
 
-void map_raw_data_full(tinycv::Image self, unsigned char *data, bool big_endian, unsigned int bytes_per_pixel, unsigned int red_mask, unsigned int red_shift, unsigned int green_mask, unsigned int green_shift, unsigned int blue_mask, unsigned int blue_shift)
+void map_raw_data_ast2100(tinycv::Image self, unsigned char *data, size_t len)
   CODE:
-    image_map_raw_data_full(self, data,
-			    big_endian,
-			    bytes_per_pixel,
-			    red_mask, red_shift,
-			    green_mask, green_shift,
-			    blue_mask, blue_shift);
+    image_map_raw_data_ast2100(self, data, len);
 
+long map_raw_data_zrle(tinycv::Image self, long x, long y, long w, long h, tinycv::VNCInfo info, unsigned char *data, size_t len)
+  CODE:
+   RETVAL = image_map_raw_data_zlre(self, x, y, w, h, info, data, len);
+
+  OUTPUT:
+   RETVAL
+   
 void blend(tinycv::Image self, tinycv::Image source, long x, long y)
   CODE:
     image_blend_image(self, source, x, y);
-
 
 void threshold(tinycv::Image self, int level)
   CODE:
@@ -106,7 +124,7 @@ void search_needle(tinycv::Image self, tinycv::Image needle, long x, long y, lon
   PPCODE:
     double similarity = 0;
     std::vector<int> ret = image_search(self, needle, x, y, width, height, margin, similarity);
-    EXTEND(SP, ret.size() + 1);
+    EXTEND(SP, SSize_t(ret.size() + 1));
 
     PUSHs(sv_2mortal(newSVnv(similarity)));
 
@@ -137,7 +155,7 @@ tinycv::Image absdiff(tinycv::Image self, tinycv::Image other)
   OUTPUT:
     RETVAL
 
-
 void DESTROY(tinycv::Image self)
   CODE:
     image_destroy(self);
+

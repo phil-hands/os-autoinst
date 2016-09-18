@@ -17,14 +17,19 @@
 package autotest;
 use strict;
 use bmwqemu;
-use basetest;
+use Exporter qw/import/;
+our @EXPORT_OK = qw/loadtest $current_test query_isotovideo/;
 
 use File::Basename;
 use File::Spec;
+use Socket;
+use IO::Handle;
+use POSIX qw(_exit);
+use cv;
 
 our %tests;        # scheduled or run tests
 our @testorder;    # for keeping them in order
-our $running;      # currently running test or undef
+our $isotovideo;
 
 sub loadtest {
     my ($script) = @_;
@@ -41,43 +46,44 @@ sub loadtest {
     my $name     = $2;
     my $test;
     my $fullname = "$category-$name";
-    if (exists $tests{$fullname}) {
-        $test = $tests{$fullname};
-        return unless $test->is_applicable;
+    # perl code generating perl code is overcool
+    # FIXME turn this into a proper eval instead of a generated string
+    my $code = "package $name;";
+    $code .= "use lib '$casedir/lib';";
+    my $basename = dirname($script);
+    $code .= "use lib '$casedir/$basename';";
+    $code .= "require '$casedir/$script';";
+    eval $code;    ## no critic
+    if ($@) {
+        my $msg = "error on $script: $@";
+        bmwqemu::diag($msg);
+        die $msg;
     }
-    else {
-        # perl code generating perl code is overcool
-        # FIXME turn this into a proper eval instead of a generated string
-        my $code = "package $name;";
-        $code .= "use lib '$casedir/lib';";
-        my $basename = dirname($script);
-        $code .= "use lib '$casedir/$basename';";
-        $code .= "require '$casedir/$script';";
-        eval $code;    ## no critic
-        if ($@) {
-            my $msg = "error on $script: $@";
-            bmwqemu::diag($msg);
-            die $msg;
-        }
-        $test             = $name->new($category);
-        $test->{script}   = $script;
-        $test->{fullname} = $fullname;
-        $tests{$fullname} = $test;
+    $test             = $name->new($category);
+    $test->{script}   = $script;
+    $test->{fullname} = $fullname;
+    my $nr = '';
+    while (exists $tests{$fullname . $nr}) {
+        # to all perl hardcore hackers: fuck off!
+        $nr = $nr eq '' ? 1 : $nr + 1;
+        bmwqemu::diag($fullname . ' already scheduled');
+    }
+    $tests{$fullname . $nr} = $test;
 
-        return unless $test->is_applicable;
-        push @testorder, $test;
-    }
-    bmwqemu::diag "scheduling $name $script";
+    return unless $test->is_applicable;
+    push @testorder, $test;
+    bmwqemu::diag("scheduling $name$nr $script");
 }
 
 our $current_test;
+our $last_milestone;
 
 sub set_current_test {
     ($current_test) = @_;
-    bmwqemu::save_status();
+    query_isotovideo('set_current_test', {name => ref($current_test)});
 }
 
-sub write_test_order() {
+sub write_test_order {
 
     my @result;
     for my $t (@testorder) {
@@ -90,19 +96,112 @@ sub write_test_order() {
                 script   => $t->{script}});
     }
     bmwqemu::save_json_file(\@result, bmwqemu::result_dir . "/test_order.json");
-
 }
 
 sub make_snapshot {
     my ($sname) = @_;
     bmwqemu::diag("Creating a VM snapshot $sname");
-    return $bmwqemu::backend->save_snapshot({name => $sname});
+    return query_isotovideo('backend_save_snapshot', {name => $sname});
 }
 
 sub load_snapshot {
     my ($sname) = @_;
     bmwqemu::diag("Loading a VM snapshot $sname");
-    return $bmwqemu::backend->load_snapshot({name => $sname});
+    return query_isotovideo('backend_load_snapshot', {name => $sname});
+}
+
+sub run_all {
+    my $died      = 0;
+    my $completed = 0;
+    eval { $completed = autotest::runalltests(); };
+    if ($@) {
+        warn $@;
+        $died = 1;    # test execution died
+    }
+    bmwqemu::save_vars();
+    myjsonrpc::send_json($isotovideo, {cmd => 'tests_done', died => $died, completed => $completed});
+    close $isotovideo;
+    _exit(0);
+}
+
+sub start_process {
+    my $child;
+
+    socketpair($child, $isotovideo, AF_UNIX, SOCK_STREAM, PF_UNSPEC)
+      or die "socketpair: $!";
+
+    $child->autoflush(1);
+    $isotovideo->autoflush(1);
+
+    my $testpid = fork();
+    if ($testpid) {
+        close $isotovideo;
+        return ($testpid, $child);
+    }
+
+    die "cannot fork: $!" unless defined $testpid;
+    close $child;
+
+    $SIG{TERM} = 'DEFAULT';
+    $SIG{INT}  = 'DEFAULT';
+    $SIG{HUP}  = 'DEFAULT';
+    $SIG{CHLD} = 'DEFAULT';
+
+    cv::init;
+    require tinycv;
+
+    $0 = "$0: autotest";
+    my $line = <$isotovideo>;
+    if (!$line) {
+        _exit(0);
+    }
+    print "GOT $line\n";
+    # the backend process might have added some defaults for the backend
+    bmwqemu::load_vars();
+
+    run_all;
+}
+
+
+# TODO: define use case and reintegrate
+sub prestart_hook {
+    # run prestart test code before VM is started
+    if (-f "$bmwqemu::vars{CASEDIR}/prestart.pm") {
+        bmwqemu::diag "running prestart step";
+        eval { require $bmwqemu::vars{CASEDIR} . "/prestart.pm"; };
+        if ($@) {
+            bmwqemu::diag "prestart step FAIL:";
+            die $@;
+        }
+    }
+}
+
+# TODO: define use case and reintegrate
+sub postrun_hook {
+    # run postrun test code after VM is stopped
+    if (-f "$bmwqemu::vars{CASEDIR}/postrun.pm") {
+        bmwqemu::diag "running postrun step";
+        eval { require "$bmwqemu::vars{CASEDIR}/postrun.pm"; };    ## no critic
+        if ($@) {
+            bmwqemu::diag "postrun step FAIL:";
+            warn $@;
+        }
+    }
+}
+
+sub query_isotovideo {
+    my ($cmd, $args) = @_;
+
+    # deep copy
+    my %json;
+    if ($args) {
+        %json = %$args;
+    }
+    $json{cmd} = $cmd;
+
+    myjsonrpc::send_json($isotovideo, \%json);
+    my $rsp = myjsonrpc::read_json($isotovideo);
+    return $rsp->{ret};
 }
 
 sub runalltests {
@@ -111,7 +210,8 @@ sub runalltests {
 
     my $firsttest           = $bmwqemu::vars{SKIPTO} || $testorder[0]->{fullname};
     my $vmloaded            = 0;
-    my $snapshots_supported = $bmwqemu::backend->can_handle({function => 'snapshots'})->{ret};
+    my $snapshots_supported = query_isotovideo('backend_can_handle', {function => 'snapshots'});
+    bmwqemu::diag "Snapshots are " . ($snapshots_supported ? '' : 'not ') . "supported";
 
     write_test_order();
 
@@ -144,24 +244,32 @@ sub runalltests {
             $t->save_test_result();
 
             if ($@) {
-                bmwqemu::diag $@;
+                my $msg = $@;
+                if ($msg !~ /^test.*died/) {
+                    # avoid duplicating the message
+                    bmwqemu::diag $msg;
+                }
                 if ($flags->{fatal} || !$snapshots_supported || $bmwqemu::vars{TESTDEBUG}) {
                     bmwqemu::stop_vm();
                     return 0;
                 }
                 elsif (!$flags->{norollback}) {
-                    load_snapshot('lastgood');
+                    if ($last_milestone) {
+                        load_snapshot('lastgood');
+                        $last_milestone->rollback_activated_consoles();
+                    }
                 }
             }
             else {
                 if ($snapshots_supported && ($flags->{milestone} || $bmwqemu::vars{TESTDEBUG})) {
                     make_snapshot('lastgood');
+                    $last_milestone = $t;
                 }
             }
         }
         else {
-            bmwqemu::diag "skiping $fullname";
-            $t->skip_if_not_running;
+            bmwqemu::diag "skipping $fullname";
+            $t->skip_if_not_running();
             $t->save_test_result();
         }
     }

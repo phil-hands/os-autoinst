@@ -8,6 +8,7 @@ requires 'Data::Dumper';
 requires 'Digest::MD5';
 requires 'DynaLoader';
 requires 'Exporter';
+requires 'Exception::Class';
 requires 'ExtUtils::MakeMaker';
 # waiting for https://rt.cpan.org/Public/Bug/Display.html?id=106808
 conflicts 'ExtUtils::MakeMaker', '>= 7.06';;
@@ -22,7 +23,6 @@ requires 'File::Which';
 requires 'IO::Handle';
 requires 'IO::Select';
 requires 'IO::Socket';
-requires 'IO::Socket::SSL';
 requires 'IO::Socket::UNIX';
 requires 'IPC::Run::Debug';
 requires 'IPC::System::Simple';
@@ -42,15 +42,21 @@ requires 'Test::Simple';
 requires 'Thread::Queue';
 requires 'Time::HiRes';
 requires 'XML::LibXML';
-requires 'YAML';
 requires 'base';
 requires 'constant';
 requires 'strict';
-requires 'threads';
-requires 'threads::shared';
 requires 'warnings';
 
 on 'test' => sub {
   requires 'Perl::Critic';
-}
+  requires 'Test::Output';
+  requires 'Test::Fatal';
+  requires 'Test::Pod';
+  requires 'Test::MockModule';
+  requires 'Pod::Coverage';
+  requires 'Devel::Cover';
+};
 
+feature 'coverage', 'coverage for travis' => sub {
+  requires 'Devel::Cover::Report::Coveralls';
+};

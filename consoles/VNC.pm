@@ -5,12 +5,13 @@ use base qw(Class::Accessor::Fast);
 use IO::Socket::INET;
 use bytes;
 use bmwqemu qw(diag);
-use Time::HiRes qw( usleep gettimeofday );
+use Time::HiRes qw( usleep gettimeofday time );
 use Carp;
 use tinycv;
 use List::Util qw(min);
 
 use Crypt::DES;
+use Compress::Raw::Zlib;
 
 use Carp qw(confess cluck carp croak);
 use Data::Dumper qw(Dumper);
@@ -20,6 +21,7 @@ __PACKAGE__->mk_accessors(
     qw(hostname port username password socket name width height depth save_bandwidth
       no_endian_conversion  _pixinfo _colourmap _framebuffer _rfb_version screen_on
       _bpp _true_colour _do_endian_conversion absolute ikvm keymap _last_update_request
+      vncinfo old_ikvm
       ));
 our $VERSION = '0.40';
 
@@ -30,6 +32,16 @@ my $client_is_big_endian = unpack('h*', pack('s', 1)) =~ /01/ ? 1 : 0;
 
 # The numbers in the hashes below were acquired from the VNC source code
 my %supported_depths = (
+    32 => {                                              # same as 24 actually
+        bpp         => 32,
+        true_colour => 1,
+        red_max     => 255,
+        green_max   => 255,
+        blue_max    => 255,
+        red_shift   => 16,
+        green_shift => 8,
+        blue_shift  => 0,
+    },
     24 => {
         bpp         => 32,
         true_colour => 1,
@@ -50,6 +62,16 @@ my %supported_depths = (
         green_shift => 5,
         blue_shift  => 0,
     },
+    8 => {
+        bpp         => 8,
+        true_colour => 0,
+        red_max     => 8,
+        green_max   => 8,
+        blue_max    => 4,
+        red_shift   => 5,
+        green_shift => 2,
+        blue_shift  => 0,
+    },
 );
 
 my @encodings = (
@@ -58,6 +80,11 @@ my @encodings = (
     {
         num       => 0,
         name      => 'Raw',
+        supported => 1,
+    },
+    {
+        num       => 16,
+        name      => 'ZRLE',
         supported => 1,
     },
     {
@@ -123,7 +150,7 @@ sub _handshake_protocol_version {
     my $socket = $self->socket;
     $socket->read(my $protocol_version, 12) || die 'unexpected end of data';
 
-    bmwqemu::diag "prot: $protocol_version";
+    #bmwqemu::diag "prot: $protocol_version";
 
     my $protocol_pattern = qr/\A RFB [ ] (\d{3}\.\d{3}) \s* \z/xms;
     if ($protocol_version !~ m/$protocol_pattern/xms) {
@@ -254,8 +281,18 @@ sub _handshake_security {
         $socket->print(pack('C',   16));                # accept
         $socket->write(pack('Z24', $self->username));
         $socket->write(pack('Z24', $self->password));
-        $socket->read(my $ikvm_session, 24) || die 'unexpected end of data';
-        my @bytes = unpack("C24", $ikvm_session);
+        $socket->read(my $num_tunnels, 4);
+
+        $num_tunnels = unpack('N', $num_tunnels);
+        # found in https://github.com/kanaka/noVNC
+        if ($num_tunnels > 0x1000000) {
+            $self->old_ikvm(1);
+        }
+        else {
+            $self->old_ikvm(0);
+        }
+        $socket->read(my $ikvm_session, 20) || die 'unexpected end of data';
+        my @bytes = unpack("C20", $ikvm_session);
         print "Session info: ";
         for my $b (@bytes) {
             printf "%02x ", $b;
@@ -334,7 +371,7 @@ sub _server_initialization {
 
     #bmwqemu::diag "FW $framebuffer_width x $framebuffer_height";
 
-    #bmwqemu::diag "$bits_per_pixel bpp / depth $depth / $big_endian_flag be / $true_colour_flag tc / $pixinfo{red_max},$pixinfo{green_max},$pixinfo{blue_max} / $pixinfo{red_shift},$pixinfo{green_shift},$pixinfo{blue_shift}";
+    #bmwqemu::diag "$bits_per_pixel bpp / depth $depth / $server_is_big_endian be / $true_colour_flag tc / $pixinfo{red_max},$pixinfo{green_max},$pixinfo{blue_max} / $pixinfo{red_shift},$pixinfo{green_shift},$pixinfo{blue_shift}";
 
     #bmwqemu::diag $name_length;
 
@@ -364,7 +401,7 @@ sub _server_initialization {
             $pixinfo{$key} = $supported_depths{$self->depth}->{$key};
         }
     }
-    $self->absolute($self->ikvm);
+    $self->absolute($self->ikvm // 0);
 
     if (!$self->width && !$self->ikvm) {
         $self->width($framebuffer_width);
@@ -377,9 +414,11 @@ sub _server_initialization {
     $self->_true_colour($supported_depths{$self->depth}->{true_colour});
     $self->_do_endian_conversion($self->no_endian_conversion ? 0 : $server_is_big_endian != $client_is_big_endian);
 
-    $socket->read(my $name_string, $name_length)
-      || die 'unexpected end of data';
-    $self->name($name_string);
+    if ($name_length) {
+        $socket->read(my $name_string, $name_length)
+          || die 'unexpected end of data';
+        $self->name($name_string);
+    }
 
     if ($self->ikvm) {
         $socket->read(my $ikvm_init, 12) || die 'unexpected end of data';
@@ -389,6 +428,9 @@ sub _server_initialization {
         die "Can't use keyboard and mouse.  Is another ipmi vnc viewer logged in?" unless $ikvm_km_enable;
         return;    # the rest is kindly ignored by ikvm anyway
     }
+
+    my $info = tinycv::new_vncinfo($self->_do_endian_conversion, $self->_true_colour, $self->_bpp / 8, $pixinfo{red_max}, $pixinfo{red_shift}, $pixinfo{green_max}, $pixinfo{green_shift}, $pixinfo{blue_max}, $pixinfo{blue_shift});
+    $self->vncinfo($info);
 
     # setpixelformat
     $socket->print(
@@ -644,7 +686,7 @@ sub init_ikvm_keymap {
 
 
 sub map_and_send_key {
-    my ($self, $keys) = @_;
+    my ($self, $keys, $down_flag) = @_;
 
     if ($self->ikvm) {
         $self->init_ikvm_keymap;
@@ -675,12 +717,16 @@ sub map_and_send_key {
         return;
     }
 
-    for my $key (@events) {
-        $self->send_key_event_down($key);
+    if (!defined $down_flag || $down_flag == 1) {
+        for my $key (@events) {
+            $self->send_key_event_down($key);
+        }
     }
     usleep(50);    # just a brief moment
-    for my $key (@events) {
-        $self->send_key_event_up($key);
+    if (!defined $down_flag || $down_flag == 0) {
+        for my $key (@events) {
+            $self->send_key_event_up($key);
+        }
     }
 }
 
@@ -751,7 +797,9 @@ sub _receive_message {
     die "socket closed: $ret\n${\Dumper $self}" unless $ret > 0;
 
     $message_type = unpack('C', $message_type);
+    #print "receive message $message_type\n";
 
+    #<<< tidy off
     # This result is unused.  It's meaning is different for the different methods
     my $result
       = !defined $message_type ? die 'bad message type received'
@@ -763,10 +811,10 @@ sub _receive_message {
       : $message_type == 0x04 ? $self->_discard_ikvm_message($message_type, 20)
       : $message_type == 0x16 ? $self->_discard_ikvm_message($message_type, 1)
       : $message_type == 0x33 ? $self->_discard_ikvm_message($message_type, 4)
-      : $message_type == 0x37 ? $self->_discard_ikvm_message($message_type, 2)
+      : $message_type == 0x37 ? $self->_discard_ikvm_message($message_type, $self->old_ikvm ? 2 : 3)
       : $message_type == 0x3c ? $self->_discard_ikvm_message($message_type, 8)
       :                         die 'unsupported message type received';
-
+    #>>> tidy on
     return $message_type;
 }
 
@@ -803,27 +851,23 @@ sub _receive_update {
 
         #bmwqemu::diag "UP $x,$y $w x $h $encoding_type";
 
+        # work around buggy addrlink VNC
+        next if ($w * $h == 0);
+
+        my $bytes_per_pixel = $self->_bpp / 8;
+
         ### Raw encoding ###
         if ($encoding_type == 0 && !$self->ikvm) {
-
-            my $bytes_per_pixel = $self->_bpp / 8;
 
             $socket->read(my $data, $w * $h * $bytes_per_pixel) || die 'unexpected end of data';
 
             # splat raw pixels into the image
             my $img = tinycv::new($w, $h);
 
-            if ($self->_bpp == 32 && !$do_endian_conversion) {
-                $img->map_raw_data($data);
-            }
-            elsif ($self->_bpp == 16 || ($self->_bpp == 32 && $do_endian_conversion)) {
-                my $pi = $self->_pixinfo;
-                $img->map_raw_data_full($data, $do_endian_conversion, $bytes_per_pixel, $pi->{red_max}, $pi->{red_shift}, $pi->{green_max}, $pi->{green_shift}, $pi->{blue_max}, $pi->{blue_shift});
-            }
-            else {
-                die "unknown bpp" . $self->_bpp;
-            }
-            $image->blend($img, $x, $y);
+            $image->map_raw_data($data, $x, $y, $w, $h, $self->vncinfo);
+        }
+        elsif ($encoding_type == 16) {
+            $self->_receive_zlre_encoding($x, $y, $w, $h);
         }
         elsif ($encoding_type == -223) {
             $self->width($w);
@@ -870,6 +914,40 @@ sub _discard_ikvm_message {
     #     bytes "get-viewer-lang", 8
 }
 
+sub _receive_zlre_encoding {
+    my ($self, $x, $y, $w, $h) = @_;
+
+    my $socket = $self->socket;
+    my $image  = $self->_framebuffer;
+
+    my $pi = $self->_pixinfo;
+
+    my $stime = time;
+    $socket->read(my $data, 4)
+      or die "short read for length";
+    my ($data_len) = unpack('N', $data);
+    my $read_len = 0;
+    while ($read_len < $data_len) {
+        my $len = read($socket, $data, $data_len - $read_len, $read_len);
+        die "short read for zlre data $read_len - $data_len" unless $len;
+        $read_len += $len;
+    }
+    if (time - $stime > 0.1) {
+        diag sprintf("read $data_len in %fs\n", time - $stime);
+    }
+    # the zlib header is only sent once per session
+    $self->{_inflater} ||= new Compress::Raw::Zlib::Inflate();
+    my $out;
+    my $old_total_out = $self->{_inflater}->total_out;
+    my $status = $self->{_inflater}->inflate($data, $out, 1);
+    if ($status != Z_OK) {
+        die "inflation failed $status";
+    }
+    my $res = $image->map_raw_data_zrle($x, $y, $w, $h, $self->vncinfo, $out, $self->{_inflater}->total_out - $old_total_out);
+    die "not read enough data" unless $old_total_out + $res == $self->{_inflater}->total_out;
+    return $res;
+}
+
 sub _receive_ikvm_encoding {
     my ($self, $encoding_type, $x, $y, $w, $h) = @_;
 
@@ -879,7 +957,7 @@ sub _receive_ikvm_encoding {
     # ikvm specific
     $socket->read(my $aten_data, 8);
     my ($data_prefix, $data_len) = unpack('NN', $aten_data);
-    # printf "P $encoding_type $data_prefix $data_len $x+$y $w x $h (%dx%d)\n", $self->width, $self->height;
+    #printf "P $encoding_type $data_prefix $data_len $x+$y $w x $h (%dx%d)\n", $self->width, $self->height;
 
     $self->screen_on($w < 33000);    # screen is off is signaled by negative numbers
 
@@ -904,7 +982,8 @@ sub _receive_ikvm_encoding {
         $self->socket->print(pack('Cn', 7, 1920));
     }
 
-    if ($encoding_type == 89 && $data_len) {
+    if ($encoding_type == 89) {
+        return if $data_len == 0;
         my $required_data = $w * $h * 2;
         my $data;
         print "Additional Bytes: ";
@@ -946,12 +1025,46 @@ sub _receive_ikvm_encoding {
             $image->blend($img, $x * 16, $y * 16);
         }
     }
+    elsif ($encoding_type == 87) {
+        return if $data_len == 0;
+        if ($self->old_ikvm) {
+            die "we guessed wrong - this is a new board!";
+        }
+        $socket->read(my $data, $data_len);
+        # enforce high quality to simplify our decoder
+        if (substr($data, 0, 4) ne pack('CCn', 11, 11, 444)) {
+            print "fixing quality\n";
+            my $template = 'CCCn';
+            $self->socket->print(
+                pack(
+                    $template,
+                    0x32,    # message type
+                    0,       # magic number
+                    11,      # highest possible quality
+                    444,     # no sub sampling
+                ));
+        }
+        else {
+            $image->map_raw_data_ast2100($data, $data_len);
+        }
+    }
+    else {
+        die "unsupported encoding $encoding_type\n";
+    }
 }
 
 sub _receive_colour_map {
     my $self = shift;
 
-    die 'we do not support color maps';
+    $self->socket->read(my $map_infos, 5);
+    my ($padding, $first_colour, $number_of_colours) = unpack('Cnn', $map_infos);
+
+    for (my $i = 0; $i < $number_of_colours; $i++) {
+        $self->socket->read(my $colour, 6);
+        my ($red, $green, $blue) = unpack('nnn', $colour);
+        tinycv::set_colour($self->vncinfo, $first_colour + $i, $red / 256, $green / 256, $blue / 256);
+    }
+    #die "we do not support color maps $first_colour $number_of_colours";
 
     return 1;
 }
