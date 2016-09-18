@@ -4,6 +4,10 @@ os-autoinst (4.3+git20160919-1) UNRELEASED; urgency=medium
   * debian/control
     - fix Vcs-Browser 
     - change "Depends: qemu-kvm | qemu" to satisfy dependency in some arch.
+  * debian/patches
+    - drop 0001-use-fputs-rather-than-fprintf-to-avoid-format-not-a-.patch
+      merged upstream.
+    - refresh 0002-adjust-systemd-file-location.patch
 
  -- Hideki Yamane <henrich@debian.org>  Mon, 19 Sep 2016 04:42:30 +0900
 

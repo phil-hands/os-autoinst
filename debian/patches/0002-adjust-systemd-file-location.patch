@@ -7,16 +7,14 @@ fix "systemd-service-file-outside-lib usr/lib/systemd/system/os-autoinst-openvsw
  Makefile.am | 2 +-
  1 file changed, 1 insertion(+), 1 deletion(-)
 
-diff --git a/Makefile.am b/Makefile.am
-index b6ee136..91b768f 100644
 --- a/Makefile.am
 +++ b/Makefile.am
-@@ -110,7 +110,7 @@ install-data-local:
+@@ -128,7 +128,7 @@
+ 		cp -r $(top_srcdir)/$$i "$(DESTDIR)/$(pkglibexecdir)" ; \
  	done
- 	install -D -m 644 $(top_srcdir)/etc/os-autoinst/kvm2usb.yml "$(DESTDIR)/etc/os-autoinst/kvm2usb.yml"
  	install -D -m 644 $(top_srcdir)/etc/dbus-1/system.d/org.opensuse.os_autoinst.switch.conf "$(DESTDIR)/etc/dbus-1/system.d/org.opensuse.os_autoinst.switch.conf"
--	install -D -m 644 $(top_srcdir)/systemd/os-autoinst-openvswitch.service "$(DESTDIR)/usr/lib/systemd/system/os-autoinst-openvswitch.service"
-+	install -D -m 644 $(top_srcdir)/systemd/os-autoinst-openvswitch.service "$(DESTDIR)/lib/systemd/system/os-autoinst-openvswitch.service"
+-	install -D -m 644 "$(top_srcdir)/$(OPENVSWITCH_SERVICE)" "$(DESTDIR)/usr/lib/systemd/system/os-autoinst-openvswitch.service"
++	install -D -m 644 "$(top_srcdir)/$(OPENVSWITCH_SERVICE)" "$(DESTDIR)/lib/systemd/system/os-autoinst-openvswitch.service"
  
  uninstall-local:
  	for i in $(packagestate_DATA_FOLDERS) ; do \
