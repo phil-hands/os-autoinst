@@ -38,6 +38,7 @@ Depends: ${shlibs:Depends}, ${misc:Depends},
          qemu-kvm | qemu, ffmpeg2theora, optipng,
          libmojolicious-perl, libcrypt-des-perl, libyaml-perl,
          libdata-dump-perl, libclass-accessor-perl, libcarp-always-perl,
+         libexception-class-perl, libnet-ssh2-perl,
          git, gocr, sox, python,
 Enhances: openqa
 Recommends: vinagre, multimon, eatmydata
