@@ -29,6 +29,7 @@ Build-Depends: debhelper (>= 10), pkg-config,
                libtest-mockmodule-perl,
                libtest-warnings-perl,
                qemu-utils,
+               git,
 Standards-Version: 3.9.8
 Homepage: https://os-autoinst.github.io/openQA/
 Vcs-Git: https://anonscm.debian.org/git/collab-maint/os-autoinst.git
