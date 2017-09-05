@@ -2,8 +2,13 @@
 
 use strict;
 use warnings;
+use Cwd 'abs_path';
 use Test::More;
+use Test::Warnings;
+use Try::Tiny;
 use File::Basename;
+use File::Path 'make_path';
+use File::Temp 'tempdir';
 
 # optional but very useful
 eval 'use Test::More::Color';                 ## no critic
@@ -13,6 +18,7 @@ BEGIN {
     unshift @INC, '..';
     $bmwqemu::vars{DISTRI}  = "unicorn";
     $bmwqemu::vars{CASEDIR} = "/var/lib/empty";
+    $bmwqemu::vars{PRJDIR}  = dirname(__FILE__);
 }
 
 use needle;
@@ -58,15 +64,49 @@ ok(defined $cand && ref $cand eq 'ARRAY', "candidates must be array");
 #$res    = $img1->search($needle);
 #ok( defined $res, "match with different art" );
 
+$img1   = tinycv::read($data_dir . "reclaim_space_delete_btn-20160823.test.png");
+$needle = needle->new($data_dir . "reclaim_space_delete_btn-20160823.ref.json");
+
+$res = $img1->search($needle, 0, 0);
+is($res->{area}->[0]->{x}, 108, "found area is the original one");
+$res = $img1->search($needle, 0, 0.9);
+is($res->{area}->[0]->{x}, 108, "found area is the original one too");
+
 $img1   = tinycv::read($data_dir . "kde.test.png");
 $needle = needle->new($data_dir . "kde.ref.json");
 $res    = $img1->search($needle);
 ok(!defined $res, "no match with different art");
 
+$res = undef;
+try {
+    $img1   = tinycv::read($data_dir . "kde.ref.png");
+    $needle = needle->new($data_dir . "kde.ref.json");
+    my $needle_nopng = needle->new($data_dir . "console.ref.json");
+    $needle_nopng->{png} .= ".missing.png";
+    $res = $img1->search([$needle_nopng, $needle]);
+};
+ok(defined $res, "skip needles without png");
+
 $img1   = tinycv::read($data_dir . "console.test.png");
 $needle = needle->new($data_dir . "console.ref.json");
-$res    = $img1->search($needle);
+($res, $cand) = $img1->search($needle);
 ok(!defined $res, "no match different console screenshots");
+# prevent tiny resolution differences to fail the test
+$cand->[0]->{area}->[0]->{similarity} = sprintf "%.3f", $cand->[0]->{area}->[0]->{similarity};
+is_deeply(
+    $cand->[0]->{area},
+    [
+        {
+            h          => 160,
+            w          => 645,
+            y          => 285,
+            result     => 'fail',
+            similarity => '0.946',
+            x          => 190
+        }
+    ],
+    'candidate is almost true'
+);
 
 # XXX TODO -- This need to be fixed.
 # $img1   = tinycv::read($data_dir . "font-kerning.test.png");
@@ -190,9 +230,46 @@ ok(!defined $res, "the headline is completely different");
 
 $img1   = tinycv::read($data_dir . "inst-rescuesystem-20141027.test.png");
 $needle = needle->new($data_dir . "inst-rescuesystem-20141027.json");
-$res    = $img1->search($needle);
+($res, $cand) = $img1->search($needle);
+is_deeply(
+    $cand->[0]->{area},
+    [
+        {
+            similarity => '0',
+            x          => 245,
+            w          => 312,
+            result     => 'fail',
+            y          => 219,
+            h          => 36
+
+        }
+    ],
+    'candidate total fail, but not at 0x0'
+);
 
 ok(!defined $res, "different text");
+
+$needle = needle->new($data_dir . "ooffice-save-prompt-gnome-20160713.json");
+$img1   = tinycv::read($data_dir . "ooffice-save-prompt-gnome-20160713.test.png");
+($res, $cand) = $img1->search($needle);
+
+ok(!defined $res, "font rendering changed");
+is_deeply(
+    $cand->[0]->{area},
+    [
+        {
+            similarity => '0',
+            x          => 273,
+            w          => 483,
+            result     => 'fail',
+            y          => 323,
+            h          => 133
+
+        }
+    ],
+    'candidate total fail, but position still good'
+);
+
 
 $img1   = tinycv::read($data_dir . "inst-welcome-20140902.test.png");
 $needle = needle->new($data_dir . "inst-welcome-20140902.json");
@@ -259,6 +336,27 @@ is($res->{needle}->{name}, 'login_sddm.ref.perfect', "perfect match should win")
 # one wins
 $res = $img1->search([$imperfect, $workaround], 0.9, 0);
 is($res->{needle}->{name}, 'login_sddm.ref.workaround.imperfect', "workaround match should win");
+
+# test needle->file is relative to default prjdir
+is($needle->{file}, 'data/other-desktop-dvd-20140904.json', 'needle json path is relative to prjdir');
+# test needle dir is symlinked from different location
+$bmwqemu::vars{PRJDIR} = tempdir(CLEANUP => 1);
+my $new_data_dir = $bmwqemu::vars{PRJDIR} . '/out-of-def-prj/test/data';
+ok(make_path($bmwqemu::vars{PRJDIR} . '/out-of-def-prj/test/'), 'out of project datadir exists');
+ok(symlink(abs_path($data_dir), $new_data_dir), 'needles linked');
+
+# test needle->file is relative to different prjdir
+$needle = needle->new($new_data_dir . '/login_sddm.ref.perfect.json');
+ok($needle, 'needle object created from symlinked resource outside of prjdir');
+is($needle->{file}, 'out-of-def-prj/test/data/login_sddm.ref.perfect.json', 'json file path is relative to prjdir');
+ok(-f $needle->{png}, 'png file is accessible');
+
+# test needle-new accepts relative path if the path is still under set prjdir
+ok($needle = needle->new('out-of-def-prj/test/data/other-desktop-dvd-20140904.json'), 'needle object created with relpath');
+is($needle->{file}, 'out-of-def-prj/test/data/other-desktop-dvd-20140904.json', 'needle json file path is left intact');
+
+eval { $needle = needle->new('out-of-prj/test/data/some-needle.json') };
+ok($@, 'died when accessing needle outside of prjdir');
 
 done_testing();
 

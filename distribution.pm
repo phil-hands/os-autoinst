@@ -20,11 +20,24 @@ use warnings;
 
 use testapi ();
 
-sub new() {
+sub new {
     my ($class) = @_;
 
     my $self = bless {}, $class;
     $self->{consoles} = {};
+
+=head2 serial_term_prompt
+
+   wait_serial($serial_term_prompt);
+
+A simple undecorated prompt for serial terminals. ANSI escape characters only
+serve to create log noise in most tests which use the serial terminal, so
+don't use them here. Also avoid using characters which have special meaning in
+a regex. Note that our common prompt character '#' denotes a comment in a
+regex with '/z' on the end, but if you are using /z you will need to wrap the
+prompt in \Q and \E anyway otherwise the whitespace will be ignored.
+=cut
+    $self->{serial_term_prompt} = '# ';
     return $self;
 }
 
@@ -36,12 +49,15 @@ sub add_console {
     my ($self, $testapi_console, $backend_console, $backend_args) = @_;
 
     my %class_names = (
-        'tty-console'  => 'ttyConsole',
-        'ssh-xterm'    => 'sshXtermVt',
-        'ssh-virtsh'   => 'sshVirtsh',
-        'vnc-base'     => 'vnc_base',
-        'local-Xvnc'   => 'localXvnc',
-        'ssh-iucvconn' => 'sshIucvconn'
+        'tty-console'     => 'ttyConsole',
+        'ssh-xterm'       => 'sshXtermVt',
+        'ssh-virtsh'      => 'sshVirtsh',
+        'vnc-base'        => 'vnc_base',
+        'local-Xvnc'      => 'localXvnc',
+        'ssh-iucvconn'    => 'sshIucvconn',
+        'virtio-terminal' => 'virtio_terminal',
+        'ipmi-sol'        => 'ipmiSol',
+        'ipmi-xterm'      => 'sshXtermIPMI',
     );
     my $required_type = $class_names{$backend_console} || $backend_console;
     my $location      = "consoles/$required_type.pm";
@@ -106,10 +122,18 @@ sub script_run {
     my ($self, $cmd, $wait) = @_;
     $wait //= $bmwqemu::default_timeout;
 
+    if (testapi::is_serial_terminal) {
+        testapi::wait_serial($self->{serial_term_prompt}, undef, 0, no_regex => 1);
+    }
     testapi::type_string "$cmd";
     if ($wait > 0) {
         my $str = testapi::hashed_string("SR$cmd$wait");
-        testapi::type_string " ; echo $str-\$?- > /dev/$testapi::serialdev\n";
+        if (testapi::is_serial_terminal) {
+            testapi::type_string " ; echo $str-\$?-\n";
+        }
+        else {
+            testapi::type_string " ; echo $str-\$?- > /dev/$testapi::serialdev\n";
+        }
         my $res = testapi::wait_serial(qr/$str-\d+-/, $wait);
         return unless $res;
         return ($res =~ /$str-(\d+)-/)[0];
@@ -149,6 +173,16 @@ sub script_sudo {
         return testapi::wait_serial($str, $wait);
     }
     return;
+}
+
+# override
+sub activate_console {
+    my ($self, $console) = @_;
+}
+
+# override
+sub console_selected {
+    my ($self, $console) = @_;
 }
 
 1;

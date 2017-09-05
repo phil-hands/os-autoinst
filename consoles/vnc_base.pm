@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2015 SUSE LLC
+# Copyright © 2012-2017 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -17,15 +17,16 @@
 package consoles::vnc_base;
 use strict;
 use warnings;
-use base ('consoles::console');
+use base 'consoles::console';
 
 use consoles::VNC;
 use Time::HiRes qw(usleep gettimeofday);
 
-use feature qw/say/;
-use Data::Dumper qw(Dumper);
+use feature 'say';
+use Data::Dumper 'Dumper';
 use Carp qw(confess cluck carp croak);
 use Try::Tiny;
+use testapi 'get_var';
 
 sub screen {
     my ($self) = @_;
@@ -38,7 +39,7 @@ sub activate {
     return $self->SUPER::activate;
 }
 
-sub disable() {
+sub disable {
     my ($self) = @_;
     close($self->{vnc}->socket) if ($self->{vnc} && $self->{vnc}->socket);
     $self->{vnc} = undef;
@@ -49,39 +50,21 @@ sub get_last_mouse_set {
     return $self->{mouse};
 }
 
+sub disable_vnc_stalls {
+    my ($self, $args) = @_;
+    return unless $self->{vnc};
+    $self->{vnc}->check_vnc_stalls(0);
+}
+
 sub connect_vnc {
     my ($self, $args) = @_;
 
-    $self->{mouse} = {x => undef, y => undef};
+    $self->{mouse} = {x => -1, y => -1};
 
     CORE::say __FILE__. ":" . __LINE__ . ":" . bmwqemu::pp($args);
     $self->{vnc} = consoles::VNC->new($args);
-    my $endtime = time + ($args->{connect_timeout} || 10);
-
-    # try to log in, this may fail a few times
-    while (1) {
-        my @connection_error;
-        my $vnc = try {
-            print "trying to login\n";
-            local $SIG{__DIE__};
-            $self->{vnc}->login();
-            CORE::say __FILE__. ":" . __LINE__ . ":done\n";
-            return $self->{vnc};
-        }
-        catch {
-            push @connection_error, $@;
-            if (time > $endtime) {
-                printf "%d $endtime\n", time;
-                $self->disable();
-                die join("\n", @connection_error);
-            }
-            sleep 1;
-            return;
-        };
-        return $vnc if $vnc;
-    }
-    # impossible to reach
-    return;
+    $self->{vnc}->login($args->{connect_timeout});
+    return $self->{vnc};
 }
 
 sub request_screen_update {
@@ -117,10 +100,11 @@ sub current_screen {
 sub type_string {
     my ($self, $args) = @_;
 
-    # speed limit: 15bps.  VNC has key up and key down over the wire,
-    # not whole key press events.  So with a faster pace, the vnc
-    # server may think of contact bounces for repeating keys.
-    my $seconds_per_keypress = 1 / 15;
+    # speed limit: 50bps.  VNC has key up and key down over the wire,
+    # not whole key press events and after each event we wait 2ms, so
+    # that makes 250 keys a second - so 50 is still a factor 5 for
+    # buffer
+    my $seconds_per_keypress = 1 / (get_var('VNC_TYPING_LIMIT', 50) || 1);
 
     # further slow down if being asked for.
     # 250 = magic default from testapi.pm (FIXME: wouldn't undef just do?)
@@ -152,7 +136,7 @@ sub type_string {
         };
         $letter = $charmap->{$letter} || $letter;
         $self->{vnc}->map_and_send_key($letter);
-        $self->{backend}->run_capture_loop(undef, $seconds_per_keypress, $seconds_per_keypress * .9);
+        $self->{backend}->run_capture_loop($seconds_per_keypress);
     }
     return {};
 }
@@ -163,41 +147,63 @@ sub send_key {
     # FIXME the max_interval logic from type_string should go here, no?
     # and really, the screen should be checked for settling after key press...
     $self->{vnc}->map_and_send_key($args->{key});
-    $self->backend->run_capture_loop(undef, .2, .19);
+    $self->backend->run_capture_loop(.2);
     return {};
 }
 
 sub hold_key {
     my ($self, $args) = @_;
     $self->{vnc}->map_and_send_key($args->{key}, 1);
-    $self->backend->run_capture_loop(undef, .2, .19);
+    $self->backend->run_capture_loop(.2);
     return {};
 }
 
 sub release_key {
     my ($self, $args) = @_;
     $self->{vnc}->map_and_send_key($args->{key}, 0);
-    $self->backend->run_capture_loop(undef, .2, .19);
+    $self->backend->run_capture_loop(.2);
     return {};
+}
+
+sub _mouse_move {
+    my ($self, $x, $y) = @_;
+    die "need parameter \$x and \$y" unless (defined $x and defined $y);
+
+    if ($self->{mouse}->{x} == $x && $self->{mouse}->{y} == $y) {
+        # in case the mouse is moved twice to the same position
+        # (e.g. in case of duplicated mouse_hide), we need to wiggle the
+        # mouse a bit to avoid qemu ignoring the repositioning
+        # because the SUT might have moved the mouse itself and we
+        # need to make sure the mouse is really where expected
+        my $delta = 5;
+        # move it to the left in case the mouse is right
+        $delta = -5 if $x > $self->{vnc}->width / 2;
+        $self->{vnc}->mouse_move_to($x + $delta, $y + $delta);
+    }
+
+    $self->{mouse}->{x} = $x;
+    $self->{mouse}->{y} = $y;
+
+    bmwqemu::diag "mouse_move $x, $y";
+    $self->{vnc}->mouse_move_to($x, $y);
+    return;
 }
 
 sub mouse_hide {
     my ($self, $args) = @_;
     $args->{border_offset} //= 0;
 
-    $self->{mouse}->{x} = $self->{vnc}->width - 1;
-    $self->{mouse}->{y} = $self->{vnc}->height - 1;
+    my $x = $self->{vnc}->width - 1;
+    my $y = $self->{vnc}->height - 1;
 
     if (defined $args->{border_offset}) {
         my $border_offset = int($args->{border_offset});
-        $self->{mouse}->{x} -= $border_offset;
-        $self->{mouse}->{y} -= $border_offset;
+        $x -= $border_offset;
+        $y -= $border_offset;
     }
 
-    bmwqemu::diag "mouse_move $self->{mouse}->{x}, $self->{mouse}->{y}";
-    $self->{vnc}->mouse_move_to($self->{mouse}->{x}, $self->{mouse}->{y});
+    $self->_mouse_move($x, $y);
     return {absolute => $self->{vnc}->absolute};
-
 }
 
 sub mouse_set {
@@ -205,11 +211,7 @@ sub mouse_set {
     die "Need x/y arguments" unless (defined $args->{x} && defined $args->{y});
 
     # TODO: for framebuffers larger than 1024x768, we need to upscale
-    $self->{mouse}->{x} = int($args->{x});
-    $self->{mouse}->{y} = int($args->{y});
-
-    bmwqemu::diag "mouse_set $self->{mouse}->{x}, $self->{mouse}->{y}";
-    $self->{vnc}->mouse_move_to($self->{mouse}->{x}, $self->{mouse}->{y});
+    $self->_mouse_move(int($args->{x}), int($args->{y}));
     return {};
 }
 

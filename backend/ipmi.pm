@@ -16,23 +16,23 @@
 
 package backend::ipmi;
 use strict;
-use base ('backend::baseclass');
+use base 'backend::baseclass';
 require File::Temp;
 use File::Temp ();
 use Time::HiRes qw(sleep gettimeofday);
 use IO::Select;
-use IO::Socket::UNIX qw( SOCK_STREAM );
+use IO::Socket::UNIX 'SOCK_STREAM';
 use IO::Handle;
 use Data::Dumper;
-use POSIX qw/strftime :sys_wait_h/;
+use POSIX qw(strftime :sys_wait_h);
 use JSON;
 require Carp;
 use Fcntl;
 use bmwqemu qw(fileContent diag save_vars diag);
-use testapi qw(get_required_var);
+use testapi 'get_required_var';
 use IPC::Run ();
 require IPC::System::Simple;
-use autodie qw(:all);
+use autodie ':all';
 
 sub new {
     my $class = shift;
@@ -40,12 +40,10 @@ sub new {
     return $class->SUPER::new;
 }
 
-use Time::HiRes qw(gettimeofday);
-
 sub ipmi_cmdline {
     my ($self) = @_;
 
-    return ('ipmitool', '-H', $bmwqemu::vars{IPMI_HOSTNAME}, '-U', $bmwqemu::vars{IPMI_USER}, '-P', $bmwqemu::vars{IPMI_PASSWORD});
+    return ('ipmitool', '-I', 'lanplus', '-H', $bmwqemu::vars{IPMI_HOSTNAME}, '-U', $bmwqemu::vars{IPMI_USER}, '-P', $bmwqemu::vars{IPMI_PASSWORD});
 }
 
 sub ipmitool {
@@ -59,9 +57,18 @@ sub ipmitool {
     chomp $stdout;
     chomp $stderr;
 
+    $self->dell_sleep;
+
     die join(' ', @cmd) . ": $stderr" unless ($ret);
     bmwqemu::diag("IPMI: $stdout");
     return $stdout;
+}
+
+# DELL BMCs are touchy
+sub dell_sleep {
+    my ($self) = @_;
+    return unless ($bmwqemu::vars{IPMI_HW} || '') eq 'dell';
+    sleep 4;
 }
 
 sub restart_host {
@@ -84,38 +91,20 @@ sub restart_host {
     }
 }
 
-sub relogin_vnc {
-    my ($self) = @_;
-
-    if ($self->{vnc}) {
-        close($self->{vnc}->socket);
-        sleep(1);
-    }
-
-    my $vnc = $testapi::distri->add_console(
-        'sut',
-        'vnc-base',
-        {
-            hostname => $bmwqemu::vars{IPMI_HOSTNAME},
-            port     => 5900,
-            username => $bmwqemu::vars{IPMI_USER},
-            password => $bmwqemu::vars{IPMI_PASSWORD},
-            ikvm     => 1
-        });
-    $vnc->backend($self);
-    $self->select_console({testapi_console => 'sut'});
-
-    return 1;
-}
-
-sub do_start_vm() {
+sub do_start_vm {
     my ($self) = @_;
 
     # remove backend.crashed
     $self->unlink_crash_file;
+    $self->get_mc_status;
     $self->restart_host;
-    $self->relogin_vnc;
-    $self->start_serial_grab;
+
+    # truncate the serial file
+    open(my $sf, '>', $self->{serialfile});
+    close($sf);
+
+    my $sol = $testapi::distri->add_console('sol', 'ipmi-xterm');
+    $sol->backend($self);
     return {};
 }
 
@@ -123,7 +112,7 @@ sub do_stop_vm {
     my ($self) = @_;
 
     $self->ipmitool("chassis power off");
-    $self->stop_serial_grab();
+    $self->deactivate_console({testapi_console => 'sol'});
     return {};
 }
 
@@ -133,39 +122,22 @@ sub is_shutdown {
     return $ret =~ m/is off/;
 }
 
-# serial grab
+sub check_socket {
+    my ($self, $fh, $write) = @_;
 
-sub start_serial_grab {
-    my ($self) = @_;
-
-    $self->{serialpid} = fork();
-    if ($self->{serialpid} == 0) {
-        setpgrp 0, 0;
-        open(my $serial, '>',  $self->{serialfile});
-        open(STDOUT,     ">&", $serial);
-        open(STDERR,     ">&", $serial);
-        my @cmd = ('/usr/sbin/ipmiconsole', '-h', $bmwqemu::vars{IPMI_HOSTNAME}, '-u', $bmwqemu::vars{IPMI_USER}, '-p', $bmwqemu::vars{IPMI_PASSWORD});
-
-        # zypper in dumponlyconsole, check devel:openQA for a patched freeipmi version that doesn't grab the terminal
-        push(@cmd, '--dumponly');
-
-        # our supermicro boards need workarounds to get SOL ;(
-        push(@cmd, qw/-W nochecksumcheck/);
-
-        exec(@cmd);
-        die "exec failed $!";
+    if ($self->check_ssh_serial($fh)) {
+        return 1;
     }
-    return;
+    return $self->SUPER::check_socket($fh, $write);
 }
 
-sub stop_serial_grab {
+sub get_mc_status {
     my ($self) = @_;
-    return unless $self->{serialpid};
-    kill("-TERM", $self->{serialpid});
-    return waitpid($self->{serialpid}, 0);
-}
 
-# serial grab end
+    $self->ipmitool("mc guid");
+    $self->ipmitool("mc info");
+    $self->ipmitool("mc selftest");
+}
 
 1;
 

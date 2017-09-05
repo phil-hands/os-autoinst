@@ -7,7 +7,7 @@ doc_DATA = \
 	INSTALL.asciidoc \
 	COPYING \
 	doc/basetest.html \
-	doc/testapi.html 
+	doc/testapi.html
 
 backendexecdir = $(pkglibexecdir)/backend
 backendexec_DATA = \
@@ -15,6 +15,7 @@ backendexec_DATA = \
 	backend/console_proxy.pm \
 	backend/driver.pm \
 	backend/generalhw.pm \
+	backend/ikvm.pm \
 	backend/ipmi.pm \
 	backend/qemu.pm \
 	backend/s390x.pm \
@@ -26,20 +27,28 @@ consolesexecdir = $(pkglibexecdir)/consoles
 consolesexec_DATA = \
 	consoles/console.pm \
 	consoles/icewm.cfg \
+	consoles/ipmiSol.pm \
 	consoles/localXvnc.pm \
 	consoles/remoteVnc.pm \
 	consoles/s3270.pm \
 	consoles/sshX3270.pm \
 	consoles/sshVirtsh.pm \
 	consoles/sshIucvconn.pm \
+	consoles/sshXtermIPMI.pm \
 	consoles/sshXtermVt.pm \
 	consoles/ttyConsole.pm \
+	consoles/virtio_screen.pm \
+	consoles/virtio_terminal.pm \
 	consoles/vnc_base.pm \
 	consoles/VNC.pm
 
 openqaexecdir = $(pkglibexecdir)/OpenQA
 openqaexec_DATA = \
 	OpenQA/Exceptions.pm
+
+openqaexecbenchdir = $(pkglibexecdir)/OpenQA/Benchmark
+openqaexecbench_DATA = \
+	OpenQA/Benchmark/Stopwatch.pm
 
 # circumvent automake's test - possibly we really shouldn't install in /usr/lib though
 perlexecdir = $(pkglibexecdir)
@@ -55,7 +64,8 @@ perlexec_DATA = \
 	distribution.pm \
 	ocr.pm \
 	cv.pm \
-	needle.pm
+	needle.pm \
+	osutils.pm
 
 pkglibexec_SCRIPTS = \
 	crop.py \
@@ -78,7 +88,7 @@ pkglibexec_FOLDERS = \
 pkglibexec_PROGRAMS = videoencoder
 
 videoencoder_SOURCES = videoencoder.cpp
-videoencoder_CFLAGS = -Wall -W $(OPENCV_CFLAGS)
+videoencoder_CFLAGS = -O2 -Wall -W $(OPENCV_CFLAGS)
 videoencoder_LDADD = $(OPENCV_LIBS) $(THEORAENC_LIBS) -lm
 
 EXTRA_DIST = \
@@ -93,14 +103,14 @@ CLEANFILES = \
 	$(ppmcexec_SCRIPTS) \
 	ppmclibs/tinycv_wrap.cxx \
 	doc/basetest.html \
-	doc/testapi.html 
+	doc/testapi.html
 
 PERL_MODULE = ppmclibs/blib/arch/auto/tinycv/tinycv.so
 OPENVSWITCH_SERVICE = systemd/os-autoinst-openvswitch.service
 
 ppmclibs/Makefile: ppmclibs/Makefile.PL
 	cd ppmclibs && \
-	perl Makefile.PL OPTIMIZE="$(CXXFLAGS)"
+	perl Makefile.PL OPTIMIZE="$(CXXFLAGS)" CC="$(CXX)"
 
 $(PERL_MODULE): ppmclibs/Makefile
 	$(MAKE) -C ppmclibs
@@ -157,7 +167,7 @@ distclean-local: clean-local
 
 check-local:
 	$(srcdir)/tools/tidy --check
-	PERL5LIB=tools/lib/perlcritic:$$PERL5LIB perlcritic --gentle --include Perl::Critic::Policy::HashKeyQuote $(srcdir)
+	PERL5LIB=tools/lib/perlcritic:$$PERL5LIB perlcritic --gentle --include Perl::Critic::Policy::HashKeyQuote --include Perl::Critic::Policy::ConsistentQuoteLikeWords $(srcdir)
 	$(MAKE) check-doc
 
 .PHONY: check-doc
@@ -193,3 +203,7 @@ coverage-html: t/cover_db/coverage.html
 .PHONY: coverage-check
 coverage-check: t/cover_db/coverage.html
 	(cd t && ../tools/check_coverage ${COVERAGE_THRESHOLD})
+
+.PHONY: tidy-cpp
+tidy-cpp:
+	clang-format --style=WebKit -i $$(find . -name \*.cc -o -name \*.cpp)

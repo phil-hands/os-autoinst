@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2015 SUSE LLC
+# Copyright © 2012-2017 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -18,13 +18,13 @@ package needle;
 
 use strict;
 use warnings;
-use Cwd qw/abs_path/;
 use File::Find;
 use File::Spec;
 use JSON;
 use File::Basename;
 require IPC::System::Simple;
-use autodie qw(:all);
+use autodie ':all';
+use OpenQA::Benchmark::Stopwatch;
 
 our %needles;
 our %tags;
@@ -37,9 +37,26 @@ sub new {
     my $json;
     if (ref $jsonfile eq 'HASH') {
         $json = $jsonfile;
-        $jsonfile = $json->{file} || join('/', $needledir, $json->{name} . '.json');
+        $jsonfile = $json->{file} || File::Spec->catfile($needledir, $json->{name} . '.json');
+    }
+
+    my $self = {};
+    if (index($jsonfile, $bmwqemu::vars{PRJDIR}) == 0) {
+        $self->{file} = substr($jsonfile, length($bmwqemu::vars{PRJDIR}) + 1);
+    }
+    elsif (-f File::Spec->catfile($bmwqemu::vars{PRJDIR}, $jsonfile)) {
+        # json file path already relative
+        $self->{file} = $jsonfile;
+        $jsonfile = File::Spec->catfile($bmwqemu::vars{PRJDIR}, $jsonfile);
     }
     else {
+        die "Needle $jsonfile is not under project directory $bmwqemu::vars{PRJDIR}";
+    }
+
+    # $json->{file} contains path relative to $bmwqemu::vars{PRJDIR}
+    # $jsonfile contains absolute path within $bmwqemu::vars{PRJDIR}
+
+    if (!$json) {
         local $/;
         open(my $fh, '<', $jsonfile);
         $json = decode_json(<$fh>);
@@ -49,23 +66,24 @@ sub new {
             return;
         }
     }
-    my $self = {tags => ($json->{tags} || [])};
+
+    $self->{tags}       = $json->{tags}       || [];
     $self->{properties} = $json->{properties} || [];
 
     my $gotmatch;
     for my $area (@{$json->{area}}) {
         my $a = {};
-        for my $tag (qw/xpos ypos width height/) {
+        for my $tag (qw(xpos ypos width height)) {
             $a->{$tag} = $area->{$tag} || 0;
         }
-        for my $tag (qw/processing_flags max_offset/) {
+        for my $tag (qw(processing_flags max_offset)) {
             $a->{$tag} = $area->{$tag} if $area->{$tag};
         }
         $a->{match} = $area->{match} if $area->{match};
         $a->{type}   = $area->{type}   || 'match';
         $a->{margin} = $area->{margin} || 50;
 
-        $gotmatch = 1 if $a->{type} eq 'match';
+        $gotmatch = 1 if $a->{type} =~ /match|ocr/;
 
         $self->{area} ||= [];
         push @{$self->{area}}, $a;
@@ -77,10 +95,11 @@ sub new {
         return;
     }
 
-    $self->{file} = $jsonfile;
     $self->{name} = basename($jsonfile, '.json');
     my $png = $self->{png} || $self->{name} . ".png";
-    $self->{png} = File::Spec->catpath('', dirname($jsonfile), $png);
+
+    $self->{png} = File::Spec->catdir(dirname($jsonfile), $png);
+
     if (!-s $self->{png}) {
         warn "Can't find $self->{png}";
         return;
@@ -97,7 +116,7 @@ sub save {
     my @area;
     for my $a (@{$self->{area}}) {
         my $aa = {};
-        for my $tag (qw/xpos ypos width height max_offset processing_flags match type margin/) {
+        for my $tag (qw(xpos ypos width height max_offset processing_flags match type margin)) {
             $aa->{$tag} = $a->{$tag} if defined $a->{$tag};
         }
         push @area, $aa;
@@ -114,11 +133,12 @@ sub save {
 }
 
 sub unregister {
-    my ($self) = @_;
+    my ($self, $reason) = @_;
     for my $g (@{$self->{tags}}) {
         @{$tags{$g}} = grep { $_ != $self } @{$tags{$g}};
         delete $tags{$g} unless (@{$tags{$g}});
     }
+    $self->{unregistered} //= $reason || 'unknown reason';
 }
 
 sub register {
@@ -139,7 +159,15 @@ sub get_image {
     my ($self, $area) = @_;
 
     if (!$self->{img}) {
+        my $watch = OpenQA::Benchmark::Stopwatch->new();
+        $watch->start();
         $self->{img} = tinycv::read($self->{png});
+        $watch->stop();
+
+        if ($watch->as_data()->{total_time} > 0.1) {
+            bmwqemu::diag(sprintf("load of $self->{png} took %.2f seconds", $watch->as_data()->{total_time}));
+        }
+
         for my $a (@{$self->{area}}) {
             next unless $a->{type} eq 'exclude';
             $self->{img}->replacerect($a->{xpos}, $a->{ypos}, $a->{width}, $a->{height});
@@ -173,14 +201,8 @@ sub has_property {
 sub TO_JSON {
     my ($self) = @_;
 
-    my $hash = {
-        tags       => $self->{tags},
-        properties => $self->{properties},
-        area       => $self->{area},
-        file       => $self->{file},
-        png        => $self->{png},
-        name       => $self->{name}};
-    return $hash;
+    my %hash = map { $_ => $self->{$_} } qw(tags properties area file png unregistered name);
+    return \%hash;
 }
 
 sub wanted_ {
@@ -192,9 +214,10 @@ sub wanted_ {
 }
 
 sub init {
-    $needledir = shift if @_;
-    $needledir //= "$bmwqemu::vars{CASEDIR}/needles/";
-    $needledir = abs_path($needledir) // die "needledir not found: $needledir (check vars.json?)";
+    ($needledir) = @_;
+
+    $needledir //= "$bmwqemu::vars{PRODUCTDIR}/needles/";
+    -d $needledir || die "needledir not found: $needledir (check vars.json?)";
 
     %needles = ();
     %tags    = ();
@@ -208,19 +231,20 @@ sub init {
 }
 
 sub tags {
-    my @tags      = split(/ /, shift);
-    my $first_tag = shift @tags;
+    my ($wanted) = @_;
+    my @wanted    = split(/ /, $wanted);
+    my $first_tag = shift @wanted;
     my $goods     = $tags{$first_tag};
 
     # go out early if there is nothing to do
-    if (!$goods || !@tags) {
+    if (!$goods || !@wanted) {
         return $goods || [];
     }
     my @results;
 
     # now check that it contains all the other tags too
   NEEDLE: for my $n (@$goods) {
-        for my $t (@tags) {
+        for my $t (@wanted) {
             next NEEDLE if (!$n->has_tag($t));
         }
         print "adding ", $n->{name}, "\n";

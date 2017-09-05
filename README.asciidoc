@@ -53,6 +53,15 @@ and we can use VNC to connect to the QEMU instance:
 
 $ vncviewer localhost:91 -ViewOnly -Shared
 
+
+Run isotovideo with the environment variable `RUN_VNCVIEWER` set to autostart
+a VNC viewer on the right port.
+
+Run isotovideo with the environment variable `RUN_DEBUGVIEWER` to start the
+internal debug screenshot viewer updated with an always recent screenshot of
+the test run.
+
+
 How to contribute
 -----------------
 
@@ -62,8 +71,7 @@ git-pull requests via https://github.com/os-autoinst/os-autoinst.
 More information on the contribution can be found on
 http://os-autoinst.github.io/openQA/contact/, too.
 
-Issues are tracked on https://progress.opensuse.org/projects/openqav3/ and
-also on https://github.com/os-autoinst/os-autoinst/issues
+Issues are tracked on https://progress.opensuse.org/projects/openqav3/
 
 Rules for commits
 ^^^^^^^^^^^^^^^^^
@@ -73,7 +81,6 @@ you create a pull request but you *should* run the os-autoinst tests locally,
 i.e. call
 ----
 ./autogen.sh
-./configure
 make
 ----
 once to setup your workspace and before every commit

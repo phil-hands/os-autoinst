@@ -1,27 +1,30 @@
 package consoles::VNC;
 use strict;
 use warnings;
-use base qw(Class::Accessor::Fast);
+use base 'Class::Accessor::Fast';
 use IO::Socket::INET;
 use bytes;
-use bmwqemu qw(diag);
+use bmwqemu 'diag';
 use Time::HiRes qw( usleep gettimeofday time );
 use Carp;
-use tinycv;
-use List::Util qw(min);
+use List::Util 'min';
 
 use Crypt::DES;
 use Compress::Raw::Zlib;
 
 use Carp qw(confess cluck carp croak);
-use Data::Dumper qw(Dumper);
-use feature qw/say/;
+use Data::Dumper 'Dumper';
+use feature 'say';
+use Try::Tiny;
+use Scalar::Util 'blessed';
+
+use OpenQA::Exceptions;
 
 __PACKAGE__->mk_accessors(
-    qw(hostname port username password socket name width height depth save_bandwidth
+    qw(hostname port username password socket name width height depth
       no_endian_conversion  _pixinfo _colourmap _framebuffer _rfb_version screen_on
-      _bpp _true_colour _do_endian_conversion absolute ikvm keymap _last_update_request
-      vncinfo old_ikvm
+      _bpp _true_colour _do_endian_conversion absolute ikvm keymap _last_update_received
+      _last_update_requested check_vnc_stalls _vnc_stalled vncinfo old_ikvm dell
       ));
 our $VERSION = '0.40';
 
@@ -52,7 +55,7 @@ my %supported_depths = (
         green_shift => 8,
         blue_shift  => 0,
     },
-    16 => {
+    16 => {    # same as 15
         bpp         => 16,
         true_colour => 1,
         red_max     => 31,
@@ -61,6 +64,16 @@ my %supported_depths = (
         red_shift   => 10,
         green_shift => 5,
         blue_shift  => 0,
+    },
+    15 => {
+        bpp         => 16,
+        true_colour => 1,
+        red_max     => 31,
+        green_max   => 31,
+        blue_max    => 31,
+        red_shift   => 10,
+        green_shift => 5,
+        blue_shift  => 0
     },
     8 => {
         bpp         => 8,
@@ -104,30 +117,48 @@ my @encodings = (
     },
 );
 
-sub list_encodings {
-    my $pkg_or_self = shift;
-
-    my %encmap = map { $_->{num} => $_->{name} } @encodings;
-    return %encmap;
-}
-
 sub login {
-    my $self     = shift;
-    my $hostname = $self->hostname;
-    my $port     = $self->port;
-
-    my $socket = IO::Socket::INET->new(
-        PeerAddr => $hostname || 'localhost',
-        PeerPort => $port     || '5900',
-        Proto    => 'tcp',
-    ) || Carp::croak "Error connecting to host <$hostname>\n" . Dumper($self) . "\n$@";
-    $socket->timeout(15);    # FIXME: is this used for anything but connect?
-    $socket->sockopt(Socket::TCP_NODELAY, 1);    # turn off Naegle's algorithm for vnc
-    $self->socket($socket);
+    my ($self, $connect_timeout) = @_;
+    $connect_timeout //= 10;
+    # arbitrary
+    my $connect_failure_limit = 2;
 
     $self->width(0);
     $self->height(0);
     $self->screen_on(1);
+    # in a land far far before our time
+    $self->_last_update_received(0);
+    $self->_last_update_requested(0);
+    $self->_vnc_stalled(0);
+    $self->check_vnc_stalls(!$self->ikvm);
+    $self->{_inflater} = undef;
+
+    my $hostname = $self->hostname || 'localhost';
+    my $port     = $self->port     || 5900;
+
+    my $endtime = time + $connect_timeout;
+
+    my $socket;
+    my $err_cnt = 0;
+    while (!$socket) {
+        $socket = IO::Socket::INET->new(
+            PeerAddr => $hostname,
+            PeerPort => $port,
+            Proto    => 'tcp',
+        );
+        if (!$socket) {
+            $err_cnt++;
+            return if (time > $endtime);
+            # we might be too fast trying to connect to the VNC host (e.g.
+            # qemu) so ignore the first occurences of a failed
+            # connection attempt.
+            bmwqemu::diag "Error connecting to host <$hostname>: $@" if $err_cnt > $connect_failure_limit;
+            sleep 1;
+            next;
+        }
+        $socket->sockopt(Socket::TCP_NODELAY, 1);    # turn off Naegle's algorithm for vnc
+    }
+    $self->socket($socket);
 
     eval {
         $self->_handshake_protocol_version();
@@ -135,7 +166,7 @@ sub login {
         $self->_client_initialization();
         $self->_server_initialization();
     };
-    my $error = $@;    # store so it doesn't get overwritten
+    my $error = $@;                                  # store so it doesn't get overwritten
     if ($error) {
 
         # clean up so socket can be garbage collected
@@ -145,7 +176,7 @@ sub login {
 }
 
 sub _handshake_protocol_version {
-    my $self = shift;
+    my ($self) = @_;
 
     my $socket = $self->socket;
     $socket->read(my $protocol_version, 12) || die 'unexpected end of data';
@@ -184,10 +215,11 @@ sub _handshake_security {
     # Retrieve list of security options
     my $security_type;
     if ($self->_rfb_version ge '003.007') {
-        $socket->read(my $number_of_security_types, 1)
-          || die 'unexpected end of data';
-        $number_of_security_types = unpack('C', $number_of_security_types);
-
+        my $number_of_security_types = 0;
+        my $r = $socket->read($number_of_security_types, 1);
+        if ($r) {
+            $number_of_security_types = unpack('C', $number_of_security_types);
+        }
         if ($number_of_security_types == 0) {
             die 'Error authenticating';
         }
@@ -369,12 +401,6 @@ sub _server_initialization {
     ) = unpack 'nnCCCCnnnCCCxxxN', $server_init;
     #>>> tidy on
 
-    #bmwqemu::diag "FW $framebuffer_width x $framebuffer_height";
-
-    #bmwqemu::diag "$bits_per_pixel bpp / depth $depth / $server_is_big_endian be / $true_colour_flag tc / $pixinfo{red_max},$pixinfo{green_max},$pixinfo{blue_max} / $pixinfo{red_shift},$pixinfo{green_shift},$pixinfo{blue_shift}";
-
-    #bmwqemu::diag $name_length;
-
     if (!$self->depth) {
 
         # client did not express a depth preference, so check if the server's preference is OK
@@ -429,7 +455,9 @@ sub _server_initialization {
         return;    # the rest is kindly ignored by ikvm anyway
     }
 
-    my $info = tinycv::new_vncinfo($self->_do_endian_conversion, $self->_true_colour, $self->_bpp / 8, $pixinfo{red_max}, $pixinfo{red_shift}, $pixinfo{green_max}, $pixinfo{green_shift}, $pixinfo{blue_max}, $pixinfo{blue_shift});
+    my $info = tinycv::new_vncinfo(
+        $self->_do_endian_conversion, $self->_true_colour,   $self->_bpp / 8,    $pixinfo{red_max}, $pixinfo{red_shift},
+        $pixinfo{green_max},          $pixinfo{green_shift}, $pixinfo{blue_max}, $pixinfo{blue_shift});
     $self->vncinfo($info);
 
     # setpixelformat
@@ -462,8 +490,10 @@ sub _server_initialization {
     # Prefer the higher-numbered encodings
     @encs = reverse sort { $a->{num} <=> $b->{num} } @encs;
 
-    if (!$self->save_bandwidth) {
-        @encs = grep { !$_->{bandwidth} } @encs;
+    if ($self->dell) {
+        # idrac's ZRLE implementation even kills tigervnc, they duplicate
+        # frames under certain conditions. Raw works ok
+        @encs = grep { $_->{name} ne 'ZRLE' } @encs;
     }
     $socket->print(
         pack(
@@ -518,8 +548,9 @@ sub send_key_event_up {
 sub send_key_event {
     my ($self, $key) = @_;
     $self->send_key_event_down($key);
-    usleep(50);    # just a brief moment
+    usleep(2_000);    # just a brief moment
     $self->send_key_event_up($key);
+    usleep(2_000);
 }
 
 
@@ -722,12 +753,13 @@ sub map_and_send_key {
             $self->send_key_event_down($key);
         }
     }
-    usleep(50);    # just a brief moment
+    usleep(2_000);
     if (!defined $down_flag || $down_flag == 0) {
         for my $key (@events) {
             $self->send_key_event_up($key);
         }
     }
+    usleep(2_000);
 }
 
 sub send_pointer_event {
@@ -749,43 +781,104 @@ sub send_pointer_event {
 
 # drain the VNC socket from all pending incoming messages.  return
 # true if there was a screen update.
-sub update_framebuffer() {    # upstream VNC.pm:  "capture"
+sub update_framebuffer {    # upstream VNC.pm:  "capture"
     my ($self) = @_;
 
-    my $have_recieved_update = 0;
-    while (defined(my $message_type = $self->_receive_message())) {
-        $have_recieved_update = 1 if $message_type == 0;
+    try {
+        local $SIG{__DIE__} = undef;
+        my $have_recieved_update = 0;
+        while (defined(my $message_type = $self->_receive_message())) {
+            $have_recieved_update = 1 if $message_type == 0;
+        }
+        return $have_recieved_update;
     }
-    return $have_recieved_update;
+    catch {
+        if (blessed $_ && $_->isa('OpenQA::Exception::VNCProtocolError')) {
+            bmwqemu::diag "Error in VNC protocol - relogin: " . $_->error;
+            $self->login;
+        }
+        else {
+            die $_;
+        }
+    };
 }
 
-use POSIX qw(:errno_h);
+use POSIX ':errno_h';
+
+sub _send_frame_buffer {
+    my ($self, $args) = @_;
+
+    return $self->socket->print(
+        pack(
+            'CCnnnn',
+            3,    # message_type: frame buffer update request
+            $args->{incremental},
+            $args->{x},
+            $args->{y},
+            $args->{width},
+            $args->{height}));
+}
 
 # frame buffer update request
 sub send_update_request {
     my ($self) = @_;
 
-    my $socket = $self->socket;
-    my $incremental = $self->_framebuffer ? 1 : 0;
+    # after 2 seconds: send forced update
+    # after 4 seconds: turn off screen
+    my $time_since_last_update = time - $self->_last_update_received;
 
-    $socket->print(
-        pack(
-            'CCnnnn',
-            3,               # message_type: frame buffer update request
-            $incremental,    # incremental
-            0,               # x
-            0,               # y
-            $self->width,
-            $self->height,
-        ));
+    # if there were no updates, send a forced update request
+    # to get a defined live sign. If that doesn't help, reconnect
+    if ($self->_framebuffer && $self->check_vnc_stalls) {
+        if ($self->_vnc_stalled && $time_since_last_update > 4) {
+            $self->_last_update_received(0);
+            # return black image - screen turned off
+            bmwqemu::diag sprintf("considering VNC stalled, no update for %.2f seconds", $time_since_last_update);
+            $self->socket->close;
+            $self->socket(undef);
+            return $self->login;
+        }
+        if ($time_since_last_update > 2) {
+            $self->send_forced_update_request;
+            $self->_vnc_stalled(1) unless $self->_vnc_stalled;
+        }
+    }
+
+    my $incremental = $self->_framebuffer ? 1 : 0;
+    # if we have a black screen, we need a full update
+    $incremental = 0 unless $self->_last_update_received;
+    return $self->_send_frame_buffer(
+        {
+            incremental => $incremental,
+            x           => 0,
+            y           => 0,
+            width       => $self->width,
+            height      => $self->height
+        });
+}
+
+# to check if VNC connection is still alive
+# just force an update to the upper 16x16 pixels
+# to avoid checking old screens if VNC goes down
+sub send_forced_update_request {
+    my ($self) = @_;
+
+    $self->_last_update_requested(time);
+    return $self->_send_frame_buffer(
+        {
+            incremental => 0,
+            x           => 0,
+            y           => 0,
+            width       => 16,
+            height      => 16
+        });
 }
 
 sub _receive_message {
     my $self = shift;
 
-
     my $socket = $self->socket;
-
+    $socket or die 'socket does not exist. Probably your backend instance could not start or died.';
     $socket->blocking(0);
     my $ret = $socket->read(my $message_type, 1);
     $socket->blocking(1);
@@ -793,6 +886,7 @@ sub _receive_message {
     if (!$ret) {
         return;
     }
+    $self->_vnc_stalled(0);
 
     die "socket closed: $ret\n${\Dumper $self}" unless $ret > 0;
 
@@ -819,17 +913,13 @@ sub _receive_message {
 }
 
 sub _receive_update {
-    my $self = shift;
+    my ($self) = @_;
 
-    #printf "receive_update %dx%d\n", $self->width, $self->height;
+    $self->_last_update_received(time);
     my $image = $self->_framebuffer;
     if (!$image && $self->width && $self->height) {
         $image = tinycv::new($self->width, $self->height);
         $self->_framebuffer($image);
-
-        # We're going to be splatting pixels, so make sure every pixel is opaque
-        #$image->set_colour( 0, 0, 0, 255 );
-        #$image->fill_rectangle( 0, 0, $self->width, $self->height );
     }
 
     my $socket               = $self->socket;
@@ -867,7 +957,7 @@ sub _receive_update {
             $image->map_raw_data($data, $x, $y, $w, $h, $self->vncinfo);
         }
         elsif ($encoding_type == 16) {
-            $self->_receive_zlre_encoding($x, $y, $w, $h);
+            $self->_receive_zrle_encoding($x, $y, $w, $h);
         }
         elsif ($encoding_type == -223) {
             $self->width($w);
@@ -883,6 +973,9 @@ sub _receive_update {
             my $led_data;
             $socket->read($led_data, 1) || die "unexpected end of data";
             my @bytes = unpack("C", $led_data);
+            # 100     CapsLock is on, NumLock and ScrollLock are off
+            # 010     NumLock is on, CapsLock and ScrollLock are off
+            # 111     CapsLock, NumLock and ScrollLock are on
             bmwqemu::diag("led state $bytes[0] $w $h $encoding_type");
         }
         elsif ($self->ikvm) {
@@ -914,7 +1007,7 @@ sub _discard_ikvm_message {
     #     bytes "get-viewer-lang", 8
 }
 
-sub _receive_zlre_encoding {
+sub _receive_zrle_encoding {
     my ($self, $x, $y, $w, $h) = @_;
 
     my $socket = $self->socket;
@@ -924,12 +1017,14 @@ sub _receive_zlre_encoding {
 
     my $stime = time;
     $socket->read(my $data, 4)
-      or die "short read for length";
+      or OpenQA::Exception::VNCProtocolError->throw(error => 'short read for length');
     my ($data_len) = unpack('N', $data);
     my $read_len = 0;
     while ($read_len < $data_len) {
         my $len = read($socket, $data, $data_len - $read_len, $read_len);
-        die "short read for zlre data $read_len - $data_len" unless $len;
+        if (!$len) {
+            OpenQA::Exception::VNCProtocolError->throw(error => "short read for zrle data $read_len - $data_len");
+        }
         $read_len += $len;
     }
     if (time - $stime > 0.1) {
@@ -941,10 +1036,12 @@ sub _receive_zlre_encoding {
     my $old_total_out = $self->{_inflater}->total_out;
     my $status = $self->{_inflater}->inflate($data, $out, 1);
     if ($status != Z_OK) {
-        die "inflation failed $status";
+        OpenQA::Exception::VNCProtocolError->throw(error => "inflation failed $status");
     }
     my $res = $image->map_raw_data_zrle($x, $y, $w, $h, $self->vncinfo, $out, $self->{_inflater}->total_out - $old_total_out);
-    die "not read enough data" unless $old_total_out + $res == $self->{_inflater}->total_out;
+    if ($old_total_out + $res != $self->{_inflater}->total_out) {
+        OpenQA::Exception::VNCProtocolError->throw(error => "not read enough data");
+    }
     return $res;
 }
 
@@ -988,7 +1085,7 @@ sub _receive_ikvm_encoding {
         my $data;
         print "Additional Bytes: ";
         while ($data_len > $required_data) {
-            $socket->read($data, 1) || die "unexpected end of data";
+            $socket->read($data, 1) || OpenQA::Exception::VNCProtocolError->throw(error => "unexpected end of data");
             $data_len--;
             my @bytes = unpack("C", $data);
             printf "%02x ", $bytes[0];
@@ -1002,12 +1099,12 @@ sub _receive_ikvm_encoding {
     }
     elsif ($encoding_type == 0) {
         # ikvm manages to redeclare raw to be something completely different ;(
-        $socket->read(my $data, 10) || die "unexpected end of data";
+        $socket->read(my $data, 10) || OpenQA::Exception::VNCProtocolError->throw(error => "unexpected end of data");
         my ($type, $segments, $length) = unpack('CxNN', $data);
         while ($segments--) {
-            $socket->read(my $data, 6) || die "unexpected end of data";
+            $socket->read(my $data, 6) || OpenQA::Exception::VNCProtocolError->throw(error => "unexpected end of data");
             my ($dummy_a, $dummy_b, $y, $x) = unpack('nnCC', $data);
-            $socket->read($data, 512) || die "unexpected end of data";
+            $socket->read($data, 512) || OpenQA::Exception::VNCProtocolError->throw(error => "unexpected end of data");
             my $img = tinycv::new(16, 16);
             $img->map_raw_data_rgb555($data);
 
@@ -1049,7 +1146,7 @@ sub _receive_ikvm_encoding {
         }
     }
     else {
-        die "unsupported encoding $encoding_type\n";
+        die "unsupported encoding $encoding_type";
     }
 }
 
@@ -1091,10 +1188,10 @@ sub _receive_cut_text {
     my $self = shift;
 
     my $socket = $self->socket;
-    $socket->read(my $cut_msg, 7) || die 'unexpected end of data';
+    $socket->read(my $cut_msg, 7) || OpenQA::Exception::VNCProtocolError->throw(error => 'unexpected end of data');
     my $cut_length = unpack 'xxxN', $cut_msg;
     $socket->read(my $cut_string, $cut_length)
-      || die 'unexpected end of data';
+      || OpenQA::Exception::VNCProtocolError->throw(error => 'unexpected end of data');
 
     # And discard it...
 
@@ -1143,5 +1240,5 @@ Copyright (C) 2006, Leon Brocard
 This module is free software; you can redistribute it or modify it
 under the same terms as Perl itself.
 
-Copyright (C) 2014, Stephan Kulow (coolo@suse.de) 
+Copyright (C) 2014-2017 Stephan Kulow (coolo@suse.de)
 adapted to be purely useful for qemu/openqa

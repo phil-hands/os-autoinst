@@ -17,14 +17,14 @@
 package autotest;
 use strict;
 use bmwqemu;
-use Exporter qw/import/;
-our @EXPORT_OK = qw/loadtest $current_test query_isotovideo/;
+use Exporter 'import';
+our @EXPORT_OK = qw(loadtest $current_test query_isotovideo);
 
 use File::Basename;
 use File::Spec;
 use Socket;
 use IO::Handle;
-use POSIX qw(_exit);
+use POSIX '_exit';
 use cv;
 
 our %tests;        # scheduled or run tests
@@ -121,6 +121,7 @@ sub run_all {
     bmwqemu::save_vars();
     myjsonrpc::send_json($isotovideo, {cmd => 'tests_done', died => $died, completed => $completed});
     close $isotovideo;
+    Devel::Cover::report() if Devel::Cover->can('report');
     _exit(0);
 }
 
@@ -277,10 +278,11 @@ sub runalltests {
 }
 
 sub loadtestdir {
-    my $dir = shift;
+    my ($dir) = @_;
+    die "need argument \$dir" unless $dir;
     $dir =~ s/^\Q$bmwqemu::vars{CASEDIR}\E\/?//;    # legacy where absolute path is specified
     $dir = join('/', $bmwqemu::vars{CASEDIR}, $dir);    # always load from casedir
-    die "$dir does not exist!\n" unless -d $dir;
+    die "'$dir' does not exist!\n" unless -d $dir;
     foreach my $script (glob "$dir/*.pm") {
         loadtest($script);
     }

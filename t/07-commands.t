@@ -22,7 +22,7 @@ use warnings;
 use FindBin;
 use File::Find;
 require IPC::System::Simple;
-use autodie qw(:all);
+use autodie ':all';
 
 
 BEGIN {
@@ -31,9 +31,10 @@ BEGIN {
 
 use commands;
 use Mojo::IOLoop::Server;
-use Time::HiRes qw(sleep);
+use Time::HiRes 'sleep';
 use Test::More;
-use POSIX qw(_exit);
+use Test::Warnings;
+use POSIX '_exit';
 
 our $mojoport = Mojo::IOLoop::Server->generate_port;
 
@@ -79,6 +80,10 @@ is_deeply($json, {VERSION => 'COOL'});
 done_testing;
 
 END {
-    kill($spid);
-    kill($cpid);
+    return unless $spid;
+    kill TERM => $spid;
+    waitpid($spid, 0);
+    kill TERM => $cpid;
+    waitpid($cpid, 0);
+    wait_for_server($ua);
 }

@@ -2,10 +2,13 @@
 package OVS;
 use strict;
 
-use base qw(Net::DBus::Object);
-use Net::DBus::Exporter qw(org.opensuse.os_autoinst.switch);
+use base 'Net::DBus::Object';
+use Net::DBus::Exporter 'org.opensuse.os_autoinst.switch';
 require IPC::System::Simple;
-use autodie qw(:all);
+use autodie ':all';
+use IPC::Open3;
+use Symbol 'gensym';
+
 
 sub new {
     my $class   = shift;
@@ -79,28 +82,110 @@ sub init_switch {
     }
 }
 
+# Check if tap and vlan are in the correct format.
+sub _ovs_check {
+  my $tap = shift;
+  my $vlan = shift;
+  my $bridge = shift;
+  my $return_output;
+  my $return_code = 1;
 
-dbus_method("set_vlan", ["string", "uint32"]);
+  if ($tap !~ /^tap[0-9]+$/) {
+        $return_output = "'$tap' does not fit the naming scheme";
+        return ($return_code, $return_output);
+  }
+  if ($vlan !~ /^[0-9]+$/) {
+        $return_output = "'$vlan' does not fit the naming scheme (only numbers)";
+        return ($return_code, $return_output);
+  }
+
+  my $check_bridge = `ovs-vsctl port-to-br $tap`;
+  chomp $check_bridge;
+  if ($check_bridge ne $bridge) {
+        $return_output =  "'$tap' is not connected to bridge '$bridge'";
+        return ($return_code, $return_output);
+  }
+
+  return 0;
+}
+
+sub _cmd {
+  my @args = @_;
+  my($wtr, $rdr, $err);
+  $err = gensym;
+
+  # We need open3 because otherwise STDERR is captured by systemd.
+  # In such way we collect the error and send it back in the dbus call as well.
+  my $ovs_vsctl_pid = open3($wtr, $rdr, $err, @args);
+
+  my @ovs_vsctl_output = <$rdr>;
+  my @ovs_vsctl_error = <$err>;
+  waitpid( $ovs_vsctl_pid, 0 );
+  my $return_code = $?;
+
+  return $return_code, "@ovs_vsctl_error","@ovs_vsctl_output";
+}
+
+dbus_method("set_vlan", ["string", "uint32"], ["int32", "string"]);
 sub set_vlan {
     my $self = shift;
     my $tap  = shift;
     my $vlan = shift;
+    my $return_output;
+    my $return_code = 1;
+    my $ovs_vsctl_error;
+    my $ovs_vsctl_output;
 
-    if ($tap !~ /^tap[0-9]+$/) {
-        print STDERR "'$tap' does not fit the naming scheme\n";
-        return;
+    ($return_code, $return_output) = _ovs_check($tap, $vlan, $self->{BRIDGE});
+
+    unless ($return_code == 0){
+      print STDERR $return_output."\n";
+      return ($return_code,$return_output);
     }
 
-    my $check_bridge = `ovs-vsctl port-to-br $tap`;
-    chomp $check_bridge;
-    if ($check_bridge ne $self->{BRIDGE}) {
-        print STDERR "'$tap' is not connected to bridge '$self->{BRIDGE}'\n";
-        return;
+    # Connect tap device to given vlan
+    ($return_code, $ovs_vsctl_error, $ovs_vsctl_output) = _cmd( 'ovs-vsctl', 'set', 'port', $tap, "tag=$vlan" );
+
+    print STDERR $ovs_vsctl_error if length($ovs_vsctl_error) > 0;
+    print $ovs_vsctl_output if length($ovs_vsctl_output) > 0;
+    return $return_code, $ovs_vsctl_error unless $return_code == 0;
+
+    $return_code = system('ip', 'link', 'set', $tap, 'up');
+    return $return_code, $return_code != 0 ? "Failed to set $tap up " : '';
+}
+
+dbus_method("unset_vlan", ["string", "uint32"], ["int32", "string"]);
+sub unset_vlan {
+    my $self = shift;
+    my $tap  = shift;
+    my $vlan = shift;
+    my $return_output;
+    my $return_code = 1;
+    my $ovs_vsctl_error;
+    my $ovs_vsctl_output;
+
+    ($return_code, $return_output) = _ovs_check($tap, $vlan, $self->{BRIDGE});
+
+    unless ($return_code == 0){
+      print STDERR $return_output."\n";
+      return ($return_code,$return_output);
     }
 
-    # connect tap device to given vlan
-    system('ovs-vsctl', 'set', 'port', $tap, "tag=$vlan");
-    system('ip', 'link', 'set', $tap, 'up');
+    # Remove tap device to given vlan
+    ($return_code, $ovs_vsctl_error, $ovs_vsctl_output) = _cmd( 'ovs-vsctl', 'remove', 'port', $tap, 'tag', $vlan );
+
+    print STDERR $ovs_vsctl_error if length($ovs_vsctl_error) > 0;
+    print $ovs_vsctl_output if length($ovs_vsctl_output) > 0;
+    return $return_code, $return_code != 0 ? $ovs_vsctl_error : '';
+}
+
+dbus_method("show", [], ["int32", "string"]);
+sub show {
+    my $self = shift;
+
+    my ($return_code, undef, $ovs_vsctl_output) = _cmd( 'ovs-vsctl', 'show' );
+
+    return $return_code, $ovs_vsctl_output;
 }
 
 ################################################################################

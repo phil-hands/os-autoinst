@@ -18,13 +18,14 @@ package consoles::sshVirtsh;
 use base 'consoles::sshXtermVt';
 use strict;
 use warnings;
-use testapi qw/get_var get_required_var check_var set_var/;
+use testapi qw(get_var get_required_var check_var set_var);
 require IPC::System::Simple;
-use autodie qw(:all);
+use autodie ':all';
 use XML::LibXML;
-use File::Temp qw/tempfile/;
+use File::Temp 'tempfile';
+use File::Basename;
 
-use Class::Accessor "antlers";
+use Class::Accessor 'antlers';
 has instance   => (is => "rw", isa => "Num");
 has name       => (is => "rw", isa => "Str");
 has vmm_family => (is => "rw", isa => "Str");
@@ -116,18 +117,15 @@ sub _init_xml {
     $elem->appendTextNode($self->vmm_type);
     $os->appendChild($elem);
 
-    if (($self->vmm_family eq 'xen' and $self->vmm_type eq 'hvm') or get_var('UEFI')) {
-        my $features = $doc->createElement('features');
-        $root->appendChild($features);
-        $elem = $doc->createElement('acpi');
-        $features->appendChild($elem);
-        $elem = $doc->createElement('apic');
-        $features->appendChild($elem);
-        if ($self->vmm_family eq 'xen' and $self->vmm_type eq 'hvm') {
-            $elem = $doc->createElement('pae');
-            $features->appendChild($elem);
-        }
-    }
+    # Following 'features' are required for VM to correctly shutdown
+    my $features = $doc->createElement('features');
+    $root->appendChild($features);
+    $elem = $doc->createElement('acpi');
+    $features->appendChild($elem);
+    $elem = $doc->createElement('apic');
+    $features->appendChild($elem);
+    $elem = $doc->createElement('pae');
+    $features->appendChild($elem);
 
     if ($self->vmm_family eq 'xen' and $self->vmm_type eq 'linux') {
         $elem = $doc->createElement('kernel');
@@ -135,10 +133,18 @@ sub _init_xml {
         $os->appendChild($elem);
     }
 
-    if (get_var('UEFI') and check_var('ARCH', 'x86_64') and !get_var('BIOS')) {
-        # These are known locations for openSUSE and Fedora (respectively).
-        my @known = ('/usr/share/qemu/ovmf-x86_64-ms.bin', '/usr/share/edk2.git/ovmf-x64/OVMF_CODE-pure-efi.fd');
-        foreach my $firmware (@known) {
+    # The root of all problems is this: Xen closes VNC and serial console connections
+    # on reboot. Unlike KVM. So, to know when we are restarting if we are in the
+    # state before, or after restart we have to configure libvirt to destroy
+    # (i.e. turn off) the VM. Then we have to explicitely start it define_and_start.
+    if ($self->vmm_family eq 'xen') {
+        $elem = $doc->createElement('on_reboot');
+        $elem->appendTextNode('destroy');
+        $root->appendChild($elem);
+    }
+
+    if (get_var('UEFI') and check_var('ARCH', 'x86_64') and !get_var('BIOS') and !check_var('VIRSH_VMM_FAMILY', 'hyperv')) {
+        foreach my $firmware (@bmwqemu::ovmf_locations) {
             if (!$self->run_cmd("test -e $firmware")) {
                 set_var('BIOS', $firmware);
                 $elem = $doc->createElement('loader');
@@ -149,7 +155,8 @@ sub _init_xml {
         }
         if (!get_var('BIOS')) {
             # We know this won't go well.
-            die "No UEFI firmware can be found on hypervisor " . get_var('VIRSH_HOSTNAME') . "\n. Please specify BIOS or UEFI_BIOS or install an appropriate package.";
+            my $virsh_hostname = get_var('VIRSH_HOSTNAME', '');
+            die "No UEFI firmware can be found on hypervisor '$virsh_hostname'. Please specify BIOS or UEFI_BIOS or install an appropriate package.";
         }
     }
 
@@ -303,36 +310,44 @@ sub add_interface {
 sub add_disk {
     my ($self, $args) = @_;
 
-    my $file;
-    if ($args->{cdrom}) {
-        $file = $args->{file};
-    }
-    else {
-        $file = $self->name . (($self->vmm_family eq 'vmware') ? ".vmdk" : ".img");
-        if ($args->{create}) {
-            my $size = $args->{size} || '4G';
-            if ($self->vmm_family eq 'vmware') {
-                my $vmware_disk_path = "/vmfs/volumes/" . get_required_var('VMWARE_DATASTORE') . "/openQA/$file";
-                my $chan             = $self->{sshVMwareServer}->channel();
-                # Power VM off, delete it's disk image, and create it again.
-                # Than wait for some time for the VM to *really* turn off.
-                $chan->exec("vmid=\$(vim-cmd vmsvc/getallvms | awk '/ " . $self->name . " / { print \$1 }'); vim-cmd vmsvc/power.getstate \$vmid; vim-cmd vmsvc/power.off \$vmid; vim-cmd vmsvc/power.getstate \$vmid; vmkfstools -v1 -U $vmware_disk_path; vmkfstools -v1 -c $size --diskformat thin $vmware_disk_path; sleep 10");
-                $chan->send_eof;
-                get_ssh_output($chan);
-                $chan->close();
-                die "Can't create VMware image" if $chan->exit_status();
-            }
-            else {
-                $file = "/var/lib/libvirt/images/$file";
-                $self->run_cmd("qemu-img create $file $size -f qcow2") && die "qemu-img create failed";
-            }
+    my $file = $self->name . $args->{dev_id} . (($self->vmm_family eq 'vmware') ? ".vmdk" : ".img");
+    if ($args->{create}) {
+        my $size = $args->{size} || '4G';
+        if ($self->vmm_family eq 'vmware') {
+            my $vmware_disk_path = "/vmfs/volumes/" . get_required_var('VMWARE_DATASTORE') . "/openQA/$file";
+            my $chan             = $self->{sshVMwareServer}->channel();
+            # Power VM off, delete it's disk image, and create it again.
+            # Than wait for some time for the VM to *really* turn off.
+            my $name = $self->name;
+            $chan->exec(
+"vmid=\$(vim-cmd vmsvc/getallvms | awk '/ $name / { print \$1 }'); vim-cmd vmsvc/power.getstate \$vmid; vim-cmd vmsvc/power.off \$vmid; vim-cmd vmsvc/power.getstate \$vmid; vmkfstools -v1 -U $vmware_disk_path; vmkfstools -v1 -c $size --diskformat thin $vmware_disk_path; sleep 10"
+            );
+            $chan->send_eof;
+            get_ssh_output($chan);
+            $chan->close();
+            die "Can't create VMware image" if $chan->exit_status();
         }
         else {
-            # Not sure what will be equivalent solution for JeOS on VMware, though
+            $file = "/var/lib/libvirt/images/$file";
+            $self->run_cmd("qemu-img create $file $size -f qcow2") && die "qemu-img create failed";
+        }
+    }
+    else {    # Copy image to VM host
+        my $dir = "/var/lib/libvirt/images";
+        die "No file given" unless $args->{file};
+        if ($args->{cdrom} or $args->{backingfile}) {
+            die "File $args->{file} not readable" unless -r $args->{file};
+            $self->run_cmd(sprintf("rsync -av '$args->{file}' '${dir}/%s'", basename($args->{file}))) && die 'rsync failed';
+        }
+        if ($args->{backingfile}) {
             if ($self->vmm_family ne 'vmware') {
                 $file = "/var/lib/libvirt/images/$file";
-                $self->run_cmd("qemu-img create $file -f qcow2 -b " . $args->{file}) && die "qemu-img create with basefile failed";
+                $self->run_cmd(sprintf("qemu-img create '${file}' -f qcow2 -b '$dir/%s'", basename($args->{file})))
+                  && die "qemu-img create with backing file failed";
             }
+        }
+        else {    # e.g. cdrom
+            $file = "/var/lib/libvirt/images/" . basename($args->{file});
         }
     }
 
@@ -359,50 +374,52 @@ sub add_disk {
             $elem->setAttribute(type => 'raw');
         }
         else {
-            $elem->setAttribute(type => 'qcow2');
+            $elem->setAttribute(type  => 'qcow2');
+            $elem->setAttribute(cache => 'unsafe');
         }
         $disk->appendChild($elem);
     }
 
     my $dev_type;
     my $bus_type;
+    my $dev_id = $args->{dev_id};
     if ($self->vmm_family eq 'xen') {
         if ($self->vmm_type eq 'hvm') {
             if ($args->{cdrom}) {
-                $dev_type = 'hdb';
+                $dev_type = "hd$dev_id";
+                $bus_type = 'ide';
             }
             else {
-                $dev_type = 'hda';
+                $dev_type = "hd$dev_id";
+                $bus_type = 'xen';
             }
-            $bus_type = 'ide';
         }
         elsif ($self->vmm_type eq 'linux') {
             if ($args->{cdrom}) {
-                $dev_type = 'xvdb';
+                $dev_type = "xvd$dev_id";
             }
             else {
-                $dev_type = 'xvda';
+                $dev_type = "xvd$dev_id";
             }
             $bus_type = 'xen';
         }
     }
     elsif ($self->vmm_family eq 'vmware') {
         if ($args->{cdrom}) {
-            $dev_type = 'hdb';
-            $bus_type = 'ide';
+            $dev_type = "hd$dev_id";
         }
         else {
-            $dev_type = 'hda';
-            $bus_type = 'ide';
+            $dev_type = "hd$dev_id";
         }
+        $bus_type = 'ide';
     }
     elsif ($self->vmm_family eq 'kvm') {
         if ($args->{cdrom}) {
-            $dev_type = 'hda';
+            $dev_type = "hd$dev_id";
             $bus_type = 'ide';
         }
         else {
-            $dev_type = 'vda';
+            $dev_type = "vd$dev_id";
             $bus_type = 'virtio';
         }
     }
@@ -413,21 +430,18 @@ sub add_disk {
 
     $elem = $doc->createElement('source');
     if ($self->vmm_family eq 'vmware') {
-        $elem->setAttribute(file => "[" . get_required_var('VMWARE_DATASTORE') . "] openQA/$file");
+        $elem->setAttribute(file => '[' . get_required_var('VMWARE_DATASTORE') . "] openQA/$file");
     }
     else {
         $elem->setAttribute(file => $file);
     }
     $disk->appendChild($elem);
 
-    $elem = $doc->createElement('boot');
-    if ($args->{cdrom}) {
-        $elem->setAttribute(order => 2);
+    if (my $bootorder = $args->{bootorder}) {
+        $elem = $doc->createElement('boot');
+        $elem->setAttribute(order => $bootorder);
+        $disk->appendChild($elem);
     }
-    else {
-        $elem->setAttribute(order => 1);
-    }
-    $disk->appendChild($elem);
 
     return;
 }
@@ -483,7 +497,11 @@ password=" . get_required_var('VMWARE_PASSWORD') . "
 credentials=vmware
 __END"
         );
-        $remote_vmm = "-c vpx://" . get_required_var('VMWARE_USERNAME') . "@" . get_required_var('VMWARE_HOST') . "/" . get_required_var('VMWARE_DATACENTER') . "/" . get_required_var('VMWARE_SERVER') . "/?no_verify=1\\&authfile=$libvirtauthfilename ";
+        my $user       = get_required_var('VMWARE_USERNAME');
+        my $host       = get_required_var('VMWARE_HOST');
+        my $datacenter = get_required_var('VMWARE_DATACENTER');
+        my $server     = get_required_var('VMWARE_SERVER');
+        $remote_vmm = "-c vpx://$user@$host/$datacenter/$server/?no_verify=1\\&authfile=$libvirtauthfilename ";
     }
 
     my $instance = $self->instance;
@@ -500,7 +518,7 @@ __END"
     # shut down possibly running previous test (just to be sure) - ignore errors
     # just making sure we continue after the command finished
     $self->run_cmd("virsh $remote_vmm destroy " . $self->name);
-    $self->run_cmd("virsh $remote_vmm undefine " . $self->name);
+    $self->run_cmd("virsh $remote_vmm undefine --snapshots-metadata " . $self->name);
 
     # define the new domain
     $self->run_cmd("virsh $remote_vmm define $xmlfilename")  && die "virsh define failed";
@@ -512,10 +530,17 @@ __END"
 }
 
 sub attach_to_running {
-    my ($self, $name) = @_;
+    my ($self, $args) = @_;
 
+    my $name = ref($args) ? $args->{name} : $args;
     $self->name($name) if $name;
     $self->backend->start_serial_grab($self->name);
+
+    # Setting SVIRT_KEEP_VM_RUNNING variable prevents destruction of a perhaps valuable VM
+    # outside of openQA. Set 'stop_vm' argument should the VM be destroyed at the end.
+    unless ($args->{stop_vm}) {
+        set_var('SVIRT_KEEP_VM_RUNNING', 1);
+    }
 }
 
 # Sends command to libvirt host, logs stdout and stderr of the command,
@@ -531,8 +556,10 @@ sub run_cmd {
     $chan->exec($cmd);
     bmwqemu::diag "Command executed: $cmd";
     get_ssh_output($chan);
+    $chan->send_eof;
+    my $ret = $chan->exit_status();
     $chan->close();
-    return $chan->exit_status();
+    return $ret;
 }
 
 # returns stdout of provided command

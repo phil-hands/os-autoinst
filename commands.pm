@@ -21,8 +21,8 @@ use warnings;
 require IPC::System::Simple;
 use Try::Tiny;
 use Socket;
-use POSIX qw(_exit);
-use autodie qw(:all);
+use POSIX '_exit';
+use autodie ':all';
 use myjsonrpc;
 
 BEGIN {
@@ -167,7 +167,8 @@ sub upload_file {
         return $self->render(message => 'upload file content missing', status => 400);
     }
 
-    my $target = $self->param('target');
+    # choose 'target' field from curl form, otherwise default 'assets_private'
+    my $target = $self->param('target') || 'assets_private';
 
     # global assumption cwd == pooldir
     if (!-d $target) {
@@ -188,6 +189,13 @@ sub upload_file {
     return $self->render(text => "OK: $filename\n");
 }
 
+sub get_vars {
+    my ($self) = @_;
+
+    bmwqemu::load_vars();
+    return $self->render(json => {vars => \%bmwqemu::vars});
+}
+
 sub current_script {
     my ($self) = @_;
     return $self->reply->asset(Mojo::Asset::File->new(path => 'current_script'));
@@ -205,12 +213,12 @@ sub isotovideo_command {
 
 sub isotovideo_get {
     my ($c) = @_;
-    return isotovideo_command($c, [qw/status version/]);
+    return isotovideo_command($c, [qw(status version)]);
 }
 
 sub isotovideo_post {
     my ($c) = @_;
-    return isotovideo_command($c, [qw/interactive stop_waitforneedle continue_waitforneedle reload_needles/]);
+    return isotovideo_command($c, [qw(interactive stop_waitforneedle continue_waitforneedle reload_needles)]);
 }
 
 sub run_daemon {
@@ -237,7 +245,7 @@ sub run_daemon {
     $token_auth->post('/uploadlog/#filename' => {target => 'ulogs'} => [target => [qw(ulogs)]] => \&upload_file);
 
     # uploading assets
-    $token_auth->post('/upload_asset/#filename' => {target => 'assets_private'} => [target => [qw(assets_private assets_public)]] => \&upload_file);
+    $token_auth->post('/upload_asset/#filename' => [target => [qw(assets_private assets_public)]] => \&upload_file);
 
     # to get the current bash script out of the test
     $token_auth->get('/current_script' => \&current_script);
@@ -245,6 +253,9 @@ sub run_daemon {
     # get asset
     $token_auth->get('/assets/#assettype/#assetname'          => \&get_asset);
     $token_auth->get('/assets/#assettype/#assetname/*relpath' => \&get_asset);
+
+    # get vars
+    $token_auth->get('/vars' => \&get_vars);
 
     $token_auth->get('/isotovideo/#command' => \&isotovideo_get);
     $token_auth->post('/isotovideo/#command' => \&isotovideo_post);
@@ -255,8 +266,12 @@ sub run_daemon {
     # it's unlikely that we will ever use cookies, but we need a secret to shut up mojo
     app->secrets([$bmwqemu::vars{JOBTOKEN}]);
 
-    # listen to all IPv4 and IPv6 interfaces
-    my $daemon = Mojo::Server::Daemon->new(app => app, listen => ["http://[::]:$port"]);
+    # listen to all IPv4 and IPv6 interfaces (if ipv6 is supported)
+    my $address = '[::]';
+    if (!IO::Socket::IP->new(Listen => 5, LocalAddr => $address)) {
+        $address = '0.0.0.0';
+    }
+    my $daemon = Mojo::Server::Daemon->new(app => app, listen => ["http://$address:$port"]);
     $daemon->silent;
     app->log->info("Daemon reachable under http://*:$port/$bmwqemu::vars{JOBTOKEN}/");
     try {
@@ -290,6 +305,7 @@ sub start_server {
         close($child);
         $0 = "$0: commands";
         run_daemon($port);
+        Devel::Cover::report() if Devel::Cover->can('report');
         _exit(0);
     }
     close($isotovideo);

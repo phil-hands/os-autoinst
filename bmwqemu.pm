@@ -19,13 +19,14 @@ use strict;
 use warnings;
 use Time::HiRes qw(sleep gettimeofday);
 use IO::Socket;
+use Fcntl ':flock';
 
 use Thread::Queue;
 use POSIX;
 use Term::ANSIColor;
 use Carp;
 use JSON;
-use File::Path qw(remove_tree);
+use File::Path 'remove_tree';
 use Data::Dumper;
 
 use base 'Exporter';
@@ -37,7 +38,7 @@ our @EXPORT_OK = qw(diag);
 
 use backend::driver;
 require IPC::System::Simple;
-use autodie qw(:all);
+use autodie ':all';
 
 sub mydie;
 
@@ -45,7 +46,6 @@ $| = 1;
 
 
 our $default_timeout = 30;    # assert timeout, 0 is a valid timeout
-our $idle_timeout    = 19;    # wait_idle 0 makes no sense
 
 my @ocrrect;
 
@@ -57,29 +57,30 @@ our $logfd;
 
 our $istty;
 our $direct_output;
-our $standstillthreshold = scale_timeout(600);
+
+# Known locations of OVMF (UEFI) firmware: first is openSUSE, second is
+# the kraxel.org nightly packages, third is Fedora's edk2-ovmf package.
+our @ovmf_locations = ('/usr/share/qemu/ovmf-x86_64-ms.bin', '/usr/share/edk2.git/ovmf-x64/OVMF_CODE-pure-efi.fd', '/usr/share/edk2/ovmf/OVMF_CODE.fd');
 
 our %vars;
 
-sub load_vars() {
+sub load_vars {
     my $fn  = "vars.json";
     my $ret = {};
     local $/;
     open(my $fh, '<', $fn) or return 0;
     eval { $ret = JSON->new->relaxed->decode(<$fh>); };
-    die                                  #
-      "parse error in vars.json:\n" .    #
-      "$@" if $@;
+    die "parse error in vars.json:\n$@" if $@;
     close($fh);
     %vars = %{$ret};
     return;
 }
 
-sub save_vars() {
+sub save_vars {
     my $fn = "vars.json";
     unlink "vars.json" if -e "vars.json";
     open(my $fd, ">", $fn);
-    fcntl($fd, F_SETLKW, pack('ssqql', F_WRLCK, 0, 0, 0, $$)) or die "cannot lock vars.json: $!\n";
+    flock($fd, LOCK_EX) or die "cannot lock vars.json: $!\n";
     truncate($fd, 0) or die "cannot truncate vars.json: $!\n";
 
     # make sure the JSON is sorted
@@ -89,7 +90,7 @@ sub save_vars() {
     return;
 }
 
-sub result_dir() {
+sub result_dir {
     return "testresults";
 }
 
@@ -122,19 +123,16 @@ sub init {
     $| = 1;
     select($oldfh);
 
-    die "DISTRI undefined\n" . pp(\%vars) . "\n" unless $vars{DISTRI};
+    die "CASEDIR variable not set in vars.json, unknown test case directory" if !$vars{CASEDIR};
 
-    unless ($vars{CASEDIR}) {
-        my @dirs = ("$scriptdir/distri/$vars{DISTRI}");
-        unshift @dirs, $dirs[-1] . "-" . $vars{VERSION} if ($vars{VERSION});
-        for my $d (@dirs) {
-            if (-d $d) {
-                $vars{CASEDIR} = $d;
-                last;
-            }
+    unless ($vars{PRJDIR}) {
+        if (index($vars{CASEDIR}, '/var/lib/openqa/share') != 0) {
+            die "PRJDIR not specified and CASEDIR ($vars{CASEDIR}) does not appear to be a
+                subdir of default (/var/lib/openqa/share). Please specify PRJDIR in vars.json";
         }
-        die "can't determine test directory for $vars{DISTRI}\n" unless $vars{CASEDIR};
+        $vars{PRJDIR} = '/var/lib/openqa/share';
     }
+
 
     # defaults
     $vars{QEMUPORT} ||= 15222;
@@ -142,17 +140,12 @@ sub init {
     # openQA already sets a random string we can reuse
     $vars{JOBTOKEN} ||= random_string(10);
 
-    # FIXME: does not belong here
-    if (defined($vars{DISTRI}) && $vars{DISTRI} eq 'archlinux') {
-        $vars{HDDMODEL} = "ide";
-    }
-
     save_vars();
 
     ## env vars end
 
     ## some var checks
-    if (!-x $gocrbin) {
+    if ($gocrbin && !-x $gocrbin) {
         $gocrbin = undef;
     }
     if ($vars{SUSEMIRROR} && $vars{SUSEMIRROR} =~ s{^(\w+)://}{}) {    # strip & check proto
@@ -241,13 +234,14 @@ sub modstart {
     return;
 }
 
-use autotest qw($current_test);
-sub current_test() {
+use autotest '$current_test';
+sub current_test {
     return $autotest::current_test;
 }
 
 sub update_line_number {
     return unless current_test;
+    return unless current_test->{script};
     my $out    = "";
     my $ending = quotemeta(current_test->{script});
     for my $i (1 .. 10) {
@@ -283,7 +277,7 @@ sub log_call {
 
 sub fileContent {
     my ($fn) = @_;
-    no autodie qw(open);
+    no autodie 'open';
     open(my $fd, "<", $fn) or return;
     local $/;
     my $result = <$fd>;
@@ -295,7 +289,7 @@ sub fileContent {
 
 # backend management
 
-sub stop_vm() {
+sub stop_vm {
     return unless $backend;
     my $ret = $backend->stop();
     if (!$direct_output && $logfd) {
@@ -351,6 +345,8 @@ sub hashed_string {
 
 sub wait_for_one_more_screenshot {
     # sleeping for one second should ensure that one more screenshot is taken
+    # uncoverable subroutine
+    # uncoverable statement
     sleep 1;
 }
 

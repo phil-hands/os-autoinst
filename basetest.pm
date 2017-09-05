@@ -17,6 +17,7 @@
 package basetest;
 use strict;
 use warnings;
+use autodie ':all';
 use bmwqemu ();
 use ocr;
 use Time::HiRes;
@@ -24,6 +25,7 @@ use JSON;
 use POSIX;
 use testapi  ();
 use autotest ();
+use MIME::Base64 'decode_base64';
 
 # enable strictures and warnings in all tests globaly
 sub import {
@@ -85,12 +87,10 @@ sub is_applicable {
 
 Return a hash of flags that are either there or not
 
-  without anything - rollback to 'lastgood' snapshot if failed
-  'fatal' - whole test suite is in danger if this fails
-  'milestone' - after this test succeeds, update 'lastgood'
-  'important' - if this fails, set the overall state to 'fail'
-
-default is obviously no flags, installation tests are 'fatal' by default
+  'fatal'          - abort whole test suite if this fails (and set overall state 'failed')
+  'ignore_failure' - if this module fails, it will not affect the overall result at all
+  'milestone'      - after this test succeeds, update 'lastgood'
+  'norollback'     - don't roll back to 'lastgood' snapshot if this fails
 
 =cut
 
@@ -108,8 +108,19 @@ sub post_fail_hook {
     return 1;
 }
 
+=head2 _framenumber_to_timerange
+
+Create a media fragment time from a given framenumber
+
+=cut
+
+sub _framenumber_to_timerange {
+    my $frame = shift;
+    return [sprintf("%.2f", $frame / 24.0), sprintf("%.2f", ($frame + 1) / 24.0)];
+}
+
 sub record_screenmatch {
-    my ($self, $img, $match, $tags, $failed_needles) = @_;
+    my ($self, $img, $match, $tags, $failed_needles, $frame) = @_;
     $tags           ||= [];
     $failed_needles ||= [];
 
@@ -118,11 +129,12 @@ sub record_screenmatch {
     my $result     = {
         needle     => $h->{name},
         area       => $h->{area},
-        tags       => [@$tags],                        # make a copy
+        tags       => [@$tags],                            # make a copy
         screenshot => $self->next_resultname('png'),
         result     => 'ok',
         properties => [@$properties],
         json       => $h->{json},
+        frametime  => _framenumber_to_timerange($frame),
     };
 
     # make sure needle is blessed
@@ -134,14 +146,6 @@ sub record_screenmatch {
         $result->{dent} = 1;
         $self->{dents}++;
         bmwqemu::diag("needle '$h->{name}' is a workaround");
-    }
-
-    # Hack to make it obvious that some test passed by applying a hack
-    # (such as clicking away some error popup). Those hacks are indicated by a
-    # needle containing "bnc" in its name
-    if ($h->{name} =~ /bnc\d{4}/) {
-        $result->{dent} = 1;
-        $self->{dents}++;
     }
 
     # also include the not matched needles
@@ -179,9 +183,12 @@ sub _serialize_match {
     my $jsonfile = $cand->{needle}->{file};
 
     my $h = {name => $name, error => $cand->{error}, area => [], json => $jsonfile};
+    if (my $unregistered = $cand->{needle}->{unregistered}) {
+        $h->{unregistered} = $unregistered;
+    }
     for my $a (@{$cand->{area}}) {
         my $na = {};
-        for my $i (qw/x y w h result/) {
+        for my $i (qw(x y w h result)) {
             $na->{$i} = $a->{$i};
         }
         $na->{similarity} = int($a->{similarity} * 100);
@@ -199,6 +206,7 @@ sub record_screenfail {
     my $tags    = $args{tags} || [];
     my $status  = $args{result} || 'fail';
     my $overall = $args{overall};            # whether and how to set global test result
+    my $frame   = $args{frame};
 
     my $candidates;
     for my $cand (@{$needles || []}) {
@@ -208,6 +216,7 @@ sub record_screenfail {
     my $result = {
         screenshot => $self->next_resultname('png'),
         result     => $status,
+        frametime  => _framenumber_to_timerange($frame),
     };
 
     $result->{needles} = $candidates if $candidates;
@@ -240,13 +249,13 @@ sub result {
     return $self->{result} || 'na';
 }
 
-sub start() {
+sub start {
     my ($self) = @_;
     $self->{running} = 1;
     autotest::set_current_test($self);
 }
 
-sub done() {
+sub done {
     my $self = shift;
     $self->{running} = 0;
     $self->{result} ||= 'ok';
@@ -256,13 +265,13 @@ sub done() {
     autotest::set_current_test(undef);
 }
 
-sub fail_if_running() {
+sub fail_if_running {
     my $self = shift;
     $self->{result} = 'fail' if $self->{result};
     autotest::set_current_test(undef);
 }
 
-sub skip_if_not_running() {
+sub skip_if_not_running {
     my ($self) = @_;
 
     $self->{result} = 'skip' if !$self->{result};
@@ -270,7 +279,7 @@ sub skip_if_not_running() {
 }
 
 
-sub timeout_screenshot() {
+sub timeout_screenshot {
     my ($self) = @_;
 
     my $n = ++$self->{timeoutcounter};
@@ -293,7 +302,6 @@ sub post_run_hook {
 
 sub run_post_fail {
     my ($self, $msg) = @_;
-    warn $msg;
     $self->{post_fail_hook_running} = 1;
     eval { $self->post_fail_hook; };
     bmwqemu::diag("post_fail_hook failed: $@") if $@;
@@ -325,7 +333,7 @@ sub runtest {
         }
         # show a text result with the die message unless the die was internally generated
         if (!$internal) {
-            my $msg = "# Test died:\n$@\n";
+            my $msg = "# Test died: $@";
             bmwqemu::diag($msg);
             my $details = {result => 'fail'};
             my $text_fn = $self->next_resultname('txt');
@@ -347,7 +355,7 @@ sub runtest {
     return $ret;
 }
 
-sub save_test_result() {
+sub save_test_result {
     my ($self) = @_;
 
     my $result = {
@@ -375,46 +383,52 @@ sub next_resultname {
     }
 }
 
+=head2 record_resultfile
+
+    $self->record_resultfile($title, $output [, result => $result] [, resultname => $name]);
+
+Record result file to be parsed when evaluating test results, for example
+within the openQA web interface.
+=cut
+sub record_resultfile {
+    my ($self, $title, $output, %nargs) = @_;
+    my $filename = $self->next_resultname('txt', $nargs{resultname});
+    my $detail = {
+        title  => $title,
+        result => $nargs{result},
+        text   => $filename,
+    };
+    push @{$self->{details}}, $detail;
+    open my $fh, '>', bmwqemu::result_dir() . "/$filename";
+    print $fh $output;
+    close $fh;
+}
+
 sub record_serialresult {
     my ($self, $ref, $res, $string) = @_;
 
     $string //= '';
 
-    # the screenshot is not the fail, it's just for documentation
     my $result = $self->record_testresult('unk');
-    $self->_result_add_screenshot($result);
-
-    my $details = {result => $res};
-
-    my $text_fn = $self->next_resultname('txt');
-    open my $fd, ">", bmwqemu::result_dir() . "/$text_fn";
-    print $fd "# wait_serial expected: $ref\n\n";
-    print $fd "# Result:\n";
-    print $fd "$string\n";
-    close $fd;
-    $details->{text}  = $text_fn;
-    $details->{title} = 'wait_serial';
-    push @{$self->{details}}, $details;
-
+    unless (testapi::is_serial_terminal) {
+        # the screenshot is not the fail, it's just for documentation
+        $self->_result_add_screenshot($result);
+    }
+    my $output = "# wait_serial expected: $ref\n\n";
+    $output .= "# Result:\n";
+    $output .= "$string\n";
+    $self->record_resultfile('wait_serial', $output, result => $res);
     return $result;
 }
 
 sub record_soft_failure_result {
     my ($self, $reason) = @_;
+    $reason //= '(no reason specified)';
 
     my $result = $self->record_testresult('unk');
     $self->_result_add_screenshot($result);
-
-    my $details = {result => $result};
-
-    my $text_fn = $self->next_resultname('txt');
-    open my $fd, ">", bmwqemu::result_dir() . "/$text_fn";
-    print $fd "# Soft Failure:\n$reason\n";
-    close $fd;
-    $details->{text}  = $text_fn;
-    $details->{title} = 'Soft Failed';
-    push @{$self->{details}}, $details;
-
+    my $output = "# Soft Failure:\n$reason\n";
+    $self->record_resultfile('Soft Failed', $output, result => $result);
     return $result;
 }
 
@@ -463,13 +477,15 @@ internal function to add a screenshot to an existing result structure
 sub _result_add_screenshot {
     my ($self, $result) = @_;
 
-    my $img = autotest::query_isotovideo('backend_last_screenshot_name')->{filename};
+    my $rsp = autotest::query_isotovideo('backend_last_screenshot_data');
+    my $img = $rsp->{image};
     return $result unless $img;
 
-    $img = tinycv::read($img);
+    $img = tinycv::from_ppm(decode_base64($img));
     return $result unless $img;
 
     $result->{screenshot} = $self->next_resultname('png');
+    $result->{frametime}  = _framenumber_to_timerange($rsp->{frame});
 
     my $fn = join('/', bmwqemu::result_dir(), $result->{screenshot});
     $img->write_with_thumbnail($fn);
@@ -549,12 +565,11 @@ Optical Character Recognition matching.
 Return a listref containing hashrefs like this:
 
   {
-    screenshot=>2,		# nr of screenshot for the test to OCR
-    x=>104, y=>201,		# position
-    xs=>380, ys=>150,		# size
-    pattern=>"H ?ello",		# regex to match the OCR result
-
-    result=>"OK"		# or "fail"
+    screenshot=>2,      # nr of screenshot for the test to OCR
+    x=>104, y=>201,     # position
+    xs=>380, ys=>150,   # size
+    pattern=>"H ?ello", # regex to match the OCR result
+    result=>"OK"        # or "fail"
   }
 
 =cut
