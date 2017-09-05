@@ -1,3 +1,9 @@
+os-autoinst (4.3+git20170905-1) UNRELEASED; urgency=medium
+
+  * taken from upstream git repo, again
+
+ -- Hideki Yamane <henrich@debian.org>  Tue, 05 Sep 2017 22:53:51 +0900
+
 os-autoinst (4.3+git20160919-3) unstable; urgency=medium
 
   * debian/control
