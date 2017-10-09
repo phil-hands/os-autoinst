@@ -1,4 +1,4 @@
-os-autoinst (4.3+git20170905-1) UNRELEASED; urgency=medium
+os-autoinst (4.3+git20171005-1) UNRELEASED; urgency=medium
 
   * taken from upstream git repo, again
   * debian/control
