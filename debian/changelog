@@ -2,7 +2,8 @@ os-autoinst (4.3+git20171005-1) UNRELEASED; urgency=medium
 
   * taken from upstream git repo, again
   * debian/control
-    - add Build-Depends: libtest-warnings-perl, qemu, git for testsuite
+    - add Build-Depends: libtest-warnings-perl, libtest-mocktime-perl, qemu
+      and git for testsuite
 
  -- Hideki Yamane <henrich@debian.org>  Tue, 05 Sep 2017 22:53:51 +0900
 

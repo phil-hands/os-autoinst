@@ -28,6 +28,7 @@ Build-Depends: debhelper (>= 10), pkg-config,
                libtest-fatal-perl,
                libtest-mockmodule-perl,
                libtest-warnings-perl,
+               libtest-mocktime-perl,
                qemu,
                git,
 Standards-Version: 3.9.8
