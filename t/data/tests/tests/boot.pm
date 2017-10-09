@@ -49,6 +49,7 @@ END
     type_string "\nEOF\n";
     script_run "echo '924095f2cb4d622a8796de66a5e0a44a  text' > text.md5";
     assert_script_run 'md5sum -c text.md5';
+
 }
 
 sub test_flags {

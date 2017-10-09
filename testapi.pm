@@ -31,6 +31,7 @@ use OpenQA::Exceptions;
 use Digest::MD5 'md5_base64';
 use Carp qw(cluck croak);
 use MIME::Base64 'decode_base64';
+use Scalar::Util 'looks_like_number';
 
 require bmwqemu;
 
@@ -529,23 +530,29 @@ sub assert_screen_change(&@) {
 
 =for stopwords stilltime
 
-  wait_still_screen([$stilltime_sec [, $timeout [, $similarity_level]]]);
+  wait_still_screen([$stilltime | [stilltime => $stilltime]] [, $timeout] | [timeout => $timeout]] [, similarity_level => $similarity_level] [, no_wait => $no_wait]);
 
 Wait until the screen stops changing.
 
-Returns true if screen is not changed for given $stilltime (in seconds) or undef on timeout.
+See C<assert_screen> for C<$no_wait>.
+
+Returns true if screen is not changed for given C<$stilltime> (in seconds) or undef on timeout.
 Default timeout is 30s, default stilltime is 7s.
 
 =cut
 
 sub wait_still_screen {
-    my $stilltime        = shift || 7;
-    my $timeout          = shift || 30;
-    my $similarity_level = shift || (get_var('HW') ? 44 : 47);
-
-    bmwqemu::log_call(stilltime => $stilltime, timeout => $timeout, simlvl => $similarity_level);
-
-    $timeout = bmwqemu::scale_timeout($timeout);
+    my $stilltime = looks_like_number($_[0]) ? shift : 7;
+    my $timeout = (@_ % 2) ? shift : $bmwqemu::default_timeout;
+    my %args = (stilltime => $stilltime, timeout => $timeout, @_);
+    $args{similarity_level} //= 47;
+    bmwqemu::log_call(%args);
+    $timeout   = bmwqemu::scale_timeout($args{timeout});
+    $stilltime = $args{stilltime};
+    if ($timeout < $stilltime) {
+        bmwqemu::fctwarn("Selected timeout \'$timeout\' below stilltime \'$stilltime\', returning with false");
+        return 0;
+    }
 
     my $starttime      = time;
     my $lastchangetime = [gettimeofday];
@@ -554,7 +561,7 @@ sub wait_still_screen {
     while (time - $starttime < $timeout) {
         my $sim = query_isotovideo('backend_similiarity_to_reference')->{sim};
         my $now = [gettimeofday];
-        if ($sim < $similarity_level) {
+        if ($sim < $args{similarity_level}) {
 
             # a change
             $lastchangetime = $now;
@@ -564,7 +571,10 @@ sub wait_still_screen {
             bmwqemu::fctres("detected same image for $stilltime seconds");
             return 1;
         }
-        sleep(0.5);
+        # with 'no_wait' actually wait a little bit not to waste too much CPU
+        # corresponding to what check_screen/assert_screen also does
+        # internally
+        sleep($args{no_wait} ? 0.01 : 0.5);
     }
     $autotest::current_test->timeout_screenshot();
     bmwqemu::fctres("wait_still_screen timed out after $timeout");
@@ -1087,7 +1097,7 @@ sub send_key_until_needlematch {
 
 =head2 type_string
 
-  type_string($string [, max_interval => <num> ] [, wait_screen_changes => <num> ] [, secret => 1 ] );
+  type_string($string [, max_interval => <num> ] [, wait_screen_changes => <num> ] [, wait_still_screen => <num> ] [, secret => 1 ] );
 
 send a string of characters, mapping them to appropriate key names as necessary
 
@@ -1098,6 +1108,9 @@ C<max_interval> the slower the typing.
 
 C<wait_screen_change> if set, type only this many characters at a time
 C<wait_screen_change> and wait for the screen to change between sets.
+
+C<wait_still_screen> if set, C<wait_still_screen> for the given seconds
+after the whole string is typed.
 
 C<secret (bool)> suppresses logging of the actual string typed.
 
@@ -1123,17 +1136,24 @@ sub type_string {
 
     my $max_interval = $args{max_interval}       // 250;
     my $wait         = $args{wait_screen_change} // 0;
-    bmwqemu::log_call(string => $log, max_interval => $max_interval, wait_screen_changes => $wait);
+    my $wait_still   = $args{wait_still_screen}  // 0;
+    bmwqemu::log_call(string => $log, max_interval => $max_interval, wait_screen_changes => $wait, wait_still_screen => $wait_still);
     if ($wait) {
         # split string into an array of pieces of specified size
         # https://stackoverflow.com/questions/372370
         my @pieces = unpack("(a${wait})*", $string);
         for my $piece (@pieces) {
             wait_screen_change { query_isotovideo('backend_type_string', {text => $piece, max_interval => $max_interval}); };
+            if ($wait_still) {
+                wait_still_screen($wait_still);
+            }
         }
     }
     else {
         query_isotovideo('backend_type_string', {text => $string, max_interval => $max_interval});
+        if ($wait_still) {
+            wait_still_screen($wait_still);
+        }
     }
 }
 
@@ -1700,7 +1720,7 @@ sub wait_idle {
 
     bmwqemu::log_call(timeout => $timeout);
 
-    my $rsp = query_isotovideo('backend_wait_idle', timeout => $timeout);
+    my $rsp = query_isotovideo('backend_wait_idle', {timeout => $timeout});
     bmwqemu::fctres("slept $timeout seconds");
     return;
 }
