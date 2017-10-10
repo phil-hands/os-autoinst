@@ -2,34 +2,47 @@ Source: os-autoinst
 Section: devel
 Priority: optional
 Maintainer: Hideki Yamane <henrich@debian.org>
-Build-Depends: debhelper (>= 10), pkg-config,
+Build-Depends: debhelper (>= 10), pkg-config, perltidy,
                libtheora-dev,
                libpng-dev,
                libopencv-dev,
-               libjson-perl,
                tesseract-ocr,
                libfftw3-dev,
                libsndfile1-dev,
+# In Debian, we should NOT get modules from cpan...               
+               libmodule-cpanfile-perl,
+# Build-Depends doesn't specify version
                libmojolicious-perl,
-               libtest-compile-perl (>= 1.1.0),
-               libipc-system-simple-perl,
-               libclass-accessor-perl,
-               libperl-critic-perl,
-               libnet-dbus-perl,
+# same as Depends:
+               libcarp-always-perl,
+               libdata-dump-perl,
                libcrypt-des-perl,
-               libipc-run-perl,
+               libjson-perl,
+               libnet-dbus-perl,
+               libipc-system-simple-perl,
                libnet-ssh2-perl,
                libxml-libxml-perl,
+               libnet-ssh2-perl,
+               libtest-mockmodule-perl,
                libdevel-cover-perl,
-               libtest-output-perl,
-               libtest-pod-perl,
-               libtry-tiny-perl,
+               libtest-warnings-perl,
                libpod-coverage-perl,
                libtest-fatal-perl,
-               libtest-mockmodule-perl,
-               libtest-warnings-perl,
-               libtest-mocktime-perl,
-               qemu,
+               libtest-pod-perl,
+               libexception-class-perl,
+               libipc-run-perl,
+               libtest-output-perl,
+               libclass-accessor-perl,
+               libautodie-perl,
+               libnet-ip-perl,
+               libfile-which-perl,
+               libnet-snmp-perl,
+               libjson-xs-perl,
+# needs to be tested
+               libtest-compile-perl,
+               liblist-moreutils-perl,
+               libperl-critic-perl,
+               libtest-mock-time-perl,
                git,
 Standards-Version: 3.9.8
 Homepage: https://os-autoinst.github.io/openQA/
@@ -39,13 +52,40 @@ Vcs-Browser: https://anonscm.debian.org/cgit/collab-maint/os-autoinst.git
 Package: os-autoinst
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends},
-         qemu-kvm | qemu, ffmpeg2theora, optipng,
-         libmojolicious-perl, libcrypt-des-perl, libyaml-perl,
-         libdata-dump-perl, libclass-accessor-perl, libcarp-always-perl,
-         libexception-class-perl, libnet-ssh2-perl,
-         git, gocr, sox, python,
+         qemu-kvm (>= 2.0.0) | qemu (>= 2.0.0), qemu-utils,
+         optipng, git, tesseract,
+# specify version
+               libmojolicious-perl (>= 5.60), 
+# same as B-D
+               libcarp-always-perl,
+               libdata-dump-perl,
+               libcrypt-des-perl,
+               libjson-perl,
+               libnet-dbus-perl,
+               libipc-system-simple-perl,
+               libnet-ssh2-perl,
+               libxml-libxml-perl,
+               libnet-ssh2-perl,
+               libtest-mockmodule-perl,
+               libdevel-cover-perl,
+               libtest-warnings-perl,
+               libpod-coverage-perl,
+               libtest-fatal-perl,
+               libtest-pod-perl,
+               libexception-class-perl,
+               libipc-run-perl,
+               libtest-output-perl,
+               libclass-accessor-perl,
+               libautodie-perl,
+               libnet-ip-perl,
+               libfile-which-perl,
+               libnet-snmp-perl,
+               libjson-xs-perl,
 Enhances: openqa
-Recommends: vinagre, multimon, eatmydata
+Recommends: x11-xkb-utils, 
+# Upstream recommends: /usr/bin/Xvnc
+            tigervnc-standalone-server,
+# Upstream recommends: dumponlyconsole
 Description: automated testing of Operating Systems
  The OS-autoinst project aims at providing a means to run fully automated
  tests. Especially to run tests of basic and low-level operating system
