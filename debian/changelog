@@ -4,6 +4,7 @@ os-autoinst (4.3+git20171005-1) UNRELEASED; urgency=medium
   * debian/control
     - refresh Build-Depends and Depends with upstream's change
     - update Homepage:
+    - set Standards-Version: 4.1.1
   * debian/patches
     - add 0003-avoid-clean-.orig-file.patch
 
