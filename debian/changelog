@@ -1,6 +1,6 @@
 os-autoinst (4.3+git20171005-1) unstable; urgency=medium
 
-  * taken from upstream git repo, again
+  * taken from upstream git repo, again (Closes: #871819)
   * debian/control
     - refresh Build-Depends and Depends with upstream's change
     - update Homepage:
