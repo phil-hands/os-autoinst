@@ -1,4 +1,4 @@
-os-autoinst (4.3+git20171005-1) UNRELEASED; urgency=medium
+os-autoinst (4.3+git20171005-1) unstable; urgency=medium
 
   * taken from upstream git repo, again
   * debian/control
@@ -10,7 +10,7 @@ os-autoinst (4.3+git20171005-1) UNRELEASED; urgency=medium
     - add 0003-avoid-clean-.orig-file.patch
     - add 0004-drop-unnecessary-docs.patch
 
- -- Hideki Yamane <henrich@debian.org>  Tue, 05 Sep 2017 22:53:51 +0900
+ -- Hideki Yamane <henrich@debian.org>  Thu, 26 Oct 2017 21:33:31 +0900
 
 os-autoinst (4.3+git20160919-3) unstable; urgency=medium
 
