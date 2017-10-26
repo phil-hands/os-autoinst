@@ -7,6 +7,7 @@ os-autoinst (4.3+git20171005-1) UNRELEASED; urgency=medium
     - set Standards-Version: 4.1.1
   * debian/patches
     - add 0003-avoid-clean-.orig-file.patch
+    - add 0004-drop-unnecessary-docs.patch
 
  -- Hideki Yamane <henrich@debian.org>  Tue, 05 Sep 2017 22:53:51 +0900
 

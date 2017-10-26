@@ -1,0 +1,11 @@
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -4,8 +4,6 @@
+ 
+ doc_DATA = \
+ 	README.asciidoc \
+-	INSTALL.asciidoc \
+-	COPYING \
+ 	doc/basetest.html \
+ 	doc/testapi.html
+ 

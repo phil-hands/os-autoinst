@@ -1,2 +1,3 @@
 0002-adjust-systemd-file-location.patch
 0003-avoid-clean-.orig-file.patch
+0004-drop-unnecessary-docs.patch
