@@ -54,7 +54,7 @@ Package: os-autoinst
 Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends},
          qemu-kvm (>= 2.0.0) | qemu (>= 2.0.0), qemu-utils,
-         optipng, git, tesseract,
+         optipng, git, tesseract-all,
          python,
 # specify version
                libmojolicious-perl (>= 5.60), 
