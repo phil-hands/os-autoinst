@@ -55,6 +55,7 @@ Architecture: any
 Depends: ${shlibs:Depends}, ${misc:Depends},
          qemu-kvm (>= 2.0.0) | qemu (>= 2.0.0), qemu-utils,
          optipng, git, tesseract,
+         python,
 # specify version
                libmojolicious-perl (>= 5.60), 
 # same as B-D
