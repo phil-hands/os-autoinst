@@ -32,6 +32,9 @@ use Exception::Class (
     'OpenQA::Exception::VNCProtocolError' => {
         description => 'VNC Server interrupted connection'
     },
+    'OpenQA::Exception::VNCSetupError' => {
+        description => 'Failed to connect to VNC Server'
+    },
 );
 
 1;

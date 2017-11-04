@@ -49,7 +49,7 @@ our @EXPORT = qw($realname $username $password $serialdev %cmd %vars
   assert_script_run script_run assert_script_sudo script_sudo
   script_output validate_script_output
 
-  start_audiocapture assert_recorded_sound
+  start_audiocapture assert_recorded_sound check_recorded_sound
 
   select_console console reset_consoles
 
@@ -611,15 +611,24 @@ sub get_required_var {
 
 =head2 set_var
 
-  set_var($variable, $value);
+  set_var($variable, $value [, reload_needles => 1] );
 
 Set test variable C<$variable> to value C<$value>.
+
+Specify a true value for the C<reload_needles> flag to trigger a reloading
+of needles in the backend and call the cleanup handler with the new variables
+to make sure that possibly unselected needles are now taken into account
+(useful if you change scenarios during the test run)
 
 =cut
 
 sub set_var {
-    my ($var, $val) = @_;
+    my ($var, $val, %args) = @_;
     $bmwqemu::vars{$var} = $val;
+    if ($args{reload_needles}) {
+        bmwqemu::save_vars();
+        query_isotovideo('backend_reload_needles', {});
+    }
     return;
 }
 
@@ -724,7 +733,7 @@ sub wait_serial {
     my %nargs = (@_, (regexp => $regexp, timeout => $timeout));
 
     bmwqemu::log_call(%nargs);
-    $timeout = bmwqemu::scale_timeout($timeout);
+    $nargs{timeout} = bmwqemu::scale_timeout($nargs{timeout});
 
     my $ret = query_isotovideo('backend_wait_serial', \%nargs);
     my $matched = $ret->{matched};
@@ -747,7 +756,7 @@ sub wait_serial {
 
 =head2 x11_start_program
 
-    x11_start_program($program[, $timeout, $options]);
+    x11_start_program($program[, @args]);
 
 Start C<$program> in graphical desktop environment.
 
@@ -756,9 +765,9 @@ I<The implementation is distribution specific and not always available.>
 =cut
 
 sub x11_start_program {
-    my ($program, $timeout, $options) = @_;
-    bmwqemu::log_call(timeout => $timeout, options => $options);
-    return $distri->x11_start_program($program, $timeout, $options);
+    my ($program, @args) = @_;
+    bmwqemu::log_call(program => $program, @args);
+    return $distri->x11_start_program($program, @args);
 }
 
 sub _handle_script_run_ret {
@@ -1339,6 +1348,7 @@ sub select_console {
         $testapi_console_proxies{$testapi_console} = backend::console_proxy->new($testapi_console);
     }
     my $ret = query_isotovideo('backend_select_console', {testapi_console => $testapi_console});
+    die $ret->{error} if $ret->{error};
 
     $selected_console = $testapi_console;
     if ($ret->{activated}) {
@@ -1418,18 +1428,8 @@ sub start_audiocapture {
     return query_isotovideo('backend_start_audiocapture', {filename => $filename});
 }
 
-=head2 assert_recorded_sound
-
-  assert_recorded_sound('we-will-rock-you');
-
-Tells the backend to record a C<.wav> file of the sound card.
-
-I<Only supported by QEMU backend.>
-
-=cut
-
-sub assert_recorded_sound {
-    my ($mustmatch) = @_;
+sub _check_or_assert_sound {
+    my ($mustmatch, $check) = @_;
 
     my $result = $autotest::current_test->stop_audiocapture();
     my $wavfile = join('/', bmwqemu::result_dir(), $result->{audio});
@@ -1437,7 +1437,39 @@ sub assert_recorded_sound {
 
     my $imgpath = "$result->{audio}.png";
 
-    return $autotest::current_test->verify_sound_image($imgpath, $mustmatch);
+    return $autotest::current_test->verify_sound_image($imgpath, $mustmatch, $check);
+}
+
+=head2 assert_recorded_sound
+
+  assert_recorded_sound('we-will-rock-you');
+
+Tells the backend to record a C<.wav> file of the sound card and asserts if it matches
+expected audio. Comparison is performed after conversion to the image.
+
+I<Only supported by QEMU backend.>
+
+=cut
+
+sub assert_recorded_sound {
+    my ($mustmatch) = @_;
+    return _check_or_assert_sound $mustmatch;
+}
+
+=head2 check_recorded_sound
+
+  check_recorded_sound('we-will-rock-you');
+
+Tells the backend to record a C<.wav> file of the sound card and checks if it matches
+expected audio. Comparison is performed after conversion to the image.
+
+I<Only supported by QEMU backend.>
+
+=cut
+
+sub check_recorded_sound {
+    my ($mustmatch) = @_;
+    return _check_or_assert_sound $mustmatch, 1;
 }
 
 =head1 miscellaneous
