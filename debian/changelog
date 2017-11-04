@@ -1,3 +1,9 @@
+os-autoinst (4.4.1508936943.39adc5eb-1) UNRELEASED; urgency=medium
+
+  * New upstream release 
+
+ -- Hideki Yamane <henrich@debian.org>  Sat, 04 Nov 2017 14:49:46 +0900
+
 os-autoinst (4.3+git20171005-2) unstable; urgency=medium
 
   * debian/control
