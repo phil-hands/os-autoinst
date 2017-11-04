@@ -3,6 +3,8 @@ os-autoinst (4.4.1508936943.39adc5eb-1) UNRELEASED; urgency=medium
   * New upstream release 
   * debian/patches
     0003-avoid-clean-.orig-file.patch: drop, merged upstream
+  * debian/control
+    - specify build-depends to qemu-kvm for only amd64 and i386
 
  -- Hideki Yamane <henrich@debian.org>  Sat, 04 Nov 2017 14:49:46 +0900
 
