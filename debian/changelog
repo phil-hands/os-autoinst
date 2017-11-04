@@ -1,4 +1,4 @@
-os-autoinst (4.4.1508936943.39adc5eb-1) UNRELEASED; urgency=medium
+os-autoinst (4.4.1508936943.39adc5eb-1) unstable; urgency=medium
 
   * New upstream release 
   * debian/patches
@@ -6,7 +6,7 @@ os-autoinst (4.4.1508936943.39adc5eb-1) UNRELEASED; urgency=medium
   * debian/control
     - specify build-depends to qemu-kvm for only amd64 and i386
 
- -- Hideki Yamane <henrich@debian.org>  Sat, 04 Nov 2017 14:49:46 +0900
+ -- Hideki Yamane <henrich@debian.org>  Sat, 04 Nov 2017 18:43:15 +0900
 
 os-autoinst (4.3+git20171005-2) unstable; urgency=medium
 
