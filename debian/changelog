@@ -3,7 +3,7 @@ os-autoinst (4.5.1527308405.8b586d5-1) unstable; urgency=medium
   * New upstream release
   * debian/patches
     - refresh patch
-    - add 0003-adjust-to-avoid-ocr-test-failure.patch
+    - add 0003-adjust-to-avoid-ocr-test-failure.patch (Closes: #893645)
     - add 0004-avoid-make-check-doc-failure.patch
     - add 0005-set-perl-path.patch to avoid lintian error
   * debian/control
@@ -11,6 +11,7 @@ os-autoinst (4.5.1527308405.8b586d5-1) unstable; urgency=medium
     - move Vcs-* to salsa.debian.org
   * debian/rules
     - set --no-parallel for dh_auto_test to avoid random test failure
+      (Closes: #880791)
 
  -- Hideki Yamane <henrich@debian.org>  Mon, 24 Sep 2018 20:48:29 +0900
 
