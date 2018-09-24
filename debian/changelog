@@ -1,6 +1,8 @@
 os-autoinst (4.5.1527308405.8b586d5-1) UNRELEASED; urgency=medium
 
   * New upstream release
+  * debian/patches
+    - refresh patch
 
  -- Hideki Yamane <henrich@debian.org>  Mon, 24 Sep 2018 15:16:56 +0900
 
