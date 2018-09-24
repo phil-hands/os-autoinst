@@ -1,4 +1,4 @@
-os-autoinst (4.5.1527308405.8b586d5-1) UNRELEASED; urgency=medium
+os-autoinst (4.5.1527308405.8b586d5-1) unstable; urgency=medium
 
   * New upstream release
   * debian/patches
@@ -12,7 +12,7 @@ os-autoinst (4.5.1527308405.8b586d5-1) UNRELEASED; urgency=medium
   * debian/rules
     - set --no-parallel for dh_auto_test to avoid random test failure
 
- -- Hideki Yamane <henrich@debian.org>  Mon, 24 Sep 2018 15:16:56 +0900
+ -- Hideki Yamane <henrich@debian.org>  Mon, 24 Sep 2018 20:48:29 +0900
 
 os-autoinst (4.4.1508936943.39adc5eb-2) unstable; urgency=medium
 
