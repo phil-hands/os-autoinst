@@ -4,7 +4,7 @@ os-autoinst (4.5.1527308405.8b586d5-1) UNRELEASED; urgency=medium
   * debian/patches
     - refresh patch
   * debian/control
-    - add Build-Depends: libsocket-msghdr-perl for test
+    - add Build-Depends: libsocket-msghdr-perl, spell for test
   * debian/rules
     - set --no-parallel for dh_auto_test to avoid random test failure
 
