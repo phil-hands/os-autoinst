@@ -18,6 +18,7 @@ package backend::qemu;
 use strict;
 use base 'backend::virt';
 use File::Path 'mkpath';
+use File::Which;
 use Time::HiRes qw(sleep gettimeofday);
 use IO::Select;
 use IO::Socket::UNIX 'SOCK_STREAM';
@@ -31,8 +32,13 @@ use bmwqemu qw(fileContent diag save_vars);
 require IPC::System::Simple;
 use autodie ':all';
 use Try::Tiny;
-use osutils qw(find_bin gen_params qv);
+use osutils qw(find_bin gen_params qv runcmd);
 use List::Util 'max';
+use Data::Dumper;
+
+# The maximum value of the system's native signed integer. Which will probably
+# be 2^64 - 1.
+use constant LONG_MAX => (~0 >> 1);
 
 sub new {
     my $class = shift;
@@ -56,15 +62,22 @@ sub raw_alive {
     return kill(0, $self->{pid});
 }
 
+sub _wrap_hmc {
+    my $cmdline = shift;
+    return {
+        execute   => 'human-monitor-command',
+        arguments => {'command-line' => $cmdline}};
+}
 sub start_audiocapture {
     my ($self, $args) = @_;
 
-    $self->_send_hmp("wavcapture $args->{filename} 44100 16 1");
+    $self->handle_qmp_command(_wrap_hmc("wavcapture $args->{filename} 44100 16 1"));
 }
 
 sub stop_audiocapture {
     my ($self, $args) = @_;
-    $self->_send_hmp("stopcapture 0");
+
+    $self->handle_qmp_command(_wrap_hmc("stopcapture 0"));
 }
 
 sub power {
@@ -73,10 +86,10 @@ sub power {
     my ($self, $args) = @_;
     my $action = $args->{action};
     if ($action eq 'acpi') {
-        $self->_send_hmp("system_powerdown");
+        $self->handle_qmp_command({excecute => 'system_powerdown'});
     }
     elsif ($action eq 'reset') {
-        $self->_send_hmp("system_reset");
+        $self->handle_qmp_command({execute => 'system_reset'});
     }
     elsif ($action eq 'off') {
         $self->handle_qmp_command({execute => 'quit'});
@@ -98,8 +111,6 @@ sub cpu_stat {
 sub do_start_vm {
     my $self = shift;
 
-    # remove backend.crashed
-    $self->unlink_crash_file();
     $self->start_qemu();
     return {};
 }
@@ -188,41 +199,139 @@ sub can_handle {
 
         return if $vars->{QEMU_DISABLE_SNAPSHOTS};
 
+        for my $i (1 .. $vars->{NUMDISKS}) {
+            return if (defined $vars->{"HDDMODEL_$i"} && $vars->{"HDDMODEL_$i"} eq 'nvme');
+        }
+
         return {ret => 1};
     }
     return;
 }
 
-sub save_memory_dump {
-    my ($self, $args) = @_;
-    my $rsp = 0;
+sub open_file_and_send_fd_to_qemu {
+    my ($self, $path, $fdname) = @_;
+    my $rsp;
 
-    bmwqemu::diag("Migrating the machine.");
-
-    mkpath("ulogs");
+    my $fd = POSIX::open($path, &POSIX::O_CREAT | &POSIX::O_RDWR);
+    die "Failed to open $path: $!" unless (defined $fd);
 
     $rsp = $self->handle_qmp_command(
+        {execute => 'getfd', arguments => {fdname => $fdname}},
+        send_fd => $fd,
+        fatal   => 1
+    );
+    POSIX::close($fd);
+}
+
+sub set_migrate_capability {
+    my ($self, $name, $state) = @_;
+
+    $self->handle_qmp_command(
         {
-            execute   => "migrate",
+            execute   => 'migrate-set-capabilities',
             arguments => {
-                uri => sprintf("exec:gzip -c > ulogs/%s-vm-memory-dump.gz", $args->{filename}),
-            }});
+                capabilities => [
+                    {
+                        capability => $name,
+                        state      => $state ? JSON::true : JSON::false,
+                    }]}
+        },
+        fatal => 1
+    );
+}
 
-    die(sprintf("Migration failed: desc: %s, class: %s, stopped", $rsp->{error}->{desc}, $rsp->{error}->{class})) if ($rsp->{error});
+sub save_memory_dump {
+    my ($self, $args) = @_;
+    my $fdname          = 'dumpfd';
+    my $vars            = \%bmwqemu::vars;
+    my $compress_method = $vars->{QEMU_COMPRESS_METHOD} || 'xz';
+    my $compress_level  = $vars->{QEMU_COMPRESS_LEVEL} || 6;
+    my $filename        = $args->{filename} . '-vm-memory-dump';
 
+    my $rsp = $self->handle_qmp_command({execute => 'query-status'}, fatal => 1);
+    bmwqemu::diag("Migrating the machine (Current VM state is $rsp->{return}->{status}).");
+    my $was_running = $rsp->{return}->{status} eq 'running';
+
+    # Internally compressed dumps can't be opened by crash. They need to be
+    # fed back into QEMU as an incoming migration.
+    $self->set_migrate_capability('compress', 1) if $compress_method eq 'internal';
+    $self->set_migrate_capability('events', 1);
+
+    $self->handle_qmp_command(
+        {
+            execute   => 'migrate-set-parameters',
+            arguments => {
+                # This is ignored if the compress capability is not set
+                'compress-level' => $compress_level,
+                # Ensure slow dump times are not due to a transfer rate cap
+                'max-bandwidth' => $vars->{QEMU_MAX_BANDWIDTH} || LONG_MAX
+            }
+        },
+        fatal => 1
+    );
+
+    mkpath("ulogs");
+    $self->open_file_and_send_fd_to_qemu("ulogs/$filename", $fdname);
+
+    # QEMU will freeze the VM when the RAM migration reaches a low water
+    # mark. However it is easier for QEMU if the VM is already frozen.
+    $self->freeze_vm();
+    # migrate consumes the file descriptor, so we do not need to call closefd
+    $self->handle_qmp_command(
+        {
+            execute   => 'migrate',
+            arguments => {uri => "fd:$fdname"}
+        },
+        fatal => 1
+    );
+
+    my $migration_starttime = gettimeofday;
+    my $execution_time      = gettimeofday;
+    # We need to wait for qemu, since it will not honor timeouts
+    my $max_execution_time = 240;
 
     do {
+        #We want to wait a decent amount of time, a file of 1GB will be
+        # migrated in about 40secs with an ssd drive. and no heavy load.
+        sleep 0.5;
 
-        sleep 0.5;    #We want to wait a decent amount of time, a file of 1GB will be
-                      # migrated in about 40secs with an ssd drive. and no heavy load.
+        $execution_time = gettimeofday - $migration_starttime;
         $rsp = $self->handle_qmp_command({execute => "query-migrate"});
+
+        if ($rsp->{return}->{status} eq "failed") {
+            die "Memory dump failed";
+        }
 
         diag "Migrating total bytes:     \t" . $rsp->{return}->{ram}->{total};
         diag "Migrating remaining bytes:   \t" . $rsp->{return}->{ram}->{remaining};
 
+        # 240 seconds should be ok for 4GB
+        if ($execution_time > $max_execution_time) {
+            # migrate_cancel returns an empty hash, so there is no need to check.
+            $rsp = $self->handle_qmp_command({execute => "migrate_cancel"});
+            die "Memory dump failed, it has been running for more than $max_execution_time";
+        }
+
     } until ($rsp->{return}->{status} eq "completed");
 
-    diag "Migration completed.";
+    diag "Memory dump completed.";
+
+    $self->cont_vm() if $was_running;
+
+    if ($compress_method eq 'xz') {
+        if (defined which('xz')) {
+            system(('xz', '-T', '2', "-v$compress_level", "ulogs/$filename"));
+        }
+        else {
+            bmwqemu::fctwarn('xz not found; falling back to bzip2');
+            $compress_method = 'bzip2';
+        }
+    }
+
+    if ($compress_method eq 'bzip2') {
+        system(('bzip2', "-v$compress_level", "ulogs/$filename"));
+    }
+
     return;
 }
 
@@ -246,27 +355,21 @@ sub save_storage_drives {
 sub save_snapshot {
     my ($self, $args) = @_;
     my $vmname = $args->{name};
-    my $rsp    = $self->_send_hmp("savevm $vmname");
-    diag "SAVED $vmname $rsp";
-    die "Could not save snapshot \'$vmname\': $rsp" unless ($rsp eq "savevm $vmname");
+    my $rsp    = $self->handle_qmp_command(_wrap_hmc("savevm $vmname"));
+    if (!$rsp || $rsp->{return} ne '') {
+        die "Could not save snapshot \'$vmname\' " . Dumper($rsp);
+    }
     return;
 }
 
 sub load_snapshot {
     my ($self, $args) = @_;
     my $vmname = $args->{name};
-    my $rsp    = $self->_send_hmp("loadvm $vmname");
-    die "Could not load snapshot \'$vmname\': $rsp" unless ($rsp eq "loadvm $vmname");
-    $rsp = $self->handle_qmp_command({execute => 'stop'});
-    $rsp = $self->handle_qmp_command({execute => 'cont'});
-    sleep(10);
+    my $rsp    = $self->handle_qmp_command(_wrap_hmc("loadvm $vmname"));
+    if (!$rsp || $rsp->{return} ne '') {
+        die "Could not load snapshot \'$vmname\': " . Dumper($rsp);
+    }
     return $rsp;
-}
-
-sub runcmd {
-    diag "running " . join(' ', @_);
-    local $SIG{CHLD} = 'IGNORE';
-    return CORE::system(@_);
 }
 
 sub do_extract_assets {
@@ -276,7 +379,7 @@ sub do_extract_assets {
     my $img_dir = $args->{dir};
     my $format  = $args->{format};
     if (!$format || $format !~ /^(raw|qcow2)$/) {
-        bmwqemu::diag "do_extract_assets: only raw and qcow2 formats supported $name $format";
+        die "do_extract_assets: only raw and qcow2 formats supported $name $format";
     }
     elsif (-f "raid/l$hdd_num") {
         bmwqemu::diag "preparing hdd $hdd_num for upload as $name in $format";
@@ -297,7 +400,7 @@ sub do_extract_assets {
         }
     }
     else {
-        bmwqemu::diag "do_extract_assets: hdd $hdd_num does not exist";
+        die "do_extract_assets: hdd $hdd_num does not exist";
     }
 }
 
@@ -313,8 +416,23 @@ sub start_qemu {
     my $qemubin = $ENV{QEMU};
 
     my $qemuimg = find_bin('/usr/bin/', qw(kvm-img qemu-img));
+
     unless ($qemubin) {
-        $qemubin = find_bin('/usr/bin/', $vars->{QEMU} ? ('qemu-system-' . $vars->{QEMU}) : qw(kvm qemu-kvm qemu qemu-system-x86_64 qemu-system-ppc64));
+        if ($vars->{QEMU}) {
+            $qemubin = find_bin('/usr/bin/', 'qemu-system-' . $vars->{QEMU});
+        }
+        else {
+            (my $class = $vars->{WORKER_CLASS} || '') =~ s/qemu_/qemu-system\-/g;
+            my @execs = qw(kvm qemu-kvm qemu qemu-system-x86_64 qemu-system-ppc64);
+            my %allowed = map { $_ => 1 } @execs;
+            for (split(/\s*,\s*/, $class)) {
+                if ($allowed{$_}) {
+                    $qemubin = find_bin('/usr/bin/', $_);
+                    last;
+                }
+            }
+            $qemubin = find_bin('/usr/bin/', @execs) unless $qemubin;
+        }
     }
 
     die "no kvm-img/qemu-img found\n" unless $qemuimg;
@@ -452,6 +570,10 @@ sub start_qemu {
     my $num_networks = 1;
     $num_networks = max($num_networks, scalar @nicmac, scalar @nicvlan, scalar @tapdev);
 
+    if ($vars->{OFFLINE_SUT}) {
+        $num_networks = 0;
+    }
+
     for (my $i = 0; $i < $num_networks; $i++) {
         # ensure MAC addresses differ globally
         # and allow MAC addresses for more than 256 workers (up to 16384)
@@ -505,6 +627,8 @@ sub start_qemu {
     bmwqemu::save_vars();                     # update variables
 
     mkpath($basedir);
+    # do not use runcmd or autodie here, it can fail on tmpfs, xfs, ...
+    CORE::system('/usr/bin/chattr', '-f', '+C', $basedir);
 
     my $keephdds = $vars->{KEEPHDDS} || $vars->{SKIPTO};
 
@@ -552,11 +676,15 @@ sub start_qemu {
     {
         push(@params, @vgaoptions);
 
-        gen_params @params, "global", "isa-fdc.driveA=" unless $vars->{QEMU_NO_FDC_SET};
+        # Avoid qemu's error message about floppy controller when using arm/aarch64:
+        unless ($vars->{ARCH} eq 'aarch64' || $vars->{ARCH} eq 'arm' || $vars->{QEMU_NO_FDC_SET}) {
+            gen_params @params, "global", "isa-fdc.driveA=";
+        }
         gen_params @params, 'm',       $vars->{QEMURAM}     if $vars->{QEMURAM};
         gen_params @params, 'machine', $vars->{QEMUMACHINE} if $vars->{QEMUMACHINE};
         gen_params @params, 'cpu',     $vars->{QEMUCPU}     if $vars->{QEMUCPU};
         gen_params @params, 'device',  'virtio-rng-pci'     if $vars->{QEMU_VIRTIO_RNG};
+        gen_params @params, 'net',     'none'               if $vars->{OFFLINE_SUT};
 
         for (my $i = 0; $i < $num_networks; $i++) {
             if ($vars->{NICTYPE} eq "user") {
@@ -584,8 +712,9 @@ sub start_qemu {
             }
         }
         if ($vars->{NBF}) {
+            die "Need variable WORKER_HOSTNAME\n" unless $vars->{WORKER_HOSTNAME};
             gen_params @params, 'kernel', '/usr/share/qemu/ipxe.lkrn';
-            gen_params @params, 'append', "dhcp && sanhook iscsi:$vars->{WORKER_HOSTNAME}::3260:1:$vars->{NBF}";
+            gen_params @params, 'append', "dhcp && sanhook iscsi:$vars->{WORKER_HOSTNAME}::3260:1:$vars->{NBF}", no_quotes => 1;
         }
         gen_params @params, 'device', [qv "$vars->{SCSICONTROLLER} id=scsi0"] if $vars->{SCSICONTROLLER};
         gen_params @params, 'device', [qv "$vars->{SCSICONTROLLER} id=scsi1"] if ($vars->{SCSICONTROLLER} && $vars->{MULTIPATH});
@@ -600,15 +729,22 @@ sub start_qemu {
                     # when booting from disk on UEFI, first connected disk gets ",bootindex=0"
                     my $bootindex = ($i == 1 && $c == 1 && $vars->{UEFI} && $bootfrom eq "disk") ? "bootindex=0" : "";
                     gen_params @params, 'device', [qv "$vars->{HDDMODEL} drive=$id bus=$bus $bootindex"];
-                    gen_params @params, 'drive',  [qv "file=$basedir/l$i cache=none if=none id=$id serial=mpath$i format=$vars->{HDDFORMAT}"];
+                    gen_params @params, 'drive',  [qv "file=$basedir/l$i cache=none if=none id=$id serial=mpath$i format=$vars->{HDDFORMAT} discard=on"];
                 }
             }
             else {
+                my $diskmodel;
+                if (defined $vars->{"HDDMODEL_$i"}) {
+                    $diskmodel = $vars->{"HDDMODEL_$i"};
+                }
+                else {
+                    $diskmodel = $vars->{HDDMODEL};
+                }
                 # when booting from disk on UEFI, first connected disk gets ",bootindex=0"
                 my $bootindex = ($i == 1 && $vars->{UEFI} && $bootfrom eq "disk") ? "bootindex=0" : "";
                 my $serial = "serial=$i";
-                gen_params @params, 'device', [qv "$vars->{HDDMODEL} drive=hd$i $bootindex $serial"];
-                gen_params @params, 'drive',  [qv "file=$basedir/l$i cache=unsafe if=none id=hd$i format=$vars->{HDDFORMAT}"];
+                gen_params @params, 'device', [qv "$diskmodel drive=hd$i $bootindex $serial"];
+                gen_params @params, 'drive',  [qv "file=$basedir/l$i cache=unsafe if=none id=hd$i format=$vars->{HDDFORMAT} discard=on"];
             }
         }
 
@@ -789,17 +925,6 @@ sub start_qemu {
         }
     };
 
-    $self->{hmpsocket} = IO::Socket::UNIX->new(
-        Type     => IO::Socket::UNIX::SOCK_STREAM,
-        Peer     => "hmp_socket",
-        Blocking => 0
-    ) or die "can't open hmp";
-
-    $self->{hmpsocket}->autoflush(1);
-    binmode $self->{hmpsocket};
-    my $flags = fcntl($self->{hmpsocket}, Fcntl::F_GETFL, 0) or die "can't getfl(): $!\n";
-    $flags = fcntl($self->{hmpsocket}, Fcntl::F_SETFL, $flags | Fcntl::O_NONBLOCK) or die "can't setfl(): $!\n";
-
     $self->{qmpsocket} = IO::Socket::UNIX->new(
         Type     => IO::Socket::UNIX::SOCK_STREAM,
         Peer     => "qmp_socket",
@@ -808,16 +933,12 @@ sub start_qemu {
 
     $self->{qmpsocket}->autoflush(1);
     binmode $self->{qmpsocket};
-    $flags = fcntl($self->{qmpsocket}, Fcntl::F_GETFL, 0) or die "can't getfl(): $!\n";
+    my $flags = fcntl($self->{qmpsocket}, Fcntl::F_GETFL, 0) or die "can't getfl(): $!\n";
     $flags = fcntl($self->{qmpsocket}, Fcntl::F_SETFL, $flags | Fcntl::O_NONBLOCK) or die "can't setfl(): $!\n";
 
-    diag sprintf("hmpsocket %d, qmpsocket %d", fileno($self->{hmpsocket}), fileno($self->{qmpsocket}));
+    diag sprintf("qmpsocket %d", fileno($self->{qmpsocket}));
 
     fcntl($self->{qemupipe}, Fcntl::F_SETFL, Fcntl::O_NONBLOCK) or die "can't setfl(): $!\n";
-
-    # retrieve welcome
-    my $line = $self->_read_hmp;
-    print "WELCOME $line\n";
 
     my $init = myjsonrpc::read_json($self->{qmpsocket});
     my $hash = $self->handle_qmp_command({execute => 'qmp_capabilities'});
@@ -852,76 +973,43 @@ sub start_qemu {
     $self->{select}->add($self->{qemupipe});
 }
 
-sub _read_hmp {
-    my ($self) = @_;
+=head2 handle_qmp_command
 
-    my $rsp = '';
-    my $s   = IO::Select->new();
-    $s->add($self->{hmpsocket});
+Send a QMP command and wait for the result
 
-    # the timeout is actually pretty insane, but savevm is quite
-    # heavy on IO and after this timeout we die anyway, so if we
-    # waited one minute or 5 doesn't really matter
-    while (my @ready = $s->can_read(300)) {
-        my $buffer;
-        my $bytes = sysread($self->{hmpsocket}, $buffer, 1000);
-        last unless ($bytes);
-        $rsp .= $buffer;
-        my @rsp2 = unpack("C*", $rsp);
-        my $line = '';
-        for my $c (@rsp2) {
-            if ($c == 13) {
+Pass fatal => 1 to die on failure.
+Pass send_fd => $fd to send $fd to QEMU using SCM rights. Probably only useful
+with the getfd command.
 
-                # skip
-            }
-            elsif ($c == 10) {
-                $line .= "\n";
-            }
-            elsif ($c == 27) {
-                $line .= "^";
-            }
-            elsif ($c < 32) {
-                $line .= "C$c ";
-            }
-            else {
-                $line .= chr($c);
-            }
-        }
-
-        # remove nop
-        $line =~ s/\^\[K//g;
-
-        # remove "cursor back"
-        while ($line =~ m/.\^\[D/) {
-            $line =~ s/.\^\[D//;
-        }
-        if ($line =~ m/\n\(qemu\) *$/) {
-            $line =~ s/\n\(qemu\) *$//;
-            return $line;
-        }
-    }
-
-    backend::baseclass::write_crash_file;
-    die "ERROR: timeout reading hmp socket\n";
-}
-
-# runs in the thread to bounce QMP
+=cut
 sub handle_qmp_command {
+    my ($self, $cmd) = @_[0, 1];
+    my %optargs = @_[2 .. $#_];
+    $optargs{fatal} ||= 0;
+    my $wb;
+    my $sk = $self->{qmpsocket};
 
-    my ($self, $cmd) = @_;
-
-    my $line = JSON::to_json($cmd);
-    my $wb = syswrite($self->{qmpsocket}, "$line\n");
-    die "syswrite failed $!" unless ($wb == length($line) + 1);
+    my $line = JSON::to_json($cmd) . "\n";
+    if (defined $optargs{send_fd}) {
+        $wb = tinycv::send_with_fd($sk, $line, $optargs{send_fd});
+    }
+    else {
+        $wb = syswrite($sk, $line);
+    }
+    die "syswrite failed $!" unless ($wb == length($line));
 
     my $hash;
     while (!$hash) {
-        $hash = myjsonrpc::read_json($self->{qmpsocket});
+        $hash = myjsonrpc::read_json($sk);
         if ($hash->{event}) {
             bmwqemu::diag "EVENT " . JSON::to_json($hash);
             # ignore
             $hash = undef;
         }
+    }
+
+    if ($optargs{fatal} && defined($hash->{error})) {
+        die "QMP command $cmd->{execute} failed: $hash->{error}->{class}; $hash->{error}->{desc}";
     }
 
     return $hash;
@@ -956,34 +1044,13 @@ sub close_pipes {
         close($self->{qmpsocket}) || die "close $!\n";
         $self->{qmpsocket} = undef;
     }
-    if ($self->{hmpsocket}) {
-        close($self->{hmpsocket}) || die "close $!\n";
-        $self->{hmpsocket} = undef;
-    }
     $self->SUPER::close_pipes();
-}
-
-sub _send_hmp {
-    my ($self, $hmp) = @_;
-
-    my $wb = syswrite($self->{hmpsocket}, "$hmp\n");
-
-    die "syswrite failed $!" unless ($wb == length($hmp) + 1);
-
-    return $self->_read_hmp;
 }
 
 sub is_shutdown {
     my ($self) = @_;
     my $ret = $self->handle_qmp_command({execute => 'query-status'});
     return ($ret->{return}->{status} || '') eq 'shutdown';
-}
-
-sub handle_hmp_command {
-    my ($self, $hmp) = @_;
-
-    my $line = $self->_send_hmp($hmp);
-    $self->{rsppipe}->print(JSON::to_json({rsp => $line}));
 }
 
 # this is called for all sockets ready to read from. return 1 if socket

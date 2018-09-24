@@ -21,7 +21,7 @@ use warnings;
 require IPC::System::Simple;
 use Try::Tiny;
 use Socket;
-use POSIX '_exit';
+use POSIX '_exit', 'strftime';
 use autodie ':all';
 use myjsonrpc;
 
@@ -34,8 +34,8 @@ BEGIN {
 use Mojolicious::Lite;
 use Mojo::IOLoop;
 use Mojo::Server::Daemon;
-
 use File::Basename;
+use Time::HiRes 'gettimeofday';
 
 # a socket opened to isotovideo
 my $isotovideo;
@@ -221,6 +221,14 @@ sub isotovideo_post {
     return isotovideo_command($c, [qw(interactive stop_waitforneedle continue_waitforneedle reload_needles)]);
 }
 
+sub get_temp_file {
+    my ($self)  = @_;
+    my $relpath = $self->param('relpath');
+    my $path    = testapi::hashed_string($relpath);
+    return _test_data_file($self, $path) if -f $path;
+    return $self->reply->not_found;
+}
+
 sub run_daemon {
     my ($port) = @_;
 
@@ -250,6 +258,9 @@ sub run_daemon {
     # to get the current bash script out of the test
     $token_auth->get('/current_script' => \&current_script);
 
+    # to get temporary files from the current worker
+    $token_auth->get('/files/*relpath' => \&get_temp_file);
+
     # get asset
     $token_auth->get('/assets/#assettype/#assetname'          => \&get_asset);
     $token_auth->get('/assets/#assettype/#assetname/*relpath' => \&get_asset);
@@ -273,6 +284,14 @@ sub run_daemon {
     }
     my $daemon = Mojo::Server::Daemon->new(app => app, listen => ["http://$address:$port"]);
     $daemon->silent;
+    # We need to override the default logging format
+    app->log->format(
+        sub {
+            my ($time, $level, @lines) = @_;
+            # Unfortunately $time doesn't have the precision we want. So we need to use Time::HiRes
+            $time = gettimeofday;
+            return sprintf(strftime("[%FT%T.%%04d %Z] [$level] ", localtime($time)), 1000 * ($time - int($time))) . join("\n", @lines, '');
+        });
     app->log->info("Daemon reachable under http://*:$port/$bmwqemu::vars{JOBTOKEN}/");
     try {
         $daemon->run;

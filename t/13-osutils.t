@@ -77,9 +77,20 @@ subtest gen_params => sub {
 
 
     @params = qw(!!foo bar);
-    gen_params @params, "test", [qv "$apple $tree $bar"], "!!";
+    gen_params @params, "test", [qv "$apple $tree $bar"], prefix => "!!";
     is_deeply(\@params, [qw(!!foo bar !!test 1,2,3)], "Added parameter if parameter is an arrayref and with custom prefix");
 
+    @params = qw(-kernel vmlinuz -initrd initrd);
+    gen_params @params, "append", "ro root=/dev/sda1";
+    is_deeply(\@params, [('-kernel', 'vmlinuz', '-initrd', 'initrd', '-append', "\'ro root=/dev/sda1\'")], "Quote itself if parameter contains whitespace");
+
+    @params = qw(-kernel vmlinuz -initrd initrd);
+    gen_params @params, "append", "ro root=/dev/sda1", no_quotes => 1;
+    is_deeply(\@params, [('-kernel', 'vmlinuz', '-initrd', 'initrd', '-append', "ro root=/dev/sda1")], "Do not quote itself if pass no_quotes argument");
+
+    @params = qw(-kernel vmlinuz);
+    gen_params @params, "append", "ro root=/dev/sda1", no_quotes => 1, prefix => '--';
+    is_deeply(\@params, [('-kernel', 'vmlinuz', '--append', "ro root=/dev/sda1")], "Do not quote itself if pass no_quotes argument with custom prefix");
 };
 
 subtest dd_gen_params => sub {
@@ -128,6 +139,32 @@ subtest find_bin => sub {
     is find_bin($sandbox, qw(test2)), undef, "Executable file found but not executable";
     is find_bin($sandbox, qw(test3)), undef, "Executable file not found";
 
+};
+
+subtest quote => sub {
+    use osutils 'quote';
+
+    my $foo = "foo";
+    my $bar = "bar bar";
+    my $vars;
+
+    is quote($foo), "\'foo\'",     "Quote variables";
+    is quote($bar), "\'bar bar\'", "Quote words";
+    is quote('foo' . $bar), "\'foobar bar\'", "Quote words and variables";
+
+    $vars->{ADDONS} = "ha,geo,sdk";
+    is quote($vars->{ADDONS}), "\'ha,geo,sdk\'", "Quote variables and hash values";
+};
+
+subtest runcmd => sub {
+    use osutils 'runcmd';
+
+    my @cmd = ('qemu-img', 'create', '-f', 'qcow2', 'image.qcow2', '1G');
+    is runcmd(@cmd), 0, "qemu-image creation and get its return code";
+    is runcmd('rm', 'image.qcow2'), 0, "delete image and get its return code";
+    local $@;
+    eval { runcmd('ls', 'image.qcow2') };
+    like $@, qr/runcmd failed with exit code \d+/, "command failed and calls die";
 };
 
 done_testing();

@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2015 SUSE LLC
+# Copyright © 2012-2018 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -65,16 +65,8 @@ sub activate {
     my $testapi_console = $self->{testapi_console};
     my $ssh_args        = $self->{args};
 
-    my $sshcommand = $self->sshCommand($hostname);
-    my $display    = $self->{DISPLAY};
-
-    $sshcommand = "TERM=xterm " . $sshcommand;
-    my $xterm_vt_cmd = "xterm-console";
-    my $window_name  = "ssh:$testapi_console";
-    eval { system("DISPLAY=$display $xterm_vt_cmd -title $window_name -e bash -c '$sshcommand' & echo \$!") };
-    if (my $E = $@) {
-        die "cant' start xterm on $display (err: $! retval: $?)";
-    }
+    my $command = $self->sshCommand('root', $hostname);
+    $self->callxterm($command, "ssh:$testapi_console");
     # FIXME: assert_screen('xterm_password');
     sleep 3;
     $self->type_string({text => $password . "\n"});
@@ -137,7 +129,8 @@ sub _init_xml {
     # on reboot. Unlike KVM. So, to know when we are restarting if we are in the
     # state before, or after restart we have to configure libvirt to destroy
     # (i.e. turn off) the VM. Then we have to explicitely start it define_and_start.
-    if ($self->vmm_family eq 'xen') {
+    # Even if KVM does not need this, from test code POV it's convenient to have it.
+    if ($self->vmm_family eq 'xen' || $self->vmm_family eq 'kvm') {
         $elem = $doc->createElement('on_reboot');
         $elem->appendTextNode('destroy');
         $root->appendChild($elem);
@@ -384,33 +377,15 @@ sub add_disk {
     my $bus_type;
     my $dev_id = $args->{dev_id};
     if ($self->vmm_family eq 'xen') {
-        if ($self->vmm_type eq 'hvm') {
-            if ($args->{cdrom}) {
-                $dev_type = "hd$dev_id";
-                $bus_type = 'ide';
-            }
-            else {
-                $dev_type = "hd$dev_id";
-                $bus_type = 'xen';
-            }
+        if ($args->{cdrom}) {
+            $dev_type = "sd$dev_id";
+            $bus_type = 'scsi';
         }
-        elsif ($self->vmm_type eq 'linux') {
-            if ($args->{cdrom}) {
-                $dev_type = "xvd$dev_id";
-            }
-            else {
-                $dev_type = "xvd$dev_id";
-            }
-            $bus_type = 'xen';
-        }
+        $dev_type = "xvd$dev_id";
+        $bus_type = 'xen';
     }
     elsif ($self->vmm_family eq 'vmware') {
-        if ($args->{cdrom}) {
-            $dev_type = "hd$dev_id";
-        }
-        else {
-            $dev_type = "hd$dev_id";
-        }
+        $dev_type = "hd$dev_id";
         $bus_type = 'ide';
     }
     elsif ($self->vmm_family eq 'kvm') {
@@ -444,29 +419,6 @@ sub add_disk {
     }
 
     return;
-}
-
-# In list context returns pair ($stdout, $stderr). In void (and scalar)
-# context just logs stdout and stderr, returns nothing.
-sub get_ssh_output {
-    my ($chan) = @_;
-
-    my ($stdout, $errout) = ('', '');
-    while (!$chan->eof) {
-        if (my ($o, $e) = $chan->read2) {
-            $stdout .= $o;
-            $errout .= $e;
-        }
-    }
-    if (wantarray) {
-        return ($stdout, $errout);
-    }
-    else {
-        chomp($stdout);
-        chomp($errout);
-        bmwqemu::diag "Command's stdout:\n$stdout" if length($stdout);
-        bmwqemu::diag "Command's stderr:\n$errout" if length($errout);
-    }
 }
 
 sub suspend {
@@ -546,6 +498,36 @@ sub attach_to_running {
     }
 }
 
+sub start_serial_grab {
+    my ($self, $args) = @_;
+
+    $self->backend->start_serial_grab($self->name);
+}
+
+sub stop_serial_grab {
+    my ($self, $args) = @_;
+
+    $self->backend->stop_serial_grab($self->name);
+}
+
+# In list context returns ($stdout, $stderr) pair. In void (and scalar)
+# context just logs stdout and stderr, returns nothing.
+sub get_ssh_output {
+    my ($chan) = @_;
+
+    my ($stdout, $stderr) = ('', '');
+    while (!$chan->eof) {
+        if (my ($o, $e) = $chan->read2) {
+            $stdout .= $o;
+            $stderr .= $e;
+        }
+    }
+    chomp($stdout, $stderr);
+    bmwqemu::diag "Command's stdout:\n$stdout" if length($stdout);
+    bmwqemu::diag "Command's stderr:\n$stderr" if length($stderr);
+    return $stdout, $stderr if wantarray;
+}
+
 # Sends command to libvirt host, logs stdout and stderr of the command,
 # returns exit status.
 #
@@ -565,16 +547,19 @@ sub run_cmd {
     return $ret;
 }
 
-# returns stdout of provided command
+# Executes command and in list context returns pair of standard output and standard error
+# of the command. In void (and scalar) context returns just standard the standard output.
 sub get_cmd_output {
-    my ($self, $cmd) = @_;
+    my ($self, $cmd, $args) = @_;
 
-    my $chan = $self->{ssh}->channel();
+    my $wantarray = $args->{wantarray};
+    my $chan      = $self->{ssh}->channel();
     $chan->exec($cmd);
+    bmwqemu::diag "Command executed: $cmd";
     my @cmd_output = get_ssh_output($chan);
     $chan->send_eof;
     $chan->close();
-    return $cmd_output[0];
+    return $wantarray ? \@cmd_output : $cmd_output[0];
 }
 
 1;

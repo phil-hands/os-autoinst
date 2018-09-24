@@ -49,7 +49,8 @@ sub new {
     $self->{post_fail_hook_running} = 0;
     $self->{timeoutcounter}         = 0;
     $self->{activated_consoles}     = [];
-
+    $self->{name}                   = $class;
+    $self->{serial_failures}        = {};
     return bless $self, $class;
 }
 
@@ -173,7 +174,7 @@ serialize a match result from needle::search
 sub _serialize_match {
     my ($self, $cand) = @_;
 
-    my $testname = ref($self);
+    my $testname = $self->{name};
     my $count    = $self->{test_count};
 
     my $candidates;
@@ -302,6 +303,7 @@ sub post_run_hook {
 
 sub run_post_fail {
     my ($self, $msg) = @_;
+    return if $bmwqemu::vars{_SKIP_POST_FAIL_HOOKS};
     $self->{post_fail_hook_running} = 1;
     eval { $self->post_fail_hook; };
     bmwqemu::diag("post_fail_hook failed: $@") if $@;
@@ -315,10 +317,15 @@ sub runtest {
     my $starttime = time;
 
     my $ret;
-    my $name = ref($self);
+    my $name = $self->{name};
     eval {
         $self->pre_run_hook();
-        $self->run();
+        if (defined $self->{run_args}) {
+            $self->run($self->{run_args});
+        }
+        else {
+            $self->run();
+        }
         $self->post_run_hook();
     };
     if ($@) {
@@ -366,14 +373,14 @@ sub save_test_result {
     $result->{extra_test_results} = $self->{extra_test_results} if $self->{extra_test_results};
 
     # be aware that $name has to be unique within one job (also assumed in several other places)
-    my $fn = bmwqemu::result_dir() . sprintf("/result-%s.json", ref $self);
+    my $fn = bmwqemu::result_dir() . sprintf("/result-%s.json", $self->{name});
     bmwqemu::save_json_file($result, $fn);
     return $result;
 }
 
 sub next_resultname {
     my ($self, $type, $name) = @_;
-    my $testname = ref($self);
+    my $testname = $self->{name};
     my $count    = ++$self->{test_count};
     if ($name) {
         return "$testname-$count.$name.$type";
@@ -409,16 +416,16 @@ sub record_serialresult {
 
     $string //= '';
 
-    my $result = $self->record_testresult('unk');
     unless (testapi::is_serial_terminal) {
         # the screenshot is not the fail, it's just for documentation
+        my $result = $self->record_testresult('unk');
         $self->_result_add_screenshot($result);
     }
     my $output = "# wait_serial expected: $ref\n\n";
     $output .= "# Result:\n";
     $output .= "$string\n";
     $self->record_resultfile('wait_serial', $output, result => $res);
-    return $result;
+    return;
 }
 
 sub record_soft_failure_result {
@@ -429,7 +436,7 @@ sub record_soft_failure_result {
     $self->_result_add_screenshot($result);
     my $output = "# Soft Failure:\n$reason\n";
     $self->record_resultfile('Soft Failed', $output, result => $result);
-    return $result;
+    return;
 }
 
 sub register_extra_test_results {
@@ -511,7 +518,7 @@ sub take_screenshot {
 
 sub capture_filename {
     my ($self) = @_;
-    my $fn = ref($self) . "-captured.wav";
+    my $fn = $self->{name} . "-captured.wav";
     die "audio capture already in progress. Stop it first!\n" if ($self->{wav_fn});
     $self->{wav_fn} = $fn;
     return $fn;
@@ -604,6 +611,49 @@ sub rollback_activated_consoles {
         autotest::query_isotovideo('backend_reset_console', {testapi_console => $console});
     }
     return;
+}
+
+sub search_for_expected_serial_failures {
+    my ($self, $from_position) = @_;
+    if ($bmwqemu::vars{BACKEND} eq 'qemu') {
+        $self->parse_serial_output_qemu($from_position);
+    }
+}
+
+sub parse_serial_output_qemu {
+    my ($self, $from_position) = @_;
+    # serial failures defined in distri (test can override them)
+    my $failures = $self->{serial_failures};
+
+    myjsonrpc::send_json($autotest::isotovideo, {cmd => 'read_serial', position => $from_position});
+    my $json = myjsonrpc::read_json($autotest::isotovideo);
+
+    my $die = 0;
+    # loop line by line
+    for my $line (split(/^/, $json->{serial})) {
+        chomp $line;
+        # only two keys allowed
+        for my $type (qw(soft hard)) {
+            for my $regexp (@{$failures->{$type}}) {
+                # If you want to match a simple string please be sure that you create it with quotemeta
+                if ($line =~ /$regexp/) {
+                    my $fail_type = 'softfail';
+                    if ($type eq 'hard') {
+                        $die       = 1;
+                        $fail_type = 'fail';
+                    }
+
+                    $self->record_testresult($fail_type);
+                    $self->record_resultfile('Serial Failure', "Serial error: $line", result => $fail_type);
+                    $self->{result} = $fail_type;
+
+                }
+            }
+        }
+    }
+
+    die "Got serial hard failure" if $die;
+    return $json->{position};
 }
 
 1;

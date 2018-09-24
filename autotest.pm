@@ -26,13 +26,55 @@ use Socket;
 use IO::Handle;
 use POSIX '_exit';
 use cv;
+use Scalar::Util 'blessed';
 
 our %tests;        # scheduled or run tests
 our @testorder;    # for keeping them in order
 our $isotovideo;
 
+=head1 Introduction
+
+OS Autoinst decides which test modules to run based on a distribution specific
+script called main.pm. This is either located in $vars{PRODUCTDIR} or
+$vars{CASEDIR} (e.g. <distribution>/products/<product>/main.pm).
+
+This script does not actually run the tests, but queues them to be run by
+autotest.pm. A test is queued by calling the loadtest function which is also
+located in autotest.pm. The test modules are executed in the same order that
+loadtest is called.
+
+=cut
+
+=head2 loadtest
+
+	loadtest(<string>, [ name => <string>, run_args => <OpenQA::Test::RunArgs> ]);
+
+Queue a test module for execution by the test runner. The first argument is
+mandatory and specifies the Perl module name containing the test code to be run.
+
+The next two arguments are optional and rarely used. First there is name which
+can be used to give the test a different display name from the Perl source
+file.
+
+Then there is the run_args object, which must be a subclass of
+OpenQA::Test::RunArgs. This is passed to the run() method of the test module
+when it is executed. This is useful if you need to load the same test module
+multiple times within a single test, but with different parameters each time.
+
+Usually get_var and set_var are used to pass parameters to a test. However if
+you use set_var multiple times inside main.pm then the final value you set
+will be the one seen by all tests. Regardless of whether the tests were loaded
+before or after the variable was set.
+
+Both optional arguments were created for integrating a third party test suites
+or test runners into OpenQA. In such cases the same test module may be
+dynamically queued multiple times to execute different test cases within the
+third party test suite.
+
+=cut
+
 sub loadtest {
-    my ($script) = @_;
+    my ($script, %args) = @_;
     my $casedir = $bmwqemu::vars{CASEDIR};
 
     unless (-f join('/', $casedir, $script)) {
@@ -62,17 +104,31 @@ sub loadtest {
     $test             = $name->new($category);
     $test->{script}   = $script;
     $test->{fullname} = $fullname;
+    $test->{serial_failures} = $testapi::distri->{serial_failures} // {};
+
+    if (defined $args{run_args}) {
+        unless (blessed($args{run_args}) && $args{run_args}->isa('OpenQA::Test::RunArgs')) {
+            die 'The run_args must be a sub-class of OpenQA::Test::RunArgs';
+        }
+        $test->{run_args} = $args{run_args};
+        delete $args{run_args};
+    }
+
     my $nr = '';
     while (exists $tests{$fullname . $nr}) {
         # to all perl hardcore hackers: fuck off!
         $nr = $nr eq '' ? 1 : $nr + 1;
-        bmwqemu::diag($fullname . ' already scheduled');
+        $test->{name} = join("#", $name, $nr);
     }
+    if ($args{name}) {
+        $test->{name} = $args{name};
+    }
+
     $tests{$fullname . $nr} = $test;
 
     return unless $test->is_applicable;
     push @testorder, $test;
-    bmwqemu::diag("scheduling $name$nr $script");
+    bmwqemu::diag("scheduling $test->{name} $script");
 }
 
 our $current_test;
@@ -80,7 +136,7 @@ our $last_milestone;
 
 sub set_current_test {
     ($current_test) = @_;
-    query_isotovideo('set_current_test', {name => ref($current_test)});
+    query_isotovideo('set_current_test', {name => $current_test->{name}});
 }
 
 sub write_test_order {
@@ -90,7 +146,7 @@ sub write_test_order {
         push(
             @result,
             {
-                name     => ref($t),
+                name     => $t->{name},
                 category => $t->{category},
                 flags    => $t->test_flags(),
                 script   => $t->{script}});
@@ -118,11 +174,24 @@ sub run_all {
         warn $@;
         $died = 1;    # test execution died
     }
-    bmwqemu::save_vars();
-    myjsonrpc::send_json($isotovideo, {cmd => 'tests_done', died => $died, completed => $completed});
+    eval {
+        bmwqemu::save_vars();
+        myjsonrpc::send_json($isotovideo, {cmd => 'tests_done', died => $died, completed => $completed});
+    };
     close $isotovideo;
     Devel::Cover::report() if Devel::Cover->can('report');
     _exit(0);
+}
+
+sub handle_sigterm {
+    my ($sig) = @_;
+
+    if ($current_test) {
+        bmwqemu::diag("autotest received signal $sig, saving results of current test before exiting");
+        $current_test->result('canceled');
+        $current_test->save_test_result();
+    }
+    _exit(1);
 }
 
 sub start_process {
@@ -143,7 +212,7 @@ sub start_process {
     die "cannot fork: $!" unless defined $testpid;
     close $child;
 
-    $SIG{TERM} = 'DEFAULT';
+    $SIG{TERM} = \&handle_sigterm;
     $SIG{INT}  = 'DEFAULT';
     $SIG{HUP}  = 'DEFAULT';
     $SIG{CHLD} = 'DEFAULT';
@@ -213,6 +282,7 @@ sub runalltests {
     my $vmloaded            = 0;
     my $snapshots_supported = query_isotovideo('backend_can_handle', {function => 'snapshots'});
     bmwqemu::diag "Snapshots are " . ($snapshots_supported ? '' : 'not ') . "supported";
+    my $serial_file_pos = 0;
 
     write_test_order();
 
@@ -232,7 +302,7 @@ sub runalltests {
             $vmloaded = 1;
         }
         if ($vmloaded) {
-            my $name = ref($t);
+            my $name = $t->{name};
             bmwqemu::modstart "starting $name $t->{script}";
             $t->start();
 
@@ -241,7 +311,10 @@ sub runalltests {
                 make_snapshot($t->{fullname});
             }
 
-            eval { $t->runtest; };
+            eval {
+                $t->runtest;
+                $serial_file_pos = $t->search_for_expected_serial_failures($serial_file_pos);
+            };
             $t->save_test_result();
 
             if ($@) {

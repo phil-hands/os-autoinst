@@ -21,12 +21,19 @@ use warnings;
 use Carp;
 use base 'Exporter';
 use Mojo::File 'path';
+use bmwqemu 'diag';
+use POSIX ':sys_wait_h';
+use Symbol 'gensym';
+use IPC::Open3;
+use IO::Select;
 
 our @EXPORT_OK = qw(
   dd_gen_params
   find_bin
   gen_params
   qv
+  quote
+  runcmd
 );
 
 # An helper to lookup into a folder and find an executable file between given candidates
@@ -43,19 +50,22 @@ sub find_bin {
 ## no critic
 # An helper to full a parameter list, typically used to build option arguments for executing external programs.
 # mimics perl's push, this why it's a prototype: first argument is the array, second is the argument option and the third is the parameter.
-# the (optional) fourth argument is the prefix argument for the array, if not specified '-' (dash) is assumed by default
+# the (optional) hash argument which can include the prefix argument for the array, if not specified '-' (dash) is assumed by default
+# and if parameter should not be quoted, for that one can use no_quotes. NOTE: this is applicable for string parameters only.
 # if the parameter is equal to "", the value is not pushed to the array.
-sub gen_params(\@$$;$) {
-    my ($array, $argument, $parameter, $prefix) = @_;
+# For example: gen_params \@params, 'device', 'scsi', prefix => '--', no_quotes => 1;
+sub gen_params(\@$$;%) {
+    my ($array, $argument, $parameter, %args) = @_;
 
     return unless ($parameter);
-    $prefix = "-" unless $prefix;
+    $args{prefix} = "-" unless $args{prefix};
 
     if (ref($parameter) eq "") {
-        push(@$array, "${prefix}${argument}", $parameter);
+        $parameter = quote($parameter) if $parameter =~ /\s+/ && !$args{no_quotes};
+        push(@$array, $args{prefix} . "${argument}", $parameter);
     }
     elsif (ref($parameter) eq "ARRAY") {
-        push(@$array, "${prefix}${argument}", join(',', @$parameter));
+        push(@$array, $args{prefix} . "${argument}", join(',', @$parameter));
     }
 
 }
@@ -63,7 +73,7 @@ sub gen_params(\@$$;$) {
 # doubledash shortcut version. Same can be achieved with gen_params.
 sub dd_gen_params(\@$$) {
     my ($array, $argument, $parameter) = @_;
-    gen_params(@{$array}, $argument, $parameter, "--");
+    gen_params(@{$array}, $argument, $parameter, prefix => "--");
 }
 
 # It merely splits a string into pieces interpolating variables inside it.
@@ -71,6 +81,53 @@ sub dd_gen_params(\@$$) {
 #       gen_params @params, 'drive', [qv "file=$basedir/l$i cache=unsafe if=none id=hd$i format=$vars->{HDDFORMAT}"]
 sub qv($) {
     split /\s+|\h+|\r+/, $_[0];
+}
+
+# Add single quote mark to string
+# Mainly use in the case of multiple kernel parameters to be passed to the -append option
+# and they need to be quoted using single or double quotes
+sub quote {
+    "\'" . $_[0] . "\'";
+}
+
+# Open a process to run external program and check its return status
+sub runcmd {
+    diag "running " . join(' ', @_);
+    my ($pid, $status);
+
+    local $SIG{CHLD} = sub {
+        local ($!, $?);
+        while ((my $child = waitpid(-1, WNOHANG)) > 0) {
+            diag "runcmd pid $pid returned $child";
+            $status = $?;
+        }
+    };
+
+    my ($wtr, $rdr, $err);
+    $err = gensym;
+    $pid = open3($wtr, $rdr, $err, @_);
+    die "couldn't open: $!" unless defined $pid;
+    close($wtr) or die "couldn't close fh: $!";
+
+    my $s = IO::Select->new();
+    $s->add($rdr, $err);
+    while (my @ready = $s->can_read()) {
+        for my $fh (@ready) {
+            if (sysread($fh, my $buf, 4096)) {
+                diag $buf if ($fh == $rdr);
+                diag $buf if ($fh == $err);
+            }
+            else {
+                $s->remove($fh);
+            }
+        }
+    }
+    close($rdr) or die "couldn't close fh: $!";
+    close($err) or die "couldn't close fh: $!";
+
+    my $exit_code = $status >> 8;
+    die "runcmd failed with exit code $exit_code" unless ($exit_code == 0);
+    return $exit_code;
 }
 ## use critic
 

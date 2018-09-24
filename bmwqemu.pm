@@ -21,17 +21,17 @@ use Time::HiRes qw(sleep gettimeofday);
 use IO::Socket;
 use Fcntl ':flock';
 
-use Thread::Queue;
 use POSIX;
-use Term::ANSIColor;
 use Carp;
 use JSON;
 use File::Path 'remove_tree';
 use Data::Dumper;
-
+use Mojo::Log;
+use File::Spec::Functions;
 use base 'Exporter';
 use Exporter;
-
+use POSIX 'strftime';
+use Time::HiRes 'gettimeofday';
 our $VERSION;
 our @EXPORT    = qw(fileContent save_vars);
 our @EXPORT_OK = qw(diag);
@@ -53,14 +53,17 @@ our $screenshotpath = "qemuscreenshot";
 
 # global vars
 
-our $logfd;
+our $logger;
 
-our $istty;
 our $direct_output;
 
 # Known locations of OVMF (UEFI) firmware: first is openSUSE, second is
-# the kraxel.org nightly packages, third is Fedora's edk2-ovmf package.
-our @ovmf_locations = ('/usr/share/qemu/ovmf-x86_64-ms.bin', '/usr/share/edk2.git/ovmf-x64/OVMF_CODE-pure-efi.fd', '/usr/share/edk2/ovmf/OVMF_CODE.fd');
+# the kraxel.org nightly packages, third is Fedora's edk2-ovmf package,
+# fourth is Debian's ovmf package.
+our @ovmf_locations = (
+    '/usr/share/qemu/ovmf-x86_64-ms.bin', '/usr/share/edk2.git/ovmf-x64/OVMF_CODE-pure-efi.fd',
+    '/usr/share/edk2/ovmf/OVMF_CODE.fd',  '/usr/share/OVMF/OVMF_CODE.fd'
+);
 
 our %vars;
 
@@ -113,15 +116,20 @@ sub init {
     mkdir join('/', result_dir, 'ulogs');
 
     if ($direct_output) {
-        open($logfd, '>&STDERR');
+        $logger = Mojo::Log->new(level => 'debug');
     }
     else {
-        open($logfd, ">", result_dir . "/autoinst-log.txt");
+        $logger = Mojo::Log->new(level => 'debug', path => catfile(result_dir, 'autoinst-log.txt'));
     }
-    # set unbuffered so that send_key lines from main thread will be written
-    my $oldfh = select($logfd);
-    $| = 1;
-    select($oldfh);
+
+    $logger->format(
+        sub {
+            my ($time, $level, @lines) = @_;
+            # Unfortunately $time doesn't have the precision we want. So we need to use Time::HiRes
+            $time = gettimeofday;
+            return sprintf(strftime("[%FT%T.%%04d %Z] [$level] ", localtime($time)), 1000 * ($time - int($time))) . join("\n", @lines, '');
+
+        });
 
     die "CASEDIR variable not set in vars.json, unknown test case directory" if !$vars{CASEDIR};
 
@@ -177,30 +185,16 @@ sub set_ocr_rect {
 
 # util and helper functions
 
-sub get_timestamp {
-    my $t = gettimeofday;
-    return sprintf "%s.%04d ", (POSIX::strftime "%H:%M:%S", gmtime($t)), 10000 * ($t - int($t));
-}
-
-sub print_possibly_colored {
-    my ($text, $color) = @_;
-
-    if (($direct_output && !$istty) || !$direct_output) {
-        $logfd && print $logfd get_timestamp() . "$$ $text\n";
-    }
-    if ($istty || !$logfd) {
-        if ($color) {
-            print STDERR colored(get_timestamp() . "$$ " . $text, $color) . "\n";
-        }
-        else {
-            print STDERR get_timestamp() . "$$ $text\n";
-        }
-    }
-    return;
+sub log_format_callback {
+    my ($time, $level, @lines) = @_;
+    # Unfortunately $time doesn't have the precision we want. So we need to use Time::HiRes
+    $time = gettimeofday;
+    return sprintf(strftime("[%FT%T.%%04d %Z] [$level] ", localtime($time)), 1000 * ($time - int($time))) . join("\n", @lines, '');
 }
 
 sub diag {
-    print_possibly_colored "@_";
+    $logger = Mojo::Log->new(level => 'debug', format => \&log_format_callback) unless $logger;
+    $logger->debug("@_");
     return;
 }
 
@@ -208,7 +202,8 @@ sub fctres {
     my ($text, $fname) = @_;
 
     $fname //= (caller(1))[3];
-    print_possibly_colored ">>> $fname: $text", 'green';
+    $logger = Mojo::Log->new(level => 'debug', format => \&log_format_callback) unless $logger;
+    $logger->debug(">>> $fname: $text");
     return;
 }
 
@@ -216,7 +211,8 @@ sub fctinfo {
     my ($text, $fname) = @_;
 
     $fname //= (caller(1))[3];
-    print_possibly_colored "::: $fname: $text", 'yellow';
+    $logger = Mojo::Log->new(level => 'debug', format => \&log_format_callback) unless $logger;
+    $logger->info("::: $fname: $text");
     return;
 }
 
@@ -224,13 +220,14 @@ sub fctwarn {
     my ($text, $fname) = @_;
 
     $fname //= (caller(1))[3];
-    print_possibly_colored "!!! $fname: $text", 'red';
+    $logger = Mojo::Log->new(level => 'debug', format => \&log_format_callback) unless $logger;
+    $logger->warn("!!! $fname: $text");
     return;
 }
 
 sub modstart {
-    my $text = sprintf "||| %s at %s", join(' ', @_), POSIX::strftime("%F %T", gmtime);
-    print_possibly_colored $text, 'bold';
+    $logger = Mojo::Log->new(level => 'debug', format => \&log_format_callback) unless $logger;
+    $logger->debug("||| @{[join(' ', @_)]}");
     return;
 }
 
@@ -248,7 +245,7 @@ sub update_line_number {
         my ($package, $filename, $line, $subroutine, $hasargs, $wantarray, $evaltext, $is_require, $hints, $bitmask, $hinthash) = caller($i);
         last unless $filename;
         next unless $filename =~ m/$ending$/;
-        print get_timestamp() . "Debug: $filename:$line called $subroutine\n";
+        $logger->debug("$filename:$line called $subroutine");
         last;
     }
     return;
@@ -270,8 +267,8 @@ sub log_call {
         push @result, join("=", $key, pp($value));
     }
     my $params = join(", ", @result);
-
-    print_possibly_colored '<<< ' . $fname . "($params)", 'blue';
+    $logger = Mojo::Log->new(level => 'debug', format => \&log_format_callback) unless $logger;
+    $logger->debug('<<< ' . $fname . "($params)");
     return;
 }
 
@@ -292,10 +289,6 @@ sub fileContent {
 sub stop_vm {
     return unless $backend;
     my $ret = $backend->stop();
-    if (!$direct_output && $logfd) {
-        close $logfd;
-        $logfd = undef;
-    }
     return $ret;
 }
 

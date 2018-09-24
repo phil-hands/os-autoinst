@@ -37,7 +37,8 @@ sub do_start_vm {
     my ($self) = @_;
 
     my $vars = \%bmwqemu::vars;
-    $vars->{NUMDISKS} ||= 1;
+    my $n = $vars->{NUMDISKS} || 1;
+    $vars->{NUMDISKS} ||= defined($vars->{RAIDLEVEL}) ? 4 : $n;
 
     # truncate the serial file
     open(my $sf, '>', $self->{serialfile});
@@ -53,8 +54,6 @@ sub do_start_vm {
 
     $ssh->backend($self);
 
-    # remove backend.crashed
-    $self->unlink_crash_file;
     bmwqemu::save_vars();    # update variables
     return {};
 }

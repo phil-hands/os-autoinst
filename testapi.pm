@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2017 SUSE LLC
+# Copyright © 2012-2018 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -21,7 +21,8 @@ use Carp;
 use Exporter;
 use 5.018;
 use warnings;
-use File::Basename 'basename';
+use File::Basename qw(basename dirname);
+use File::Path 'make_path';
 use Time::HiRes qw(sleep gettimeofday tv_interval);
 use autotest 'query_isotovideo';
 use Mojo::DOM;
@@ -34,6 +35,7 @@ use MIME::Base64 'decode_base64';
 use Scalar::Util 'looks_like_number';
 
 require bmwqemu;
+use constant OPENQA_LIBPATH => '/usr/share/openqa/lib';
 
 our @EXPORT = qw($realname $username $password $serialdev %cmd %vars
 
@@ -53,7 +55,7 @@ our @EXPORT = qw($realname $username $password $serialdev %cmd %vars
 
   select_console console reset_consoles
 
-  upload_asset data_url assert_shutdown parse_junit_log upload_logs
+  upload_asset data_url assert_shutdown parse_junit_log parse_extra_log upload_logs
 
   wait_idle wait_screen_change assert_screen_change wait_still_screen wait_serial
   record_soft_failure record_info
@@ -62,6 +64,8 @@ our @EXPORT = qw($realname $username $password $serialdev %cmd %vars
   save_memory_dump save_storage_drives freeze_vm resume_vm
 
   diag hashed_string
+
+  save_tmp_file get_test_data
 );
 our @EXPORT_OK = qw(is_serial_terminal);
 
@@ -330,7 +334,7 @@ possibly more than once per second which is default. Select this to check a
 screen which can change in a range faster than 1-2 seconds not to miss the
 screen to check for.
 
-Returns matched needle or throws C<NeedleFailed> exception if $timeout timeout
+Returns matched needle or throws C<FailedNeedle> exception if $timeout timeout
 is hit. Default timeout is 30s.
 
 =cut
@@ -376,7 +380,9 @@ sub check_screen {
 
   match_has_tag($tag);
 
-Returns true if last matched needle has C<$tag> else return C<undef>.
+Returns true (1) if last matched needle has C<$tag>, false (0) if last
+matched needle does not have C<$tag>, and C<undef> if no needle has yet
+been matched at the time of the call.
 
 =cut
 
@@ -398,7 +404,7 @@ JSON file. If C<$dclick> is set, do double click instead.  C<$mustmatch> can
 be string or C<ARRAYREF> of strings (C<['tag1', 'tag2']>).  C<$button> is by
 default C<'left'>. C<'left'> and C<'right'> is supported.
 
-Throws C<NeedleFailed> exception if C<$timeout> timeout is hit. Default timeout is 30s.
+Throws C<FailedNeedle> exception if C<$timeout> timeout is hit. Default timeout is 30s.
 
 =cut
 
@@ -455,9 +461,11 @@ sub assert_and_dclick {
 
   wait_screen_change(CODEREF [,$timeout [, similarity_level => 50]]);
 
-Wrapper around code that is supposed to change the screen.
-This is the opposite to C<wait_still_screen>. Make sure to put the commands to change the screen
-within the block to avoid races between the action and the screen change.
+Wrapper around code that is supposed to change the screen. This is the
+opposite to C<wait_still_screen>. Make sure to put the commands to change the
+screen within the block to avoid races between the action and the screen
+change. C<wait_screen_change> waits for a screen change after C<CODEREF> was
+executed.
 
 Example:
 
@@ -486,7 +494,7 @@ sub wait_screen_change(&@) {
     $timeout ||= 10;
     $args{similarity_level} //= 50;
 
-    bmwqemu::log_call(timeout => $timeout);
+    bmwqemu::log_call(timeout => $timeout, %args);
 
     # get the initial screen
     query_isotovideo('backend_set_reference_screenshot');
@@ -617,7 +625,7 @@ Set test variable C<$variable> to value C<$value>.
 
 Specify a true value for the C<reload_needles> flag to trigger a reloading
 of needles in the backend and call the cleanup handler with the new variables
-to make sure that possibly unselected needles are now taken into account
+to make sure that possibly deselected needles are now taken into account
 (useful if you change scenarios during the test run)
 
 =cut
@@ -897,56 +905,82 @@ sub script_sudo {
 
 =head2 script_output
 
-  script_output($script [, $wait])
+  script_output($script [, $wait, type_command => 1, proceed_on_failure => 1])
 
-fetches the script through HTTP into the SUT and execs it with C<bash -xe> and directs
-C<stdout> (I<not> C<stderr>!) to the serial console and returns the output I<if> the script
-exists with 0. Otherwise the test is set to failed.
+Executing script inside SUT with C<bash -eox> (in case of serial console with C<bash -eo>)
+and directs C<stdout> (I<not> C<stderr>!) to the serial console and returns
+the output I<if> the script exits with 0. Otherwise the test is set to failed.
 
-The default timeout for the script is 30 seconds. If you need more, pass a second parameter
+The script content is based on the variable content of C<current_test_script>
+and is typed or fetched through HTTP depending on various parameters. Typing
+can be forced by passing C<type_command => 1> for example when the SUT does
+not provide a usable network connection.
+
+C<proceed_on_failure> - allows to proceed with validation when C<$script> is
+failing (return non-zero exit code)
+
+The default timeout for the script is based on the default in C<wait_serial>
+and can be tweaked by setting the C<$wait> positional parameter.
 
 =cut
 
-sub script_output($;$) {
-    my ($current_test_script, $wait) = @_;
-    my $suffix = hashed_string("SO$current_test_script");
+sub script_output {
+    return $distri->script_output(@_);
+}
 
-    if (is_serial_terminal) {
-        my $cat = "cat - > /tmp/script$suffix.sh; echo $suffix-\$?-";
-        type_string($cat . "\n");
-        wait_serial("$cat", undef, 0, no_regex => 1);
-        type_string($current_test_script);
-        type_string("\n", terminate_with => 'EOT');
-        wait_serial("$suffix-0-");
+
+=head2 save_tmp_file
+
+  save_tmp_file($relpath, $content)
+
+Saves content to the file in the worker pool directory using hash of the path,
+including file, so it can be fetched via http later on using
+ C< <autoinst_url>/files/#path_to_the_file> > url.
+Can be used to modify files for specific test needs, e.g. autoinst profiles.
+Dies if cannot open file for writing.
+
+Example:
+  save_tmp_file('autoyast/autoinst.xml', '<profile>Test</profile>')
+Then the file can be fetched using url:
+C< <autoinst_url>/files/autoyast/autoinst.xml> >
+
+=cut
+
+sub save_tmp_file {
+    my ($relpath, $content) = @_;
+    my $path = hashed_string($relpath);
+
+    bmwqemu::log_call(path => $relpath);
+    open my $fh, ">", $path;
+    print $fh $content;
+    close $fh;
+}
+
+=head2 get_test_data
+
+  get_test_data($relpath)
+
+Returns content of the file located in data directory. This method can be used
+if one needs to modify files content before accessing it in SUT.
+
+Example:
+  get_test_data('autoyast/autoinst.xml')
+This will return content of the file located in data/autoyast/autoinst.xml
+
+=cut
+
+sub get_test_data {
+    my ($path) = @_;
+    $path = get_var('CASEDIR') . '/data/' . $path;
+    bmwqemu::log_call(path => $path);
+    unless (-e $path) {
+        bmwqemu::diag("File doesn't exist: $path");
+        return;
     }
-    else {
-        open my $fh, ">", 'current_script' or croak("Could not open file. $!");
-        print $fh $current_test_script;
-        close $fh;
-        assert_script_run "curl -f -v " . autoinst_url("/current_script") . " > /tmp/script$suffix.sh";
-        script_run "clear";
-    }
-
-    my $run_script = "/tmp/script$suffix.sh ; echo SCRIPT_FINISHED$suffix-\$?-";
-    if (is_serial_terminal) {
-        type_string("/bin/bash -oe pipefail $run_script\n");
-        wait_serial($run_script, undef, 0, no_regex => 1);
-    }
-    else {
-        type_string "(/bin/bash -eox pipefail $run_script)| tee /dev/$serialdev\n";
-    }
-    my $output = wait_serial("SCRIPT_FINISHED$suffix-\\d+-", $wait, 0, record_output => 1)
-      || croak "script timeout";
-
-    croak "script failed" if $output !~ "SCRIPT_FINISHED$suffix-0-";
-
-    # strip the internal exit catcher
-    $output =~ s,SCRIPT_FINISHED$suffix-0-,,;
-
-    # trim whitespaces
-    $output =~ s/^\s+|\s+$//g;
-
-    return $output;
+    open my $fh, "<", $path;
+    my $content = do { local $/; <$fh> };
+    close $fh;
+    return $content;
 }
 
 =head2 validate_script_output
@@ -1087,7 +1121,7 @@ Send specific key until needle with C<$tag> is not matched or C<$counter> is 0.
 C<$tag> can be string or C<ARRAYREF> (C<['tag1', 'tag2']>)
 Default counter is 20 steps, default timeout is 1s
 
-Throws C<NeedleFailed> exception if needle is not matched until C<$counter> is 0.
+Throws C<FailedNeedle> exception if needle is not matched until C<$counter> is 0.
 
 =cut
 
@@ -1143,9 +1177,9 @@ sub type_string {
         return;
     }
 
-    my $max_interval = $args{max_interval}       // 250;
+    my $max_interval = $args{max_interval} // 250;
     my $wait         = $args{wait_screen_change} // 0;
-    my $wait_still   = $args{wait_still_screen}  // 0;
+    my $wait_still   = $args{wait_still_screen} // 0;
     bmwqemu::log_call(string => $log, max_interval => $max_interval, wait_screen_changes => $wait, wait_still_screen => $wait_still);
     if ($wait) {
         # split string into an array of pieces of specified size
@@ -1330,7 +1364,7 @@ Select the named console for further C<testapi> interaction (send_text,
 send_key, wait_screen_change, ...)
 
 If this the first time, a test selects this console, the distribution
-will get a call into activate_console('root-console', $console_obj) to
+will get a call into activate_console('root-console', $console_obj, @args) to
 make sure to actually log in root. For the backend it's just a C<tty>
 object (in this example) - so it will ensure the console is active,
 but to setup the root shell on this console, the distribution needs
@@ -1356,7 +1390,7 @@ sub select_console {
         if ($autotest::last_milestone) {
             push(@{$autotest::last_milestone->{activated_consoles}}, $testapi_console);
         }
-        $testapi::distri->activate_console($testapi_console);
+        $testapi::distri->activate_console($testapi_console, @args);
     }
     $testapi::distri->console_selected($testapi_console, @args);
 
@@ -1539,14 +1573,12 @@ sub eject_cd {
 
 =head2 save_memory_dump
 
-  save_memory_dump(filename => undef, migration_speed => "4096m");
+  save_memory_dump(filename => undef);
 
 Saves the SUT memory state using C<$filename> as base for the memory dump
 filename,  the default will be the current test's name.
 
-The memory dump can be created at any point, but it's recommended to use it
-within a post fail hook. Different filenames should be provided if the dump is
-being used within the test itself.
+This method must be called within a post_fail_hook.
 
 I<Currently only qemu backend is supported.>
 
@@ -1554,10 +1586,9 @@ I<Currently only qemu backend is supported.>
 
 sub save_memory_dump {
     my %nargs = @_;
-    $nargs{filename} ||= ref($autotest::current_test);
+    $nargs{filename} ||= $autotest::current_test->{name};
 
     bmwqemu::log_call(%nargs);
-    bmwqemu::diag "If save_memory_dump is called multiple times with the same '\$filename', it will be rewritten." unless ((caller(1))[3]) =~ /post_fail_hook/;
     bmwqemu::diag("Trying to save machine state");
 
     query_isotovideo('backend_save_memory_dump', \%nargs);
@@ -1577,8 +1608,8 @@ I<Currently only qemu backend is supported.>
 =cut
 
 sub save_storage_drives {
-    my $filename ||= ref($autotest::current_test);
-    die "Method should be called within a post_fail_hook" unless ((caller(1))[3]) =~ /post_fail_hook/;
+    my $filename ||= $autotest::current_test->{name};
+    die "save_storage_drives should be called within a post_fail_hook" unless ((caller(1))[3]) =~ /post_fail_hook/;
 
     bmwqemu::log_call();
     bmwqemu::diag("Trying to save machine drives");
@@ -1643,83 +1674,47 @@ file is then parsed as jUnit format and extra test results are created from it.
 
 =cut
 
-sub parse_junit_log {
-    my ($file) = @_;
+# XXX: To keep until tests are adapted
+sub parse_junit_log { return parse_extra_log('JUnit', shift) }
+
+=head2 parse_extra_log
+
+=for stopwords extra_log
+
+  parse_extra_log( Format => "report.xml" );
+
+Upload log file from SUT (calls upload_logs internally). The uploaded
+file is then parsed as the format supplied, that can be understood by OpenQA::Parser
+ and extra test results are created from it.
+
+ Formats currently supported are: JUnit, XUnit, LTP
+
+=cut
+
+sub parse_extra_log {
+    my ($format, $file) = @_;
 
     $file = upload_logs($file);
-
-    open my $fd, "<", "ulogs/$file";
-    my $xml = join("", <$fd>);
-    close $fd;
-
-    my $dom = Mojo::DOM->new($xml);
-
     my @tests;
 
-    for my $ts ($dom->find('testsuite')->each) {
-        my $ts_category = $ts->{package};
-        $ts_category =~ s/[^A-Za-z0-9._-]/_/g;    # the name is used as part of url so we must strip special characters
-        my $ts_name = $ts_category;
-        $ts_category =~ s/\..*$//;
-        $ts_name =~ s/^[^.]*\.//;
-        $ts_name =~ s/\./_/;
-        if ($ts->{id} =~ /^[0-9]+$/) {
-            # make sure that the name is unique
-            # prepend numeric $ts->{id}, start counting from 1
-            $ts_name = ($ts->{id} + 1) . '_' . $ts_name;
-        }
+    {
+        local $@;
+        # We need to touch @INC as specific supported format are split
+        # in different classes and dynamically loaded by OpenQA::Parser
+        local @INC = ($ENV{OPENQA_LIBPATH} // OPENQA_LIBPATH, @INC);
+        eval {
+            require OpenQA::Parser;
+            OpenQA::Parser->import('parser');
+            my $parser = parser($format => "ulogs/$file");
+            $parser->write_output(bmwqemu::result_dir());
+            $parser->write_test_result(bmwqemu::result_dir());
 
-        push @tests,
-          {
-            flags    => {},
-            category => $ts_category,
-            name     => $ts_name,
-            script   => $autotest::current_test->{script},
-          };
-
-        my $ts_result = 'ok';
-        $ts_result = 'fail' if $ts->{failures} || $ts->{errors};
-
-        my $result = {
-            result  => $ts_result,
-            details => [],
-            dents   => 0,
+            $parser->tests->each(
+                sub {
+                    push(@tests, $_->to_openqa);
+                });
         };
-
-        my $num = 1;
-        for my $tc ($ts, $ts->children('testcase')->each) {
-
-            # create extra entry for whole testsuite  if there is any system-out or system-err outside of particular testcase
-            next if ($tc->tag eq 'testsuite' && $tc->children('system-out, system-err')->size == 0);
-
-            my $tc_result = $ts_result;    # use overall testsuite result as fallback
-            if (defined $tc->{status}) {
-                $tc_result = $tc->{status};
-                $tc_result =~ s/^success$/ok/;
-                $tc_result =~ s/^skipped$/missing/;
-                $tc_result =~ s/^error$/unknown/;    # error in the testsuite itself
-                $tc_result =~ s/^failure$/fail/;     # test failed
-            }
-
-            my $details = {result => $tc_result};
-
-            my $text_fn = "$ts_category-$ts_name-$num.txt";
-            open my $fd, ">", bmwqemu::result_dir() . "/$text_fn";
-            print $fd "# $tc->{name}\n";
-            for my $out ($tc->children('system-out, system-err, failure')->each) {
-                print $fd "# " . $out->tag . ": \n\n";
-                print $fd $out->text . "\n";
-            }
-            close $fd;
-            $details->{text}  = $text_fn;
-            $details->{title} = $tc->{name};
-
-            push @{$result->{details}}, $details;
-            $num++;
-        }
-
-        my $fn = bmwqemu::result_dir() . "/result-$ts_name.json";
-        bmwqemu::save_json_file($result, $fn);
+        croak $@ if $@;
     }
 
     return $autotest::current_test->register_extra_test_results(\@tests);
@@ -1773,6 +1768,14 @@ sub diag {
     return bmwqemu::diag(@_);
 }
 
+=head2 host_ip
+    Return VM's host IP
+    in a kvm instance you reach the VM's host under 10.0.2.2
+=cut
+sub host_ip {
+    return check_var('BACKEND', 'qemu') ? '10.0.2.2' : get_required_var('WORKER_HOSTNAME');
+}
+
 =head2 autoinst_url
 
   autoinst_url([$path, $query]);
@@ -1794,11 +1797,7 @@ sub autoinst_url {
     my ($path, $query) = @_;
     $path  //= '';
     $query //= {};
-
-    # in a kvm instance you reach the VM's host under 10.0.2.2
-    my $qemuhost = '10.0.2.2';
-    my $hostname = get_var('WORKER_HOSTNAME') || $qemuhost;
-
+    my $hostname = host_ip();
     # QEMUPORT is historical for the base port of the worker instance
     my $workerport = get_var("QEMUPORT") + 1;
 
@@ -1855,9 +1854,13 @@ sub upload_logs {
     my $failok  = $args{failok} || 0;
     my $timeout = $args{timeout} || 90;
 
-    bmwqemu::log_call(file => $file, %args);
+    if (get_var('OFFLINE_SUT')) {
+        record_info('upload skipped', "Skipped uploading log file '$file' as we are offline");
+        return;
+    }
+    bmwqemu::log_call(file => $file, failok => $failok, timeout => $timeout, %args);
     my $basename = basename($file);
-    my $upname   = ($args{log_name} || ref($autotest::current_test)) . '-' . $basename;
+    my $upname   = ($args{log_name} || $autotest::current_test->{name}) . '-' . $basename;
     my $cmd      = "curl --form upload=\@$file --form upname=$upname ";
     $cmd .= autoinst_url("/uploadlog/$basename");
     if ($failok) {
@@ -1899,6 +1902,10 @@ C<$nocheck> parameter:
 sub upload_asset {
     my ($file, $public, $nocheck) = @_;
 
+    if (get_var('OFFLINE_SUT')) {
+        record_info('upload skipped', "Skipped uploading asset '$file' as we are offline");
+        return;
+    }
     bmwqemu::log_call(file => $file, public => $public, nocheck => $nocheck);
     my $cmd = "curl --form upload=\@$file ";
     $cmd .= "--form target=assets_public " if $public;
