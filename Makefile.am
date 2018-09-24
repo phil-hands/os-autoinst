@@ -217,7 +217,7 @@ check-doc: check-doc-testapi
 check-doc-testapi:
 	command -v podspell >/dev/null || (echo "Missing podspell"; exit 2)
 	command -v spell >/dev/null || (echo "Missing spell"; exit 2)
-	[ -z "$$(podspell testapi.pm | spell)" ]
+	[ -z "$$(podspell testapi.pm | spell | sed -e s/{VM,kvm,deselected}// )" ]
 
 clean-local:
 	@if test -e ppmclibs/Makefile; then $(MAKE) -C ppmclibs distclean; fi
