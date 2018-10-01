@@ -2,6 +2,7 @@ os-autoinst (4.5.1527308405.8b586d5-2) UNRELEASED; urgency=medium
 
   * d/copyright: Use https protocol in Format field
   * d/changelog: Remove trailing whitespaces
+  * d/control: Remove trailing whitespaces
 
  -- Ondřej Nový <onovy@debian.org>  Mon, 01 Oct 2018 09:34:27 +0200
 
