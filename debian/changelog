@@ -1,3 +1,10 @@
+os-autoinst (4.5.1527308405.8b586d5-2) UNRELEASED; urgency=medium
+
+  * debian/control
+    - add Build-Depends-Indep: wget for test
+
+ -- Hideki Yamane <henrich@debian.org>  Tue, 02 Oct 2018 21:16:26 +0900
+
 os-autoinst (4.5.1527308405.8b586d5-1) unstable; urgency=medium
 
   * New upstream release
