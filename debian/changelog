@@ -1,3 +1,15 @@
+os-autoinst (4.5.1527308405.8b586d5-3) UNRELEASED; urgency=medium
+
+  * debian/control
+    - set Standards-Version: 4.3.0
+    - use dh12, set "Build-Depends: debhelper (>= 12), debhelper-compat (= 12)"
+  * debian/compat
+    - drop it
+  * debian/watch
+    - update to version 4
+
+ -- Hideki Yamane <henrich@debian.org>  Thu, 03 Jan 2019 11:56:59 +0900
+
 os-autoinst (4.5.1527308405.8b586d5-2) unstable; urgency=medium
 
   * debian/control
