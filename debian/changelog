@@ -5,6 +5,7 @@ os-autoinst (4.5.1527308405.8b586d5-3) unstable; urgency=medium
     - use dh12, set "Build-Depends: debhelper (>= 12), debhelper-compat (= 12)"
     - replace from qemu-kvm (oldlibs) to qemu-system-x86 and just target
       x86 systems for now
+    - set "Rules-Requires-Root: no" and "Build-Depends: dpkg-dev (>= 1.19.0)"
   * debian/compat
     - drop it
   * debian/watch
