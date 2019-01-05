@@ -13,6 +13,11 @@ os-autoinst (4.5.1527308405.8b586d5-3) unstable; urgency=medium
   * debian/rules
     - adjust path in override_dh_fixperms with installation to /usr/libexec
 
+  [ Ondřej Nový ]
+  * d/copyright: Use https protocol in Format field
+  * d/changelog: Remove trailing whitespaces
+  * d/control: Remove trailing whitespaces
+
  -- Hideki Yamane <henrich@debian.org>  Sat, 05 Jan 2019 17:13:53 +0900
 
 os-autoinst (4.5.1527308405.8b586d5-2) unstable; urgency=medium
@@ -53,7 +58,7 @@ os-autoinst (4.4.1508936943.39adc5eb-2) unstable; urgency=medium
 
 os-autoinst (4.4.1508936943.39adc5eb-1) unstable; urgency=medium
 
-  * New upstream release 
+  * New upstream release
   * debian/patches
     0003-avoid-clean-.orig-file.patch: drop, merged upstream
   * debian/control
@@ -64,7 +69,7 @@ os-autoinst (4.4.1508936943.39adc5eb-1) unstable; urgency=medium
 os-autoinst (4.3+git20171005-2) unstable; urgency=medium
 
   * debian/control
-    - fix tesseract dependency to use tesseract-all 
+    - fix tesseract dependency to use tesseract-all
     - adjust Build-Depends: qemu-system, not qemu
 
  -- Hideki Yamane <henrich@debian.org>  Fri, 27 Oct 2017 05:30:22 +0900
@@ -86,7 +91,7 @@ os-autoinst (4.3+git20171005-1) unstable; urgency=medium
 os-autoinst (4.3+git20160919-3) unstable; urgency=medium
 
   * debian/control
-    - set libtest-compile-perl (>= 1.1.0) from fedora spec file. 
+    - set libtest-compile-perl (>= 1.1.0) from fedora spec file.
     - drop unnecessary Build-Depends
     - add libnet-ssh2-perl and libexception-class-perl for Depends
 
@@ -96,9 +101,9 @@ os-autoinst (4.3+git20160919-1) unstable; urgency=medium
 
   * taken from git repo
   * debian/control
-    - fix Vcs-Browser 
+    - fix Vcs-Browser
     - change "Depends: qemu-kvm | qemu" to satisfy dependency in some arch.
-    - add Build-Depends: libdevel-cover-perl,libtest-output-perl, 
+    - add Build-Depends: libdevel-cover-perl,libtest-output-perl,
       libtest-pod-perl, libtry-tiny-perl, libpod-coverage-perl,
       libtest-mockmodule-perl and libtest-fatal-perl to enable tests
     - set Debhelper (>= 10)

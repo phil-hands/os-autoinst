@@ -10,7 +10,7 @@ Build-Depends: debhelper (>= 12), debhelper-compat (= 12), pkg-config, perltidy,
                tesseract-ocr,
                libfftw3-dev,
                libsndfile1-dev,
-# In Debian, we should NOT get modules from cpan...               
+# In Debian, we should NOT get modules from cpan...
                libmodule-cpanfile-perl,
 # Build-Depends doesn't specify version
                libmojolicious-perl,
@@ -65,7 +65,7 @@ Depends: ${shlibs:Depends}, ${misc:Depends},
          optipng, git, tesseract-ocr-all,
          python,
 # specify version
-               libmojolicious-perl (>= 5.60), 
+               libmojolicious-perl (>= 5.60),
 # same as B-D
                libcarp-always-perl,
                libdata-dump-perl,
@@ -92,7 +92,7 @@ Depends: ${shlibs:Depends}, ${misc:Depends},
                libnet-snmp-perl,
                libjson-xs-perl,
 Enhances: openqa
-Recommends: x11-xkb-utils, 
+Recommends: x11-xkb-utils,
 # Upstream recommends: /usr/bin/Xvnc
             tigervnc-standalone-server,
 # Upstream recommends: dumponlyconsole
