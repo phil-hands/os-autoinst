@@ -1,14 +1,18 @@
-os-autoinst (4.5.1527308405.8b586d5-3) UNRELEASED; urgency=medium
+os-autoinst (4.5.1527308405.8b586d5-3) unstable; urgency=medium
 
   * debian/control
     - set Standards-Version: 4.3.0
     - use dh12, set "Build-Depends: debhelper (>= 12), debhelper-compat (= 12)"
+    - replace from qemu-kvm (oldlibs) to qemu-system-x86 and just target
+      x86 systems for now
   * debian/compat
     - drop it
   * debian/watch
     - update to version 4
+  * debian/rules
+    - adjust path in override_dh_fixperms with installation to /usr/libexec
 
- -- Hideki Yamane <henrich@debian.org>  Thu, 03 Jan 2019 11:56:59 +0900
+ -- Hideki Yamane <henrich@debian.org>  Sat, 05 Jan 2019 17:13:53 +0900
 
 os-autoinst (4.5.1527308405.8b586d5-2) unstable; urgency=medium
 
