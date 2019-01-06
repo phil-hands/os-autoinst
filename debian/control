@@ -59,7 +59,7 @@ Vcs-Git: https://salsa.debian.org/debian/os-autoinst.git
 Vcs-Browser: https://salsa.debian.org/debian/os-autoinst
 
 Package: os-autoinst
-Architecture: any
+Architecture: i386 amd64
 Depends: ${shlibs:Depends}, ${misc:Depends},
          qemu-system-x86 (>= 2.0.0), qemu-utils,
          optipng, git, tesseract-ocr-all,
