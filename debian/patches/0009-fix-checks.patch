@@ -1,0 +1,490 @@
+Description: Please tidy check
+Apply tidy's recommendation so that code formatting issues don't break the
+build.
+Also avoid tidy to check what's in .pc since it will always find the old
+formatted files.
+Author: Frédéric Bonnard <frediz@debian.org>
+
+See also https://salsa.debian.org/debian/os-autoinst/merge_requests/1
+
+Bug-Debian: https://bugs.debian.org/943602
+
+---
+--- a/testapi.pm
++++ b/testapi.pm
+@@ -246,7 +246,7 @@
+             $failed_screens = [$final_mismatch];
+         }
+         for my $l (@$failed_screens) {
+-            my $img = tinycv::from_ppm(decode_base64($l->{image}));
++            my $img    = tinycv::from_ppm(decode_base64($l->{image}));
+             my $result = $check ? 'unk' : 'fail';
+             $result = 'unk' if ($l != $final_mismatch);
+             if ($rsp->{saveresult}) {
+@@ -711,7 +711,7 @@
+     state $last_seen = '';
+     if (defined $selected_console && $selected_console ne $last_seen) {
+         $last_seen = $selected_console;
+-        $ret = query_isotovideo('backend_is_serial_terminal', {});
++        $ret       = query_isotovideo('backend_is_serial_terminal', {});
+     }
+     return $ret->{yesorno};
+ }
+@@ -743,7 +743,7 @@
+     bmwqemu::log_call(%nargs);
+     $nargs{timeout} = bmwqemu::scale_timeout($nargs{timeout});
+ 
+-    my $ret = query_isotovideo('backend_wait_serial', \%nargs);
++    my $ret     = query_isotovideo('backend_wait_serial', \%nargs);
+     my $matched = $ret->{matched};
+ 
+     if ($expect_not_found) {
+@@ -998,7 +998,7 @@
+     $wait ||= 30;
+ 
+     my $output = script_output($script, $wait);
+-    my $res = 'ok';
++    my $res    = 'ok';
+ 
+     # set $_ so the callbacks can be simpler code
+     $_ = $output;
+@@ -1177,9 +1177,9 @@
+         return;
+     }
+ 
+-    my $max_interval = $args{max_interval} // 250;
++    my $max_interval = $args{max_interval}       // 250;
+     my $wait         = $args{wait_screen_change} // 0;
+-    my $wait_still   = $args{wait_still_screen} // 0;
++    my $wait_still   = $args{wait_still_screen}  // 0;
+     bmwqemu::log_call(string => $log, max_interval => $max_interval, wait_screen_changes => $wait, wait_still_screen => $wait_still);
+     if ($wait) {
+         # split string into an array of pieces of specified size
+@@ -1456,7 +1456,7 @@
+ =cut
+ 
+ sub start_audiocapture {
+-    my $fn = $autotest::current_test->capture_filename;
++    my $fn       = $autotest::current_test->capture_filename;
+     my $filename = join('/', bmwqemu::result_dir(), $fn);
+     bmwqemu::log_call(filename => $filename);
+     return query_isotovideo('backend_start_audiocapture', {filename => $filename});
+@@ -1465,7 +1465,7 @@
+ sub _check_or_assert_sound {
+     my ($mustmatch, $check) = @_;
+ 
+-    my $result = $autotest::current_test->stop_audiocapture();
++    my $result  = $autotest::current_test->stop_audiocapture();
+     my $wavfile = join('/', bmwqemu::result_dir(), $result->{audio});
+     system("snd2png $wavfile $result->{audio}.png");
+ 
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -177,7 +177,7 @@
+ 
+ .PHONY: check-doc-testapi
+ check-doc-testapi:
+-	[ -z "$$(podspell testapi.pm | spell | sed -e s/{VM,kvm,deselected}// )" ]
++	[ -z "$$(podspell testapi.pm | spell | sed -r 's/(VM|kvm|deselected)//g' )" ]
+ 
+ clean-local:
+ 	@if test -e ppmclibs/Makefile; then $(MAKE) -C ppmclibs distclean; fi
+--- a/t/20-openqa-benchmark-stopwatch-utils.t
++++ b/t/20-openqa-benchmark-stopwatch-utils.t
+@@ -23,8 +23,8 @@
+ $watch->lap("Lap 0.002s");
+ $watch->stop();
+ 
+-ok($watch->as_data()->{total_time} gt 0.002,    "Pass summary as data");
+-ok($watch->as_data()->{laps}[0]{time} gt 0.001, "Pass first lap");
++ok($watch->as_data()->{total_time} gt 0.002,                                               "Pass summary as data");
++ok($watch->as_data()->{laps}[0]{time} gt 0.001,                                            "Pass first lap");
+ ok($watch->as_data()->{laps}[1]{time} gt 0.002 && $watch->as_data()->{laps}[1]{time} lt 3, "Pass second lap");
+ print $watch->summary();
+ 
+--- a/t/03-testapi.t
++++ b/t/03-testapi.t
+@@ -251,7 +251,7 @@
+         });
+     ok(wait_still_screen,    'default arguments');
+     ok(wait_still_screen(3), 'still time specified');
+-    ok(wait_still_screen(2, 4), 'still time and timeout');
++    ok(wait_still_screen(2,              4),            'still time and timeout');
+     ok(wait_still_screen(stilltime => 2, no_wait => 1), 'no_wait option can be specified');
+     ok(!wait_still_screen(timeout => 4, no_wait => 1), 'two named args, with timeout below stilltime - which will always return false');
+     ok(wait_still_screen(1, 2, timeout => 3), 'named over positional');
+--- a/t/01-test_needle.t
++++ b/t/01-test_needle.t
+@@ -55,7 +55,7 @@
+ ok(!defined $res, "no match");
+ 
+ ($res, $cand) = $img1->search($needle);
+-ok(!defined $res, "no match in array context");
++ok(!defined $res,                         "no match in array context");
+ ok(defined $cand && ref $cand eq 'ARRAY', "candidates must be array");
+ 
+ # this test is just asking too much as the screens are very different (SSIM of 87%!)
+@@ -131,7 +131,7 @@
+ $needle = needle->new($data_dir . "uefi-margin.ref.json");
+ ok($needle->{area}->[0]->{margin} == 100, "search margin have the defined value");
+ $res = $img1->search($needle);
+-ok(defined $res, "found match for a large margin");
++ok(defined $res,                                                   "found match for a large margin");
+ ok($res->{area}->[0]->{x} == 378 && $res->{area}->[0]->{y} == 221, "mach area coordinates");
+ 
+ # This test fails in internal SLE system
+@@ -329,7 +329,7 @@
+ # test that a perfect non-workaround match is preferred to imperfect
+ # non-workaround and workaround matches
+ $img1 = tinycv::read($data_dir . "login_sddm.test.png");
+-$res = $img1->search([$perfect, $imperfect, $workaround], 0.9, 0);
++$res  = $img1->search([$perfect, $imperfect, $workaround], 0.9, 0);
+ is($res->{needle}->{name}, 'login_sddm.ref.perfect', "perfect match should win");
+ 
+ # test that when two equal matches fight and one is a workaround, that
+--- a/t/16-send_with_fd.t
++++ b/t/16-send_with_fd.t
+@@ -31,7 +31,7 @@
+     shutdown($ask, 2);
+ 
+     my @cmsg = $msg->cmsghdr();
+-    my $fd = unpack('i', $cmsg[2]);
++    my $fd   = unpack('i', $cmsg[2]);
+ 
+     POSIX::write($fd, $msg->buf(), 4)
+       || die "Failed to write echo to pipe: $!";
+--- a/t/10-terminal.t
++++ b/t/10-terminal.t
+@@ -72,7 +72,7 @@
+ my ($errfd, $err_path) = tempfile('10-terminal-ERRORXXXXX', TMPDIR => 1, SUFFIX => '.log');
+ 
+ $bmwqemu::direct_output = 0;
+-$bmwqemu::logger = Mojo::Log->new(path => $err_path);
++$bmwqemu::logger        = Mojo::Log->new(path => $err_path);
+ 
+ # Either write $msg to the socket or die
+ sub try_write {
+--- a/ocr.pm
++++ b/ocr.pm
+@@ -30,7 +30,7 @@
+     my $gocrparams = shift || "";
+     my @ocrrect    = @{$_[0]};
+     if (!$gocrbin || !@ocrrect) { return "" }
+-    if (@ocrrect != 4) { return " ocr: bad rect" }
++    if (@ocrrect != 4)          { return " ocr: bad rect" }
+     return unless $ppm;
+     my $ppm2 = $ppm->copyrect(@ocrrect);
+     if (!$ppm2) { return "" }
+--- a/basetest.pm
++++ b/basetest.pm
+@@ -400,7 +400,7 @@
+ sub record_resultfile {
+     my ($self, $title, $output, %nargs) = @_;
+     my $filename = $self->next_resultname('txt', $nargs{resultname});
+-    my $detail = {
++    my $detail   = {
+         title  => $title,
+         result => $nargs{result},
+         text   => $filename,
+--- a/distribution.pm
++++ b/distribution.pm
+@@ -230,7 +230,7 @@
+     # unambiguously separate the expected output from other content that we
+     # might encounter on the serial device depending on how it is used in the
+     # SUT
+-    my $shell_cmd = testapi::is_serial_terminal() ? 'bash -oe pipefail' : 'bash -eox pipefail';
++    my $shell_cmd  = testapi::is_serial_terminal() ? 'bash -oe pipefail' : 'bash -eox pipefail';
+     my $run_script = "echo $marker; $shell_cmd $script_path ; echo SCRIPT_FINISHED$marker-\$?-";
+     if (testapi::is_serial_terminal) {
+         testapi::wait_serial($self->{serial_term_prompt}, undef, 0, no_regex => 1);
+--- a/myjsonrpc.pm
++++ b/myjsonrpc.pm
+@@ -81,7 +81,7 @@
+         # wait for next read
+         my @res = $s->can_read;
+         unless (@res) {
+-            my $E = $!;    # save the error
++            my $E = $!;             # save the error
+             unless ($!{EINTR}) {    # EINTR if killed
+                 confess "ERROR: timeout reading JSON reply: $E\n";
+             }
+--- a/isotovideo
++++ b/isotovideo
+@@ -56,7 +56,7 @@
+     $installprefix = undef;
+ 
+     my ($wd) = $0 =~ m-(.*)/-;
+-    $wd ||= '.';
++    $wd            ||= '.';
+     $installprefix ||= $wd;
+     unshift @INC, "$installprefix";
+ }
+@@ -549,11 +549,11 @@
+ if (!$r && $completed && (my $nd = $bmwqemu::vars{NUMDISKS}) && ($bmwqemu::vars{BACKEND} eq 'qemu')) {
+     my @toextract;
+     for my $i (1 .. $nd) {
+-        my $dir = 'assets_private';
++        my $dir  = 'assets_private';
+         my $name = $bmwqemu::vars{"STORE_HDD_$i"} || undef;
+         unless ($name) {
+             $name = $bmwqemu::vars{"PUBLISH_HDD_$i"} || undef;
+-            $dir = 'assets_public';
++            $dir  = 'assets_public';
+         }
+         next unless $name;
+         $name =~ /\.([[:alnum:]]+)$/;
+--- a/consoles/sshXtermVt.pm
++++ b/consoles/sshXtermVt.pm
+@@ -36,7 +36,7 @@
+     my $password = $ssh_args->{password} || $testapi::password;
+     my $username = $ssh_args->{username} || 'root';
+     my $sshcommand = $self->sshCommand($username, $hostname, $gui);
+-    my $serial = $self->{args}->{serial};
++    my $serial     = $self->{args}->{serial};
+ 
+     $self->callxterm($sshcommand, "ssh:$testapi_console");
+ 
+--- a/consoles/VNC.pm
++++ b/consoles/VNC.pm
+@@ -218,7 +218,7 @@
+     my $security_type;
+     if ($self->_rfb_version ge '003.007') {
+         my $number_of_security_types = 0;
+-        my $r = $socket->read($number_of_security_types, 1);
++        my $r                        = $socket->read($number_of_security_types, 1);
+         if ($r) {
+             $number_of_security_types = unpack('C', $number_of_security_types);
+         }
+@@ -237,7 +237,7 @@
+ 
+         my @pref_types = (1, 2);
+         @pref_types = (30, 1, 2) if $self->username;
+-        @pref_types = (16) if $self->ikvm;
++        @pref_types = (16)       if $self->ikvm;
+ 
+         for my $preferred_type (@pref_types) {
+             if (0 < grep { $_ == $preferred_type } @security_types) {
+@@ -413,8 +413,8 @@
+             die 'Unsupported bits-per-pixel value ' . $bits_per_pixel;
+         }
+         if (
+-            $true_colour_flag ?
+-            !$supported_depths{$depth}->{true_colour}
++            $true_colour_flag
++            ? !$supported_depths{$depth}->{true_colour}
+             : $supported_depths{$depth}->{true_colour})
+         {
+             die 'Unsupported true colour flag';
+@@ -1037,7 +1037,7 @@
+     $self->{_inflater} ||= new Compress::Raw::Zlib::Inflate();
+     my $out;
+     my $old_total_out = $self->{_inflater}->total_out;
+-    my $status = $self->{_inflater}->inflate($data, $out, 1);
++    my $status        = $self->{_inflater}->inflate($data, $out, 1);
+     if ($status != Z_OK) {
+         OpenQA::Exception::VNCProtocolError->throw(error => "inflation failed $status");
+     }
+--- a/consoles/virtio_screen.pm
++++ b/consoles/virtio_screen.pm
+@@ -207,7 +207,7 @@
+             for my $p (@$re) {
+                 my $i = index($rbuf, $p);
+                 if ($i >= 0) {
+-                    $match = substr $rbuf, $i, length($p);
++                    $match    = substr $rbuf, $i, length($p);
+                     $prematch = substr $rbuf, 0, $i;
+                     $self->{carry_buffer} = substr $rbuf, $i + length($p);
+                     last READ;
+@@ -217,7 +217,7 @@
+         elsif ($rbuf =~ m/$re/) {
+             # See match variable perf issues: http://bit.ly/2dbGrzo
+             $prematch = substr $rbuf, 0, $LAST_MATCH_START[0];
+-            $match = substr $rbuf, $LAST_MATCH_START[0], $LAST_MATCH_END[0] - $LAST_MATCH_START[0];
++            $match    = substr $rbuf, $LAST_MATCH_START[0], $LAST_MATCH_END[0] - $LAST_MATCH_START[0];
+             $self->{carry_buffer} = substr $rbuf, $LAST_MATCH_END[0];
+             last READ;
+         }
+--- a/needle.pm
++++ b/needle.pm
+@@ -36,7 +36,7 @@
+ 
+     my $json;
+     if (ref $jsonfile eq 'HASH') {
+-        $json = $jsonfile;
++        $json     = $jsonfile;
+         $jsonfile = $json->{file} || File::Spec->catfile($needledir, $json->{name} . '.json');
+     }
+ 
+@@ -79,8 +79,8 @@
+         for my $tag (qw(processing_flags max_offset)) {
+             $a->{$tag} = $area->{$tag} if $area->{$tag};
+         }
+-        $a->{match} = $area->{match} if $area->{match};
+-        $a->{type}   = $area->{type}   || 'match';
++        $a->{match}  = $area->{match} if $area->{match};
++        $a->{type}   = $area->{type} || 'match';
+         $a->{margin} = $area->{margin} || 50;
+ 
+         $gotmatch = 1 if $a->{type} =~ /match|ocr/;
+--- a/backend/svirt.pm
++++ b/backend/svirt.pm
+@@ -37,7 +37,7 @@
+     my ($self) = @_;
+ 
+     my $vars = \%bmwqemu::vars;
+-    my $n = $vars->{NUMDISKS} || 1;
++    my $n    = $vars->{NUMDISKS} || 1;
+     $vars->{NUMDISKS} ||= defined($vars->{RAIDLEVEL}) ? 4 : $n;
+ 
+     # truncate the serial file
+--- a/backend/qemu.pm
++++ b/backend/qemu.pm
+@@ -255,7 +255,7 @@
+     # Internally compressed dumps can't be opened by crash. They need to be
+     # fed back into QEMU as an incoming migration.
+     $self->set_migrate_capability('compress', 1) if $compress_method eq 'internal';
+-    $self->set_migrate_capability('events', 1);
++    $self->set_migrate_capability('events',   1);
+ 
+     $self->handle_qmp_command(
+         {
+@@ -296,7 +296,7 @@
+         sleep 0.5;
+ 
+         $execution_time = gettimeofday - $migration_starttime;
+-        $rsp = $self->handle_qmp_command({execute => "query-migrate"});
++        $rsp            = $self->handle_qmp_command({execute => "query-migrate"});
+ 
+         if ($rsp->{return}->{status} eq "failed") {
+             die "Memory dump failed";
+@@ -423,7 +423,7 @@
+         }
+         else {
+             (my $class = $vars->{WORKER_CLASS} || '') =~ s/qemu_/qemu-system\-/g;
+-            my @execs = qw(kvm qemu-kvm qemu qemu-system-x86_64 qemu-system-ppc64);
++            my @execs   = qw(kvm qemu-kvm qemu qemu-system-x86_64 qemu-system-ppc64);
+             my %allowed = map { $_ => 1 } @execs;
+             for (split(/\s*,\s*/, $class)) {
+                 if ($allowed{$_}) {
+@@ -499,7 +499,7 @@
+         $vars->{HDDFORMAT} ||= "raw";
+         $vars->{PATHCNT}   ||= 2;
+     }
+-    $vars->{NUMDISKS} ||= defined($vars->{RAIDLEVEL}) ? 4 : 1;
++    $vars->{NUMDISKS}  ||= defined($vars->{RAIDLEVEL}) ? 4 : 1;
+     $vars->{HDDSIZEGB} ||= 10;
+     $vars->{CDMODEL}   ||= "scsi-cd";
+     $vars->{HDDMODEL}  ||= "virtio-blk";
+@@ -583,7 +583,7 @@
+         # always set proper TAPDEV for os-autoinst when using tap network mode
+         my $instance = ($vars->{WORKER_INSTANCE} || 'manual') eq 'manual' ? 255 : $vars->{WORKER_INSTANCE};
+         # use $instance for tap name so it is predicable, network is still configured staticaly
+-        $tapdev[$i] //= 'tap' . ($instance - 1 + $i * 64);
++        $tapdev[$i]  //= 'tap' . ($instance - 1 + $i * 64);
+         $nicvlan[$i] //= 0;
+     }
+     push @tapscript,     "no" until @tapscript >= $num_networks;        #no TAPSCRIPT by default
+@@ -725,7 +725,7 @@
+                 for my $c (1 .. $vars->{PATHCNT}) {
+                     # pathname is a .. d
+                     my $bus = sprintf "scsi%d.0", ($c - 1) % 2;    # alternate between scsi0 and scsi1
+-                    my $id = sprintf 'hd%d%c', $i, 96 + $c;
++                    my $id  = sprintf 'hd%d%c', $i, 96 + $c;
+                     # when booting from disk on UEFI, first connected disk gets ",bootindex=0"
+                     my $bootindex = ($i == 1 && $c == 1 && $vars->{UEFI} && $bootfrom eq "disk") ? "bootindex=0" : "";
+                     gen_params @params, 'device', [qv "$vars->{HDDMODEL} drive=$id bus=$bus $bootindex"];
+@@ -742,7 +742,7 @@
+                 }
+                 # when booting from disk on UEFI, first connected disk gets ",bootindex=0"
+                 my $bootindex = ($i == 1 && $vars->{UEFI} && $bootfrom eq "disk") ? "bootindex=0" : "";
+-                my $serial = "serial=$i";
++                my $serial    = "serial=$i";
+                 gen_params @params, 'device', [qv "$diskmodel drive=hd$i $bootindex $serial"];
+                 gen_params @params, 'drive',  [qv "file=$basedir/l$i cache=unsafe if=none id=hd$i format=$vars->{HDDFORMAT} discard=on"];
+             }
+@@ -872,7 +872,7 @@
+         push(@params, "-S");
+ 
+         gen_params @params, 'monitor', [qv "telnet:127.0.0.1:$vars->{QEMUPORT} server nowait"];
+-        gen_params @params, 'drive', [qv "file=$basedir/autoinst.img index=0 if=floppy"] if $vars->{AUTO_INST};
++        gen_params @params, 'drive',   [qv "file=$basedir/autoinst.img index=0 if=floppy"] if $vars->{AUTO_INST};
+         unshift(@params, $qemubin);
+     }
+ 
+--- a/backend/driver.pm
++++ b/backend/driver.pm
+@@ -153,7 +153,7 @@
+ 
+     croak "no backend running" unless $self->{to_child};
+     my $token = myjsonrpc::send_json($self->{to_child}, $cmd);
+-    my $rsp = myjsonrpc::read_json($self->{from_child}, $token);
++    my $rsp   = myjsonrpc::read_json($self->{from_child}, $token);
+     unless (defined $rsp) {
+         # this might have been closed by signal handler
+         no autodie 'close';
+--- a/backend/baseclass.pm
++++ b/backend/baseclass.pm
+@@ -51,7 +51,7 @@
+ 
+ sub new {
+     my $class = shift;
+-    my $self = bless({class => $class}, $class);
++    my $self  = bless({class => $class}, $class);
+     $self->{started}              = 0;
+     $self->{serialfile}           = "serial0";
+     $self->{serial_offset}        = 0;
+@@ -819,7 +819,7 @@
+     }
+     elsif ($mustmatch) {
+         $needles = needle::tags($mustmatch) || [];
+-        @tags = ($mustmatch);
++        @tags    = ($mustmatch);
+     }
+ 
+     {    # remove duplicates
+@@ -1037,7 +1037,7 @@
+     my $imgpath   = $args->{imgpath};
+     my $mustmatch = $args->{mustmatch};
+ 
+-    my $img = tinycv::read($imgpath);
++    my $img     = tinycv::read($imgpath);
+     my $needles = needle::tags($mustmatch) || [];
+ 
+     my ($foundneedle, $failed_candidates) = $img->search($needles, 0, 1);
+--- a/autotest.pm
++++ b/autotest.pm
+@@ -101,9 +101,9 @@
+         bmwqemu::diag($msg);
+         die $msg;
+     }
+-    $test             = $name->new($category);
+-    $test->{script}   = $script;
+-    $test->{fullname} = $fullname;
++    $test                    = $name->new($category);
++    $test->{script}          = $script;
++    $test->{fullname}        = $fullname;
+     $test->{serial_failures} = $testapi::distri->{serial_failures} // {};
+ 
+     if (defined $args{run_args}) {
+--- a/commands.pm
++++ b/commands.pm
+@@ -138,7 +138,7 @@
+ sub get_asset {
+     my ($self) = @_;
+ 
+-    my $path = join '/', $bmwqemu::vars{ASSETDIR}, $self->param('assettype'), $self->param('assetname');
++    my $path    = join '/', $bmwqemu::vars{ASSETDIR}, $self->param('assettype'), $self->param('assetname');
+     my $relpath = $self->param('relpath');
+     if (defined $relpath) {
+         # do not allow .. in path
+--- a/tools/tidy
++++ b/tools/tidy
+@@ -22,7 +22,7 @@
+ 
+ find -name '*.tdy' -delete
+ 
+-find . \( -name '*.p[lm]' -o -name '*.t' \) -print0 | xargs -0 perltidy --pro=.../.perltidyrc
++find . \( -name '*.p[lm]' -o -name '*.t' \) -not -path "./.pc/*" -print0 | xargs -0 perltidy --pro=.../.perltidyrc
+ 
+ isotovideo=$(ls isotovideo 2>/dev/null)
+ find tools/absolutize $isotovideo -print0 | xargs -0 perltidy $TIDY_ARGS
