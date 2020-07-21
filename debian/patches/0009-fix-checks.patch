@@ -21,7 +21,7 @@ Signed-off-by: Boyuan Yang <byang@debian.org>
  backend/svirt.pm                        |  2 +-
  basetest.pm                             |  2 +-
  bmwqemu.pm                              |  2 +-
- commands.pm                             |  2 +-
+ commands.pm                             |  4 ++--
  consoles/VNC.pm                         | 10 +++++-----
  consoles/sshXtermVt.pm                  |  2 +-
  consoles/virtio_screen.pm               |  4 ++--
@@ -31,8 +31,9 @@ Signed-off-by: Boyuan Yang <byang@debian.org>
  myjsonrpc.pm                            |  2 +-
  needle.pm                               |  8 ++++----
  ocr.pm                                  |  2 +-
- t/01-test_needle.t                      |  6 +++---
+ t/01-test_needle.t                      |  8 ++++----
  t/03-testapi.t                          |  6 +++---
+ t/08-autotest.t                         |  4 ++--
  t/09-lockapi.t                          | 32 ++++++++++++++++----------------
  t/10-terminal.t                         |  2 +-
  t/12-bmwqemu.t                          |  4 ++--
@@ -40,7 +41,7 @@ Signed-off-by: Boyuan Yang <byang@debian.org>
  t/20-openqa-benchmark-stopwatch-utils.t |  4 ++--
  testapi.pm                              | 18 +++++++++---------
  tools/tidy                              |  2 +-
- 28 files changed, 83 insertions(+), 83 deletions(-)
+ 29 files changed, 87 insertions(+), 87 deletions(-)
 
 diff --git a/Makefile.am b/Makefile.am
 index 39b79af..ea23439 100644
@@ -256,9 +257,18 @@ index b508a2c..02ddc2e 100755
      # make sure the JSON is sorted
      my $json = JSON->new->pretty->canonical;
 diff --git a/commands.pm b/commands.pm
-index f58375b..9b47612 100644
+index f58375b..70235b8 100644
 --- a/commands.pm
 +++ b/commands.pm
+@@ -129,7 +129,7 @@ sub test_data {
+         $path .= $relpath;
+     }
+ 
+-    return _test_data_dir($self, $path) if -d $path;
++    return _test_data_dir($self, $path)  if -d $path;
+     return _test_data_file($self, $path) if -f $path;
+ 
+     return $self->reply->not_found;
 @@ -138,7 +138,7 @@ sub test_data {
  sub get_asset {
      my ($self) = @_;
@@ -485,7 +495,7 @@ index 6ac9214..886becb 100644
      my $ppm2 = $ppm->copyrect(@ocrrect);
      if (!$ppm2) { return "" }
 diff --git a/t/01-test_needle.t b/t/01-test_needle.t
-index b33e6ac..68e0f08 100755
+index b33e6ac..f8a21d2 100755
 --- a/t/01-test_needle.t
 +++ b/t/01-test_needle.t
 @@ -55,7 +55,7 @@ $res    = $img1->search($needle);
@@ -515,6 +525,15 @@ index b33e6ac..68e0f08 100755
  is($res->{needle}->{name}, 'login_sddm.ref.perfect', "perfect match should win");
  
  # test that when two equal matches fight and one is a workaround, that
+@@ -343,7 +343,7 @@ is($needle->{file}, 'data/other-desktop-dvd-20140904.json', 'needle json path is
+ $bmwqemu::vars{PRJDIR} = tempdir(CLEANUP => 1);
+ my $new_data_dir = $bmwqemu::vars{PRJDIR} . '/out-of-def-prj/test/data';
+ ok(make_path($bmwqemu::vars{PRJDIR} . '/out-of-def-prj/test/'), 'out of project datadir exists');
+-ok(symlink(abs_path($data_dir), $new_data_dir), 'needles linked');
++ok(symlink(abs_path($data_dir), $new_data_dir),                 'needles linked');
+ 
+ # test needle->file is relative to different prjdir
+ $needle = needle->new($new_data_dir . '/login_sddm.ref.perfect.json');
 diff --git a/t/03-testapi.t b/t/03-testapi.t
 index bdb3564..139fa0b 100755
 --- a/t/03-testapi.t
@@ -539,6 +558,21 @@ index bdb3564..139fa0b 100755
  };
  
  subtest 'set console tty and other args' => sub {
+diff --git a/t/08-autotest.t b/t/08-autotest.t
+index 6800dce..0444e32 100755
+--- a/t/08-autotest.t
++++ b/t/08-autotest.t
+@@ -76,8 +76,8 @@ loadtest 'next';
+ is(keys %autotest::tests, 2);
+ loadtest 'start', 'rescheduling same step later';
+ is(keys %autotest::tests, 3) || diag explain %autotest::tests;
+-is($autotest::tests{'tests-start1'}->{name}, 'start#1', 'handle duplicate tests');
+-is($autotest::tests{'tests-start1'}->{$_}, $autotest::tests{'tests-start'}->{$_}, "duplicate tests point to the same $_")
++is($autotest::tests{'tests-start1'}->{name}, 'start#1',                             'handle duplicate tests');
++is($autotest::tests{'tests-start1'}->{$_},   $autotest::tests{'tests-start'}->{$_}, "duplicate tests point to the same $_")
+   for qw(script fullname category class);
+ 
+ autotest::run_all;
 diff --git a/t/09-lockapi.t b/t/09-lockapi.t
 index ff63083..f8e822b 100755
 --- a/t/09-lockapi.t
