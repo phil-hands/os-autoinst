@@ -3,8 +3,3 @@
 0003-adjust-to-avoid-ocr-test-failure.patch
 0004-avoid-make-check-doc-failure.patch
 0005-set-perl-path.patch
-0006-Eliminate-race-condition-in-runcmd.patch
-0007-Do-not-syntax-check-module-files-that-start-with-a-d.patch
-0008-opencv4.patch
-0009-fix-checks.patch
-0010-crop.py-tweak-imports-to-work-with-Python-3.patch
