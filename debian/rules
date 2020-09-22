@@ -20,6 +20,8 @@ export DEB_LDFLAGS_MAINT_APPEND = -Wl,--as-needed
 
 override_dh_auto_configure:
 	dh_auto_configure
+	cp -a $(CURDIR)/isotovideo $(CURDIR)/isotovideo.orig
+	sed -i 's/my $$thisversion =.*/my $$thisversion = "$(DEB_VERSION)";/' $(CURDIR)/isotovideo
 	cd $(CURDIR)/ppmclibs; perl Makefile.PL PREFIX=/usr
 
 override_dh_auto_install:
@@ -36,3 +38,7 @@ override_dh_fixperms:
 
 override_dh_auto_test:
 	dh_auto_test --no-parallel
+
+override_dh_auto_clean:
+	if [ -f $(CURDIR)/isotovideo.orig ]; then mv $(CURDIR)/isotovideo.orig $(CURDIR)/isotovideo; fi
+	dh_auto_clean
