@@ -7,11 +7,9 @@ fix "systemd-service-file-outside-lib usr/lib/systemd/system/os-autoinst-openvsw
  Makefile.am | 2 +-
  1 file changed, 1 insertion(+), 1 deletion(-)
 
-diff --git a/Makefile.am b/Makefile.am
-index 10e861a..8d8f1b0 100644
 --- a/Makefile.am
 +++ b/Makefile.am
-@@ -142,7 +142,7 @@ install-data-local: $(OPENVSWITCH_SERVICE)
+@@ -172,7 +172,7 @@
  		cp -r $(top_srcdir)/$$i "$(DESTDIR)/$(pkglibexecdir)" ; \
  	done
  	install -D -m 644 $(top_srcdir)/etc/dbus-1/system.d/org.opensuse.os_autoinst.switch.conf "$(DESTDIR)/etc/dbus-1/system.d/org.opensuse.os_autoinst.switch.conf"
