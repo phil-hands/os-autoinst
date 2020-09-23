@@ -2,7 +2,7 @@ Source: os-autoinst
 Section: devel
 Priority: optional
 Maintainer: Hideki Yamane <henrich@debian.org>
-Build-Depends: debhelper-compat (= 12), pkg-config, perltidy,
+Build-Depends: debhelper-compat (= 13), pkg-config, perltidy,
                dpkg-dev (>= 1.19.0~),
                libtheora-dev,
                libpng-dev,
