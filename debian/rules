@@ -11,13 +11,6 @@ override_dh_auto_configure:
 	sed -i 's/my $$thisversion =.*/my $$thisversion = "$(DEB_VERSION)";/' $(CURDIR)/isotovideo
 	cd $(CURDIR)/ppmclibs; perl Makefile.PL PREFIX=/usr
 
-override_dh_auto_install:
-	dh_auto_install
-	mv $(CURDIR)/debian/os-autoinst/usr/bin/isotovideo \
-	    $(CURDIR)/debian/os-autoinst/usr/bin/isotovideo.real
-	install -m 0755 $(CURDIR)/debian/isotovideo.sh \
-	    $(CURDIR)/debian/os-autoinst/usr/bin/isotovideo
-
 override_dh_fixperms:
 	dh_fixperms
 	find $(CURDIR)/debian/os-autoinst/usr/libexec/os-autoinst/ \
