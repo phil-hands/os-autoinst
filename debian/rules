@@ -20,5 +20,6 @@ override_dh_auto_test:
 	dh_auto_test --no-parallel
 
 override_dh_auto_clean:
+	rm -f $(CURDIR)/doc/backend_vars.asciidoc.newvars $(CURDIR)/pod2htmd.tmp
 	if [ -f $(CURDIR)/isotovideo.orig ]; then mv $(CURDIR)/isotovideo.orig $(CURDIR)/isotovideo; fi
 	dh_auto_clean
