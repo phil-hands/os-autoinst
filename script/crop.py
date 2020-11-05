@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 # Copyright 2013-2016 SUSE LLC
 # SPDX-License-Identifier: MIT
 
