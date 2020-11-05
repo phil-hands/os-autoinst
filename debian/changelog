@@ -1,3 +1,23 @@
+os-autoinst (4.6.1604525166.912dfbd-0.1) unstable; urgency=medium
+
+  * Non-maintainer upload
+  * New upstream release (Closes: #966367)
+    - 01-test_needle.t ok now on i386 (Closes: #918584)
+  * Bring os-autoinst to ppc64el too
+  * Update watch file to pull source from git directly
+  * Remove unneeded patches
+  * Hardcode os-autoinst version in isotovideo
+  * Rediff patches
+  * Update build dependencies for tests
+  * Upgrade debhelper compat level
+  * Clean build flags imports
+  * Drop isotovideo.sh wrapper (Closes: #930409)
+  * Clean remaining bits between builds
+  * Use cmake/ninja
+  * Fix python interpreter directive for crop.py
+
+ -- Frédéric Bonnard <frediz@debian.org>  Thu, 05 Nov 2020 15:24:33 +0100
+
 os-autoinst (4.5.1527308405.8b586d5-4.2) unstable; urgency=medium
 
   * Non-maintainer upload.
