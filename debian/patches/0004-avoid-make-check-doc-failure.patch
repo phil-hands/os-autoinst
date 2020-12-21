@@ -6,14 +6,12 @@ Subject: avoid "make check-doc" failure
  Makefile.am | 2 +-
  1 file changed, 1 insertion(+), 1 deletion(-)
 
-diff --git a/Makefile.am b/Makefile.am
-index 9290c35..fb364d3 100644
 --- a/Makefile.am
 +++ b/Makefile.am
-@@ -177,7 +177,7 @@ check-doc: check-doc-testapi
- 
- .PHONY: check-doc-testapi
+@@ -217,7 +217,7 @@
  check-doc-testapi:
+ 	command -v podspell >/dev/null || (echo "Missing podspell"; exit 2)
+ 	command -v spell >/dev/null || (echo "Missing spell"; exit 2)
 -	[ -z "$$(podspell testapi.pm | spell)" ]
 +	[ -z "$$(podspell testapi.pm | spell | sed -e s/{VM,kvm,deselected}// )" ]
  

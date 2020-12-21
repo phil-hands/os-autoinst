@@ -6,11 +6,9 @@ Subject: adjust to avoid ocr test failure
  t/data/bootmenu-ocr.ref.json | 4 ++--
  1 file changed, 2 insertions(+), 2 deletions(-)
 
-diff --git a/t/data/bootmenu-ocr.ref.json b/t/data/bootmenu-ocr.ref.json
-index f658c11..adb2f7c 100644
 --- a/t/data/bootmenu-ocr.ref.json
 +++ b/t/data/bootmenu-ocr.ref.json
-@@ -19,10 +19,10 @@
+@@ -19,7 +19,7 @@
              "type": "ocr",
              "width": 100,
              "xpos": 240,
@@ -19,8 +17,3 @@ index f658c11..adb2f7c 100644
          }
      ],
      "tags": [
-         "FIXME"
-     ]
--}
-\ No newline at end of file
-+}

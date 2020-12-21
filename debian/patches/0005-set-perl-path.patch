@@ -6,8 +6,6 @@ Subject: set perl path
  tools/check_coverage | 2 +-
  1 file changed, 1 insertion(+), 1 deletion(-)
 
-diff --git a/tools/check_coverage b/tools/check_coverage
-index 4763f17..e3f08ba 100755
 --- a/tools/check_coverage
 +++ b/tools/check_coverage
 @@ -1,4 +1,4 @@
