@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2018 SUSE LLC
+# Copyright © 2012-2019 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -15,17 +15,22 @@
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 
 package consoles::sshVirtsh;
-use base 'consoles::sshXtermVt';
+
 use strict;
 use warnings;
-use testapi qw(get_var get_required_var check_var set_var);
-require IPC::System::Simple;
 use autodie ':all';
+
+use base 'consoles::sshXtermVt';
+
+require IPC::System::Simple;
 use XML::LibXML;
 use File::Temp 'tempfile';
 use File::Basename;
-
 use Class::Accessor 'antlers';
+
+use backend::svirt;
+use testapi qw(get_var get_required_var check_var set_var);
+
 has instance   => (is => "rw", isa => "Num");
 has name       => (is => "rw", isa => "Str");
 has vmm_family => (is => "rw", isa => "Str");
@@ -46,33 +51,48 @@ sub new {
 
 sub activate {
     my ($self) = @_;
-
     my $args = $self->{args};
 
-    my $hostname = $args->{hostname} || die('we need a hostname to ssh to');
-    my $password = $args->{password};
-
-    $self->{ssh} = $self->backend->new_ssh_connection(hostname => $hostname, password => $password);
-    if ($self->vmm_family eq 'vmware') {
-        $self->{sshVMwareServer} = $self->backend->new_ssh_connection(
-            hostname => get_required_var('VMWARE_SERVER'),
-            password => get_required_var('VMWARE_PASSWORD'));
-    }
+    # initialize SSH console(s)
+    $self->_init_ssh($args);
 
     # start Xvnc
     $self->SUPER::activate;
 
-    my $testapi_console = $self->{testapi_console};
-    my $ssh_args        = $self->{args};
-
-    my $command = $self->sshCommand('root', $hostname);
-    $self->callxterm($command, "ssh:$testapi_console");
-    # FIXME: assert_screen('xterm_password');
-    sleep 3;
-    $self->type_string({text => $password . "\n"});
     $self->_init_xml();
 }
 
+# initializes the SSH credentials, $domain is used to distinguish between the
+# regular SSH and the one to the VMware server
+sub _init_ssh {
+    my ($self, $args) = @_;
+
+    $self->{ssh_credentials} = {
+        default => {
+            hostname => $args->{hostname} || die('we need a hostname to ssh to'),
+            username => $args->{username},
+            password => $args->{password},
+        }
+    };
+    if ($self->vmm_family eq 'vmware') {
+        $self->{ssh_credentials}->{sshVMwareServer} =
+          {
+            hostname => get_required_var('VMWARE_HOST'),
+            password => get_required_var('VMWARE_PASSWORD'),
+            username => 'root',
+          };
+    }
+}
+
+sub get_ssh_credentials {
+    my ($self, $domain) = @_;
+    $domain //= 'default';
+    die("Unknown ssh credentials domain $domain") unless (exists($self->{ssh_credentials}->{$domain}));
+    return %{$self->{ssh_credentials}->{$domain}};
+}
+
+# creates an XML document to configure the libvirt domain
+# (see https://libvirt.org/formatdomain.html for the specification of that config file)
 sub _init_xml {
     my ($self, $args) = @_;
 
@@ -90,7 +110,8 @@ sub _init_xml {
     $root->appendChild($elem);
 
     $elem = $doc->createElement('description');
-    $elem->appendTextNode("openQA Instance $instance");
+    $elem->appendTextNode("openQA Instance $instance: ");
+    $elem->appendTextNode(get_var('NAME', '0-no-scenario'));
     $root->appendChild($elem);
 
     $elem = $doc->createElement('memory');
@@ -203,13 +224,14 @@ sub change_domain_element {
     return;
 }
 
+# adds the serial console used for the serial log
 sub add_pty {
     my ($self, $args) = @_;
 
     my $doc     = $self->{domainxml};
     my $devices = $self->{devices_element};
 
-    my $console = $doc->createElement($args->{pty_dev} || 'console');
+    my $console = $doc->createElement($args->{pty_dev} || backend::svirt::SERIAL_CONSOLE_DEFAULT_DEVICE);
     $console->setAttribute(type => $args->{pty_dev_type} || 'pty');
     $devices->appendChild($console);
 
@@ -251,7 +273,9 @@ sub add_vnc {
     $graphics->setAttribute(autoport    => 'no');
     $graphics->setAttribute(listen      => '0.0.0.0');
     $graphics->setAttribute(sharePolicy => 'force-shared');
-    $graphics->setAttribute(passwd      => $testapi::password);
+    if (my $vnc_password = $testapi::password) {
+        $graphics->setAttribute(passwd => $vnc_password);
+    }
     $devices->appendChild($graphics);
 
     my $elem = $doc->createElement('listen');
@@ -303,44 +327,102 @@ sub add_interface {
 sub add_disk {
     my ($self, $args) = @_;
 
-    my $file = $self->name . $args->{dev_id} . (($self->vmm_family eq 'vmware') ? ".vmdk" : ".img");
+    my $backingfile             = $args->{backingfile};
+    my $cdrom                   = $args->{cdrom};
+    my $name                    = $self->name;
+    my $file                    = $name . $args->{dev_id} . ($self->vmm_family eq 'vmware' ? '.vmdk' : '.img');
+    my $basedir                 = '/var/lib/libvirt/images/';
+    my $vmware_datastore        = get_var('VMWARE_DATASTORE', '');
+    my $vmware_openqa_datastore = "/vmfs/volumes/$vmware_datastore/openQA/";
     if ($args->{create}) {
-        my $size = $args->{size} || '4G';
+        my $size = $args->{size} || '20G';
         if ($self->vmm_family eq 'vmware') {
-            my $vmware_disk_path = "/vmfs/volumes/" . get_required_var('VMWARE_DATASTORE') . "/openQA/$file";
-            my $chan             = $self->{sshVMwareServer}->channel();
+            my $vmware_disk_path = $vmware_openqa_datastore . $file;
             # Power VM off, delete it's disk image, and create it again.
             # Than wait for some time for the VM to *really* turn off.
-            my $name = $self->name;
-            $chan->exec(
-"vmid=\$(vim-cmd vmsvc/getallvms | awk '/ $name / { print \$1 }'); vim-cmd vmsvc/power.getstate \$vmid; vim-cmd vmsvc/power.off \$vmid; vim-cmd vmsvc/power.getstate \$vmid; vmkfstools -v1 -U $vmware_disk_path; vmkfstools -v1 -c $size --diskformat thin $vmware_disk_path; sleep 10"
-            );
-            $chan->send_eof;
-            get_ssh_output($chan);
-            $chan->close();
-            die "Can't create VMware image" if $chan->exit_status();
+            my $cmd =
+              "( set -x; vmid=\$(vim-cmd vmsvc/getallvms | awk \'/$name/ { print \$1 }\');" .
+              'if [ $vmid ]; then ' .
+              'vim-cmd vmsvc/power.off $vmid;' .
+              'vim-cmd vmsvc/destroy $vmid;' .
+              'fi;' .
+              "vmkfstools -v1 -U $vmware_disk_path;" .
+              "vmkfstools -v1 -c $size --diskformat thin $vmware_disk_path; sleep 10 ) 2>&1";
+            my $retval = $self->run_cmd($cmd, domain => 'sshVMwareServer');
+            die "Can't create VMware image $vmware_disk_path" if $retval;
         }
         else {
-            $file = "/var/lib/libvirt/images/$file";
-            $self->run_cmd("qemu-img create $file $size -f qcow2") && die "qemu-img create failed";
+            $file = $basedir . $file;
+            my $bucket = 5;
+            # Avoid qemu-img's failure to get a write lock to be the reason for a job to fail
+            while (1) {
+                my ($ret, $stdout, $stderr) = $self->run_cmd("qemu-img create $file $size -f qcow2", wantarray => 1);
+                if ($stderr =~ /lock/i) {
+                    $bucket--;
+                    die "Too many attempts to format HDD" unless $bucket;
+                    bmwqemu::diag("Resource is still not free, waiting a bit more. $bucket attempts left");
+                    sleep 5;
+                    next;
+                }
+                last unless $ret;
+            }
         }
     }
     else {    # Copy image to VM host
-        my $dir = "/var/lib/libvirt/images";
-        die "No file given" unless $args->{file};
-        if ($args->{cdrom} or $args->{backingfile}) {
-            die "File $args->{file} not readable" unless -r $args->{file};
-            $self->run_cmd(sprintf("rsync -av '$args->{file}' '${dir}/%s'", basename($args->{file}))) && die 'rsync failed';
+        die 'No file given' unless $args->{file};
+        my $file_basename             = basename($args->{file});
+        my $vmware_disk_path          = $vmware_openqa_datastore . $file_basename;
+        my $vmware_disk_path_thinfile = $vmware_disk_path =~ s/\.vmdk/_${name}_thinfile\.vmdk/r;
+        if ($cdrom || $backingfile) {
+            if ($self->vmm_family eq 'vmware') {
+                # If the file exists, make sure someone else is not copying it there right now,
+                # otherwise copy image from NFS datastore.
+                my $nfs_dir              = $backingfile ? 'hdd' : 'iso';
+                my $vmware_nfs_datastore = get_required_var('VMWARE_NFS_DATASTORE');
+                my $cmd =
+                  "if test -e $vmware_openqa_datastore$file_basename; then " .
+                  "while lsof | grep 'cp.*$file_basename'; do " .
+                  "echo File $file_basename is being copied by other process, sleeping for 60 seconds; sleep 60;" .
+                  'done;' .
+                  'else ' .
+                  "cp /vmfs/volumes/$vmware_nfs_datastore/$nfs_dir/$file_basename $vmware_openqa_datastore;" .
+                  'fi;';
+                my $retval = $self->run_cmd($cmd, domain => 'sshVMwareServer');
+                die "Can't copy VMware image $file_basename" if $retval;
+                if ($backingfile) {
+                    # Power VM off, delete it's disk image, and create it again.
+                    # Than wait for some time for the VM to *really* turn off.
+                    my $cmd =
+                      "( set -x; vmid=\$(vim-cmd vmsvc/getallvms | awk \'/$name/ { print \$1 }\');" .
+                      'if [ $vmid ]; then ' .
+                      'vim-cmd vmsvc/power.off $vmid;' .
+                      'fi;' .
+                      "vmkfstools -v1 -U $vmware_disk_path_thinfile;" .
+                      "vmkfstools -v1 -i $vmware_disk_path --diskformat thin $vmware_disk_path_thinfile; sleep 10 ) 2>&1";
+                    my $retval = $self->run_cmd($cmd, domain => 'sshVMwareServer');
+                    die "Can't create thin VMware image" if $retval;
+                }
+            }
+            else {
+                $self->run_cmd(sprintf("rsync -av '$args->{file}' '$basedir/%s'", $file_basename)) && die 'rsync failed';
+                if ($file_basename =~ /(.*)\.xz$/) {
+                    $self->run_cmd(sprintf("nice ionice unxz -f -k '$basedir/%s'", $file_basename)) unless -e "$basedir$1";
+                    $file_basename = $1;
+                }
+            }
         }
-        if ($args->{backingfile}) {
-            if ($self->vmm_family ne 'vmware') {
-                $file = "/var/lib/libvirt/images/$file";
-                $self->run_cmd(sprintf("qemu-img create '${file}' -f qcow2 -b '$dir/%s'", basename($args->{file})))
-                  && die "qemu-img create with backing file failed";
+        if ($backingfile) {
+            if ($self->vmm_family eq 'vmware') {
+                $file = basename($vmware_disk_path_thinfile);
+            }
+            else {
+                $file = $basedir . $file;
+                $self->run_cmd(sprintf("qemu-img create '${file}' -f qcow2 -b '$basedir/%s'", $file_basename))
+                  && die 'qemu-img create with backing file failed';
             }
         }
         else {    # e.g. cdrom
-            $file = "/var/lib/libvirt/images/" . basename($args->{file});
+            $file = ($self->vmm_family eq 'vmware' ? '' : $basedir) . $file_basename;
         }
     }
 
@@ -349,7 +431,7 @@ sub add_disk {
 
     my $disk = $doc->createElement('disk');
     $disk->setAttribute(type => 'file');
-    if ($args->{cdrom}) {
+    if ($cdrom) {
         $disk->setAttribute(device => 'cdrom');
     }
     else {
@@ -363,7 +445,7 @@ sub add_disk {
     if ($self->vmm_family ne 'vmware') {
         $elem = $doc->createElement('driver');
         $elem->setAttribute(name => 'qemu');
-        if ($args->{cdrom}) {
+        if ($cdrom) {
             $elem->setAttribute(type => 'raw');
         }
         else {
@@ -377,7 +459,7 @@ sub add_disk {
     my $bus_type;
     my $dev_id = $args->{dev_id};
     if ($self->vmm_family eq 'xen') {
-        if ($args->{cdrom}) {
+        if ($cdrom) {
             $dev_type = "sd$dev_id";
             $bus_type = 'scsi';
         }
@@ -389,7 +471,7 @@ sub add_disk {
         $bus_type = 'ide';
     }
     elsif ($self->vmm_family eq 'kvm') {
-        if ($args->{cdrom}) {
+        if ($cdrom) {
             $dev_type = "hd$dev_id";
             $bus_type = 'ide';
         }
@@ -405,7 +487,7 @@ sub add_disk {
 
     $elem = $doc->createElement('source');
     if ($self->vmm_family eq 'vmware') {
-        $elem->setAttribute(file => '[' . get_required_var('VMWARE_DATASTORE') . "] openQA/$file");
+        $elem->setAttribute(file => "[$vmware_datastore] openQA/$file");
     }
     else {
         $elem->setAttribute(file => $file);
@@ -421,16 +503,26 @@ sub add_disk {
     return;
 }
 
+sub virsh {
+    my $virsh = 'virsh';
+    $virsh .= ' ' . get_var('VMWARE_REMOTE_VMM') if get_var('VMWARE_REMOTE_VMM');
+    return $virsh;
+}
+
 sub suspend {
     my ($self) = @_;
-    $self->run_cmd("virsh suspend " . $self->name) && die "Can't suspend VM ";
+    $self->run_cmd(virsh() . " suspend " . $self->name) && die "Can't suspend VM ";
     bmwqemu::diag "VM " . $self->name . " suspended";
 }
 
 sub resume {
     my ($self) = @_;
-    $self->run_cmd("virsh resume " . $self->name) && die "Can't resume VM ";
+    $self->run_cmd(virsh() . " resume " . $self->name) && die "Can't resume VM ";
     bmwqemu::diag "VM " . $self->name . " resumed";
+}
+
+sub get_remote_vmm {
+    return get_var('VMWARE_REMOTE_VMM', '');
 }
 
 sub define_and_start {
@@ -451,22 +543,21 @@ password=" . get_required_var('VMWARE_PASSWORD') . "
 credentials=vmware
 __END"
         );
-        my $user       = get_required_var('VMWARE_USERNAME');
-        my $host       = get_required_var('VMWARE_HOST');
-        my $datacenter = get_required_var('VMWARE_DATACENTER');
-        my $server     = get_required_var('VMWARE_SERVER');
-        $remote_vmm = "-c vpx://$user@$host/$datacenter/$server/?no_verify=1\\&authfile=$libvirtauthfilename ";
+        my $user = get_required_var('VMWARE_USERNAME');
+        my $host = get_required_var('VMWARE_HOST');
+        $remote_vmm = "-c esx://$user\@$host/?no_verify=1\\&authfile=$libvirtauthfilename ";
+        set_var('VMWARE_REMOTE_VMM', $remote_vmm);
     }
 
-    my $instance = $self->instance;
-
-    my $doc = $self->{domainxml};
-
+    my $instance    = $self->instance;
+    my $xmldata     = $self->{domainxml}->toString(2);
     my $xmlfilename = "/var/lib/libvirt/images/" . $self->name . ".xml";
-    my $chan        = $self->{ssh}->channel();
+    my $ret;
+    bmwqemu::diag("Creating libvirt configuration file $xmlfilename:\n$xmldata");
+    my ($ssh, $chan) = $self->backend->run_ssh("cat > $xmlfilename", $self->get_ssh_credentials(), keep_open => 1);
     # scp_put is unfortunately unreliable (RT#61771)
-    $chan->exec("cat > $xmlfilename");
-    $chan->write($doc->toString(2));
+    $chan->write($xmldata) || $ssh->die_with_error();
+    $chan->send_eof();
     $chan->close();
 
     # shut down possibly running previous test (just to be sure) - ignore errors
@@ -476,8 +567,15 @@ __END"
     $self->run_cmd("virsh $remote_vmm undefine --snapshots-metadata " . $self->name . $ignore);
 
     # define the new domain
-    $self->run_cmd("virsh $remote_vmm define $xmlfilename")  && die "virsh define failed";
-    $self->run_cmd("virsh $remote_vmm start " . $self->name) && die "virsh start failed";
+    $self->run_cmd("virsh $remote_vmm define $xmlfilename") && die "virsh define failed";
+    if ($self->vmm_family eq 'vmware') {
+        $self->run_cmd('echo bios.bootDelay = \"10000\" >> /vmfs/volumes/datastore1/openQA/' . $self->name . '.vmx', domain => 'sshVMwareServer');
+    }
+
+    $ret = $self->run_cmd("virsh $remote_vmm start " . $self->name . ' 2> >(tee /tmp/os-autoinst-' . $self->name . '-stderr.log >&2)');
+    bmwqemu::diag("Dump actually used libvirt configuration file " . ($ret ? "(broken)" : "(working)"));
+    $self->run_cmd("virsh $remote_vmm dumpxml " . $self->name);
+    die "virsh start failed" if $ret;
 
     $self->backend->start_serial_grab($self->name);
 
@@ -510,56 +608,41 @@ sub stop_serial_grab {
     $self->backend->stop_serial_grab($self->name);
 }
 
-# In list context returns ($stdout, $stderr) pair. In void (and scalar)
-# context just logs stdout and stderr, returns nothing.
-sub get_ssh_output {
-    my ($chan) = @_;
 
-    my ($stdout, $stderr) = ('', '');
-    while (!$chan->eof) {
-        if (my ($o, $e) = $chan->read2) {
-            $stdout .= $o;
-            $stderr .= $e;
-        }
-    }
-    chomp($stdout, $stderr);
-    bmwqemu::diag "Command's stdout:\n$stdout" if length($stdout);
-    bmwqemu::diag "Command's stderr:\n$stderr" if length($stderr);
-    return $stdout, $stderr if wantarray;
-}
+=head2 run_cmd
 
-# Sends command to libvirt host, logs stdout and stderr of the command,
-# returns exit status.
-#
-# Example:
-#   my $ret = $svirt->run_cmd("virsh snapshot-create-as snap1");
-#   die "snapshot creation failed" unless $ret == 0;
+    $ret = $svirt->run_cmd($cmd [, domain => 'default'] [, wantarray => 0 ]);
+
+With C<<wantarray => 1 >> you will receive a list containing I<exitcode>,
+I<stdout> and I<stderr>.
+
+    ($ret, $stdout, $stderr) = $svirt->run_cmd($cmd, wantarray => 1);
+
+
+Execute the command via SSH on given C<domain> by default it is the host given
+on C<activate()>, normally the libvirt host defined via C<VIRSH_HOSTNAME>,
+C<VIRSH_USERNAME> and C<VIRSH_PASSWORD>.
+The second domain B<sshVMwareServer> is available if C<VIRSH_VMM_FAMILY> is
+B<vmware> and defined via C<VMWARE_HOST>, C<VMWARE_PASSWORD> and 'root' as
+username.
+=cut
 sub run_cmd {
-    my ($self, $cmd) = @_;
-
-    my $chan = $self->{ssh}->channel();
-    $chan->exec($cmd);
-    bmwqemu::diag "Command executed: $cmd";
-    get_ssh_output($chan);
-    $chan->send_eof;
-    my $ret = $chan->exit_status();
-    $chan->close();
-    return $ret;
+    my ($self, $cmd, %args) = @_;
+    return $self->backend->run_ssh_cmd($cmd, $self->get_ssh_credentials($args{domain}), wantarray => $args{wantarray} // 0);
 }
 
-# Executes command and in list context returns pair of standard output and standard error
-# of the command. In void (and scalar) context returns just standard the standard output.
-sub get_cmd_output {
-    my ($self, $cmd, $args) = @_;
+=head2 get_cmd_output
 
-    my $wantarray = $args->{wantarray};
-    my $chan      = $self->{ssh}->channel();
-    $chan->exec($cmd);
-    bmwqemu::diag "Command executed: $cmd";
-    my @cmd_output = get_ssh_output($chan);
-    $chan->send_eof;
-    $chan->close();
-    return $wantarray ? \@cmd_output : $cmd_output[0];
+    $stdout = $svirt->get_cmd_output($cmd , $args = {domain => 'default', wantarray => 0});
+
+With C<<wantarray => 1>> the function will return a reference to a list which
+contains I<stdout> and I<stderr>.
+This function is B<deprecated>, you should use C<<$svirt->run_cmd()>> instead.
+=cut
+sub get_cmd_output {
+    my ($self, $cmd,    $args)   = @_;
+    my (undef, $stdout, $stderr) = $self->backend->run_ssh_cmd($cmd, $self->get_ssh_credentials($args->{domain}), wantarray => 1);
+    return $args->{wantarray} ? [$stdout, $stderr] : $stdout;
 }
 
 1;

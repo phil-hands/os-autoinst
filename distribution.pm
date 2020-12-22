@@ -25,8 +25,9 @@ sub new {
     my ($class) = @_;
 
     my $self = bless {}, $class;
-    $self->{consoles}        = {};
-    $self->{serial_failures} = [];
+    $self->{consoles}          = {};
+    $self->{serial_failures}   = [];
+    $self->{autoinst_failures} = [];
 
 =head2 serial_term_prompt
 
@@ -51,16 +52,17 @@ sub add_console {
     my ($self, $testapi_console, $backend_console, $backend_args) = @_;
 
     my %class_names = (
-        'tty-console'     => 'ttyConsole',
-        'ssh-xterm'       => 'sshXtermVt',
-        'ssh-virtsh'      => 'sshVirtsh',
-        'vnc-base'        => 'vnc_base',
-        'local-Xvnc'      => 'localXvnc',
-        'ssh-iucvconn'    => 'sshIucvconn',
-        'virtio-terminal' => 'virtio_terminal',
-        'amt-sol'         => 'amtSol',
-        'ipmi-sol'        => 'ipmiSol',
-        'ipmi-xterm'      => 'sshXtermIPMI',
+        'tty-console'       => 'ttyConsole',
+        'ssh-xterm'         => 'sshXtermVt',
+        'ssh-virtsh'        => 'sshVirtsh',
+        'ssh-virtsh-serial' => 'sshVirtshSUT',
+        'vnc-base'          => 'vnc_base',
+        'local-Xvnc'        => 'localXvnc',
+        'ssh-iucvconn'      => 'sshIucvconn',
+        'virtio-terminal'   => 'virtio_terminal',
+        'amt-sol'           => 'amtSol',
+        'ipmi-sol'          => 'ipmiSol',
+        'ipmi-xterm'        => 'sshXtermIPMI',
     );
     my $required_type = $class_names{$backend_console} || $backend_console;
     my $location      = "consoles/$required_type.pm";
@@ -105,38 +107,50 @@ sub become_root {
 
 =head2 script_run
 
-script_run($program, [$wait_seconds])
+  script_run($cmd [, timeout => $timeout] [, output => $output] [,quiet => $quiet])
 
-Run I<$program> (by assuming the console prompt and typing the command). After that, echo
+Deprecated mode
+
+  script_run($program, [$timeout])
+
+Run I<$cmd> (by assuming the console prompt and typing the command). After that, echo
 hashed command to serial line and wait for it in order to detect execution is finished.
-To avoid waiting, use I<$wait_seconds> 0.
+To avoid waiting, use I<$timeout> 0.
 
-<Returns> exit code received from I<$program>, or 0 in case of C<not> waiting for I<$program>
+Use C<output> to add a description or a comment of the $cmd.
+
+Use C<quiet> to avoid recording serial_results.
+
+<Returns> exit code received from I<$cmd>, or C<undef> in case of C<not> waiting for I<$cmd>
 to return.
 
 =cut
 
 sub script_run {
-    # start console application
-    my ($self, $cmd, $wait) = @_;
-    $wait //= $bmwqemu::default_timeout;
+    my ($self, $cmd) = splice(@_, 0, 2);
+    my %args = testapi::compat_args(
+        {
+            timeout => $bmwqemu::default_timeout,
+            output  => '',
+            quiet   => undef
+        }, ['timeout'], @_);
 
     if (testapi::is_serial_terminal) {
-        testapi::wait_serial($self->{serial_term_prompt}, undef, 0, no_regex => 1);
+        testapi::wait_serial($self->{serial_term_prompt}, no_regex => 1, quiet => $args{quiet});
     }
     testapi::type_string "$cmd";
-    if ($wait > 0) {
-        my $str = testapi::hashed_string("SR$cmd$wait");
+    if ($args{timeout} > 0) {
+        my $str    = testapi::hashed_string("SR" . $cmd . $args{timeout});
+        my $marker = "; echo $str-\$?-" . ($args{output} ? "Comment: $args{output}" : '');
         if (testapi::is_serial_terminal) {
-            my $marker = " ; echo $str-\$?-";
             testapi::type_string($marker);
-            testapi::wait_serial($cmd . $marker, undef, 0, no_regex => 1);
+            testapi::wait_serial($cmd . $marker, no_regex => 1, quiet => $args{quiet});
             testapi::type_string("\n");
         }
         else {
-            testapi::type_string " ; echo $str-\$?- > /dev/$testapi::serialdev\n";
+            testapi::type_string "$marker > /dev/$testapi::serialdev\n";
         }
-        my $res = testapi::wait_serial(qr/$str-\d+-/, $wait);
+        my $res = testapi::wait_serial(qr/$str-\d+-/, timeout => $args{timeout}, quiet => $args{quiet});
         return unless $res;
         return ($res =~ /$str-(\d+)-/)[0];
     }
@@ -179,6 +193,10 @@ sub script_sudo {
 
 =head2 script_output
 
+    script_output($script [, timeout => ?] [, type_command => ?] [, proceed_on_failure => ?] [, quiet => ?])
+
+Deprecated mode
+
     script_output($script, [ $wait, type_command => ?, proceed_on_failure => ?])
 
 Execute $script on the SUT and return the data written to STDOUT by
@@ -187,19 +205,26 @@ $script. See script_output in the testapi.
 C<proceed_on_failure> - allows to proceed with validation when C<$script> is
 failing (return non-zero exit code)
 
+Use C<quiet> to avoid recording serial_results.
+
 You may be able to avoid overriding this function by setting
 $serial_term_prompt.
 
 =cut
 sub script_output {
-    my ($self, $script, $wait, %args) = @_;
-    my $marker = testapi::hashed_string("SO$script");
-    # 80 is approximate quantity of chars typed during 'curl' approach
-    # if script length is lower there is no point to proceed with more complex solution
-    $args{type_command} //= length($script) < 80;
+    my ($self, $script) = splice(@_, 0, 2);
+    my %args = testapi::compat_args(
+        {
+            timeout            => undef,
+            proceed_on_failure => 0,       # fail on error by default
+            quiet              => undef,
+            # 80 is approximate quantity of chars typed during 'curl' approach
+            # if script length is lower there is no point to proceed with more complex solution
+            type_command => length($script) < 80,
+        }, ['timeout'], @_);
+
+    my $marker      = testapi::hashed_string("SO$script");
     my $script_path = "/tmp/script$marker.sh";
-    # fail on error by default
-    $args{proceed_on_failure} //= 0;
 
     # prevent use of network for offline installations
     if (testapi::get_var('OFFLINE_SUT')) {
@@ -210,12 +235,17 @@ sub script_output {
     if (testapi::is_serial_terminal) {
         my $heretag = 'EOT_' . $marker;
         my $cat     = "cat > $script_path << '$heretag'; echo $marker-\$?-";
-        testapi::wait_serial($self->{serial_term_prompt}, undef, 0, no_regex => 1);
+        testapi::wait_serial($self->{serial_term_prompt}, no_regex => 1, quiet => $args{quiet});
+        bmwqemu::log_call("Content of $script_path :\n \"$cat\" \n");
         testapi::type_string($cat . "\n");
-        testapi::wait_serial("$cat", undef, 0, no_regex => 1);
+        testapi::wait_serial("$cat", no_regex => 1, quiet => $args{quiet});
+        # Wait for input prompt of here tag before typing $script. This avoids
+        # messy output, like duplicate output of $script. We do this in a second
+        # wait_serial() call, to avoid issues during new line detection.
+        testapi::wait_serial('> ', no_regex => 1, quiet => $args{quiet});
         testapi::type_string("$script\n$heretag\n");
-        testapi::wait_serial("> $heretag", undef, 0, no_regex => 1);
-        testapi::wait_serial("$marker-0-");
+        testapi::wait_serial("> $heretag", no_regex => 1, quiet => $args{quiet});
+        testapi::wait_serial("$marker-0-", quiet => $args{quiet});
     }
     elsif ($args{type_command}) {
         my $cat = "cat - > $script_path;\n";
@@ -235,17 +265,17 @@ sub script_output {
     # unambiguously separate the expected output from other content that we
     # might encounter on the serial device depending on how it is used in the
     # SUT
-    my $shell_cmd = testapi::is_serial_terminal() ? 'bash -oe pipefail' : 'bash -eox pipefail';
+    my $shell_cmd  = testapi::is_serial_terminal() ? 'bash -oe pipefail' : 'bash -eox pipefail';
     my $run_script = "echo $marker; $shell_cmd $script_path ; echo SCRIPT_FINISHED$marker-\$?-";
     if (testapi::is_serial_terminal) {
-        testapi::wait_serial($self->{serial_term_prompt}, undef, 0, no_regex => 1);
+        testapi::wait_serial($self->{serial_term_prompt}, no_regex => 1, quiet => $args{quiet});
         testapi::type_string("$run_script\n");
-        testapi::wait_serial($run_script, undef, 0, no_regex => 1);
+        testapi::wait_serial($run_script, no_regex => 1, quiet => $args{quiet});
     }
     else {
         testapi::type_string("($run_script) | tee /dev/$testapi::serialdev\n");
     }
-    my $output = testapi::wait_serial("SCRIPT_FINISHED$marker-\\d+-", $wait, 0, record_output => 1)
+    my $output = testapi::wait_serial("SCRIPT_FINISHED$marker-\\d+-", timeout => $args{timeout}, record_output => 1, quiet => $args{quiet})
       || croak "script timeout: $script";
 
     if ($output !~ "SCRIPT_FINISHED$marker-0-") {
@@ -259,7 +289,7 @@ sub script_output {
     }
 
     # and the markers including internal exit catcher
-    my $out = $output =~ /$marker(?<expected_output>.+)SCRIPT_FINISHED$marker-0-/s ? $+ : '';
+    my $out = $output =~ /$marker(?<expected_output>.+)SCRIPT_FINISHED$marker-\d+-/s ? $+ : '';
     # trim whitespaces
     $out =~ s/^\s+|\s+$//g;
     return $out;
@@ -287,6 +317,28 @@ sub set_expected_serial_failures {
     $self->{serial_failures} = $failures;
 }
 
+=head2 set_expected_autoinst_failures
+
+    set_expected_autoinst_failures($failures)
+
+Define the patterns to look for in the os-autoinst-log.txt
+Each pattern comes along with a type either I<hard> or I<soft> and a message,
+for instance, to label the match with a bug/ticket
+
+Example:
+    set_expected_serial_failures([
+        { type => 'soft', message => 'Message 1', pattern => qr/Pattern1/ },
+        { type => 'soft', message => 'Message 2', pattern => qr/Pattern2/ },
+        { type => 'hard', message => 'Message 3', pattern => qr/Pattern3/ },]
+    );
+
+=cut
+sub set_expected_autoinst_failures {
+    my ($self, $failures) = @_;
+
+    $self->{autoinst_failures} = $failures;
+}
+
 # override
 sub activate_console {
     my ($self, $console) = @_;
@@ -298,4 +350,3 @@ sub console_selected {
 }
 
 1;
-# vim: set sw=4 et:

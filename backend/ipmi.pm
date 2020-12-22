@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2015 SUSE LLC
+# Copyright © 2012-2020 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -15,24 +15,17 @@
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 
 package backend::ipmi;
+
 use strict;
+use warnings;
+use autodie ':all';
+
 use base 'backend::baseclass';
-require File::Temp;
-use File::Temp ();
-use Time::HiRes qw(sleep gettimeofday);
-use IO::Select;
-use IO::Socket::UNIX 'SOCK_STREAM';
-use IO::Handle;
-use Data::Dumper;
-use POSIX qw(strftime :sys_wait_h);
-use JSON;
-require Carp;
-use Fcntl;
-use bmwqemu qw(fileContent diag save_vars diag);
+
+use Time::HiRes qw(sleep);
 use testapi 'get_required_var';
 use IPC::Run ();
 require IPC::System::Simple;
-use autodie ':all';
 
 sub new {
     my $class = shift;
@@ -42,22 +35,32 @@ sub new {
 
 sub ipmi_cmdline {
     my ($self) = @_;
-
+    get_required_var("IPMI_$_") foreach qw(HOSTNAME USER PASSWORD);
     return ('ipmitool', '-I', 'lanplus', '-H', $bmwqemu::vars{IPMI_HOSTNAME}, '-U', $bmwqemu::vars{IPMI_USER}, '-P', $bmwqemu::vars{IPMI_PASSWORD});
 }
 
 sub ipmitool {
-    my ($self, $cmd) = @_;
+    my ($self, $cmd, %args) = @_;
+    $args{tries} //= 1;
 
     my @cmd = $self->ipmi_cmdline();
     push(@cmd, split(/ /, $cmd));
 
     my ($stdin, $stdout, $stderr, $ret);
-    $ret = IPC::Run::run(\@cmd, \$stdin, \$stdout, \$stderr);
+    # Mitigate occasional failures of impitool due to self-tests/self-reboots of
+    # the IPMI controller by a simple sleep/retry mechanism.
+    my @tries = (1 .. $args{tries});
+    for (@tries) {
+        $ret = IPC::Run::run(\@cmd, \$stdin, \$stdout, \$stderr);
+        if ($ret == 0) {
+            $self->dell_sleep;
+            last;
+        } else {
+            sleep 4;
+        }
+    }
     chomp $stdout;
     chomp $stderr;
-
-    $self->dell_sleep;
 
     die join(' ', @cmd) . ": $stderr" unless ($ret);
     bmwqemu::diag("IPMI: $stdout");
@@ -74,18 +77,21 @@ sub dell_sleep {
 sub restart_host {
     my ($self) = @_;
 
-    $self->ipmitool("chassis power off");
-    while (1) {
-        sleep(3);
-        my $stdout = $self->ipmitool('chassis power status');
-        last if $stdout =~ m/is off/;
-        $self->ipmitool('chassis power off');
+    my $stdout = $self->ipmitool('chassis power status', tries => 3);
+    if ($stdout !~ m/is off/) {
+        $self->ipmitool("chassis power off");
+        while (1) {
+            sleep(3);
+            my $stdout = $self->ipmitool('chassis power status', tries => 3);
+            last if $stdout =~ m/is off/;
+            $self->ipmitool('chassis power off');
+        }
     }
 
     $self->ipmitool("chassis power on");
     while (1) {
         sleep(3);
-        my $ret = $self->ipmitool('chassis power status');
+        my $ret = $self->ipmitool('chassis power status', tries => 3);
         last if $ret =~ m/is on/;
         $self->ipmitool('chassis power on');
     }
@@ -94,13 +100,16 @@ sub restart_host {
 sub do_start_vm {
     my ($self) = @_;
 
+    # reset ipmi main board if switch on
+    # We may need this IPMI_BACKEND_MC_RESET setting to tune differently
+    # on different ipmi workers according to different ipmi machines' behavior.
+    # It is expected generally that ipmi machine's stability is higher with this mc reset.
+    # However there maybe exceptions on machines from different vendors.
+    # So keep it for flexibility.
+    $self->do_mc_reset if $bmwqemu::vars{IPMI_BACKEND_MC_RESET};
     $self->get_mc_status;
-    $self->restart_host;
-
-    # truncate the serial file
-    open(my $sf, '>', $self->{serialfile});
-    close($sf);
-
+    $self->restart_host unless $bmwqemu::vars{IPMI_DO_NOT_RESTART_HOST};
+    $self->truncate_serial_file;
     my $sol = $testapi::distri->add_console('sol', 'ipmi-xterm');
     $sol->backend($self);
     return {};
@@ -109,26 +118,21 @@ sub do_start_vm {
 sub do_stop_vm {
     my ($self) = @_;
 
-    if (!$bmwqemu::vars{IPMI_DO_NOT_POWER_OFF}) {
-        $self->ipmitool("chassis power off");
-    }
-    $self->deactivate_console({testapi_console => 'sol'});
+    $self->ipmitool("chassis power off") unless $bmwqemu::vars{IPMI_DO_NOT_POWER_OFF};
+    $self->deactivate_console({testapi_console => 'sol'}) if defined $testapi::distri->{consoles}->{sol};
     return {};
 }
 
 sub is_shutdown {
     my ($self) = @_;
-    my $ret = $self->ipmitool('chassis power status');
+    my $ret = $self->ipmitool('chassis power status', tries => 3);
     return $ret =~ m/is off/;
 }
 
 sub check_socket {
     my ($self, $fh, $write) = @_;
 
-    if ($self->check_ssh_serial($fh)) {
-        return 1;
-    }
-    return $self->SUPER::check_socket($fh, $write);
+    return $self->check_ssh_serial($fh) || $self->SUPER::check_socket($fh, $write);
 }
 
 sub get_mc_status {
@@ -136,9 +140,58 @@ sub get_mc_status {
 
     $self->ipmitool("mc guid");
     $self->ipmitool("mc info");
-    $self->ipmitool("mc selftest");
+    $self->ipmitool("mc selftest") unless $bmwqemu::vars{IPMI_SKIP_SELFTEST};
+}
+
+sub do_mc_reset {
+    my ($self) = @_;
+
+    # deactivate sol console before doing mc reset because it breaks sol connection
+    if (defined $testapi::distri->{consoles}->{sol}) {
+        bmwqemu::diag("Before doing mc reset, sol console exists, so cleanup it");
+        $testapi::distri->{consoles}->{sol}->reset();
+        bmwqemu::diag("sol console reset done");
+        $self->deactivate_console({testapi_console => 'sol'});
+        bmwqemu::diag("deactivate console sol done");
+    }
+
+    # during the eval execution of following commands, SIG{__DIE__} will definitely be triggered, let it go
+    local $SIG{__DIE__} = {};
+
+    # mc reset cmd should return immediately, try maximum 5 times to ensure cmd executed
+    my $max_tries = 5;
+    for (1 .. $max_tries) {
+        eval { $self->ipmitool("mc reset cold"); };
+        if ($@) {
+            bmwqemu::diag("IPMI mc reset failure: $@");
+        }
+        else {
+            bmwqemu::diag("IPMI mc reset success!");
+            # wait seconds until mc reset really sent to board
+            sleep 10;
+            bmwqemu::diag("sleep 10 ends, will do ping");
+            # check until  mc reset is done and ipmi recovered
+            my $count    = 0;
+            my $timeout  = 60;
+            my $ping_cmd = "ping -c1 " . $bmwqemu::vars{IPMI_HOSTNAME};
+            while ($count++ < $timeout) {
+                eval { system($ping_cmd); };
+                if (!$@) {
+                    # ping pass, check ipmitool function normally
+                    eval { $self->ipmitool('chassis power status', tries => 3); };
+                    if (!$@) {
+                        # ipmitool is recovered completely
+                        bmwqemu::diag("IPMI: ipmitool is recovered after mc reset!");
+                        return;
+                    }
+                }
+                sleep 3;
+            }
+        }
+        sleep 3;
+    }
+
+    die "IPMI mc reset failure after $max_tries tries! Exit...";
 }
 
 1;
-
-# vim: set sw=4 et:

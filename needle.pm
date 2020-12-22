@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2017 SUSE LLC
+# Copyright © 2012-2020 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -18,75 +18,106 @@ package needle;
 
 use strict;
 use warnings;
+use autodie ':all';
+
+use Cwd 'cwd';
 use File::Find;
 use File::Spec;
-use JSON;
+use Mojo::File;
+use Mojo::JSON 'decode_json';
+use Cpanel::JSON::XS ();
 use File::Basename;
+use Try::Tiny;
 require IPC::System::Simple;
-use autodie ':all';
 use OpenQA::Benchmark::Stopwatch;
+use OpenQA::Isotovideo::Utils 'checkout_git_refspec';
 
 our %needles;
 our %tags;
-our $needledir;
 our $cleanuphandler;
+
+my $needles_dir;
+
+sub is_click_point_valid {
+    my ($click_point) = @_;
+    return (ref $click_point eq 'HASH'
+          && $click_point->{xpos}
+          && $click_point->{ypos})
+      || $click_point eq 'center';
+}
 
 sub new {
     my ($classname, $jsonfile) = @_;
 
+    die 'needles not initialized via needle::init() before needle constructor called' unless defined $needles_dir;
+
     my $json;
     if (ref $jsonfile eq 'HASH') {
-        $json = $jsonfile;
-        $jsonfile = $json->{file} || File::Spec->catfile($needledir, $json->{name} . '.json');
+        $json     = $jsonfile;
+        $jsonfile = $json->{file} || File::Spec->catfile($needles_dir, $json->{name} . '.json');
     }
 
     my $self = {};
-    if (index($jsonfile, $bmwqemu::vars{PRJDIR}) == 0) {
-        $self->{file} = substr($jsonfile, length($bmwqemu::vars{PRJDIR}) + 1);
+
+    # locate the needle's JSON file within the needle directory
+    # - This code initializes $json->{file} so it contains the path within the needle directory.
+    # - $jsonfile is re-assigned to contain the absolute path the the JSON file.
+    # - The needle must be within the needle directory.
+    if (index($jsonfile, $needles_dir) == 0) {
+        $self->{file} = substr($jsonfile, length($needles_dir) + 1);
     }
-    elsif (-f File::Spec->catfile($bmwqemu::vars{PRJDIR}, $jsonfile)) {
+    elsif (-f File::Spec->catfile($needles_dir, $jsonfile)) {
         # json file path already relative
         $self->{file} = $jsonfile;
-        $jsonfile = File::Spec->catfile($bmwqemu::vars{PRJDIR}, $jsonfile);
+        $jsonfile = File::Spec->catfile($needles_dir, $jsonfile);
     }
     else {
-        die "Needle $jsonfile is not under project directory $bmwqemu::vars{PRJDIR}";
+        die "Needle $jsonfile is not under needle directory $needles_dir";
     }
 
-    # $json->{file} contains path relative to $bmwqemu::vars{PRJDIR}
-    # $jsonfile contains absolute path within $bmwqemu::vars{PRJDIR}
-
     if (!$json) {
-        local $/;
-        open(my $fh, '<', $jsonfile);
-        $json = decode_json(<$fh>);
-        close($fh);
-        if (!$json || $@) {
-            warn "broken json $jsonfile: $@";
-            return;
+        try {
+            $json = decode_json(Mojo::File->new($jsonfile)->slurp);
         }
+        catch {
+            warn "broken json $jsonfile: $_";
+        };
+        return undef unless $json;
     }
 
     $self->{tags}       = $json->{tags}       || [];
     $self->{properties} = $json->{properties} || [];
 
     my $gotmatch;
-    for my $area (@{$json->{area}}) {
-        my $a = {};
+    my $got_click_point;
+    for my $area_from_json (@{$json->{area}}) {
+        my $area = {};
         for my $tag (qw(xpos ypos width height)) {
-            $a->{$tag} = $area->{$tag} || 0;
+            $area->{$tag} = $area_from_json->{$tag} || 0;
         }
         for my $tag (qw(processing_flags max_offset)) {
-            $a->{$tag} = $area->{$tag} if $area->{$tag};
+            $area->{$tag} = $area_from_json->{$tag} if $area_from_json->{$tag};
         }
-        $a->{match} = $area->{match} if $area->{match};
-        $a->{type}   = $area->{type}   || 'match';
-        $a->{margin} = $area->{margin} || 50;
+        $area->{match}  = $area_from_json->{match} if $area_from_json->{match};
+        $area->{type}   = $area_from_json->{type}   || 'match';
+        $area->{margin} = $area_from_json->{margin} || 50;
+        if (my $click_point = $area_from_json->{click_point}) {
+            if ($got_click_point) {
+                warn "$jsonfile has more than one area with a click point\n";
+                return;
+            }
+            if (!is_click_point_valid($click_point)) {
+                warn "$jsonfile has an area with invalid click point\n";
+                return;
+            }
+            $got_click_point = 1;
+            $area->{click_point} = $click_point;
+        }
 
-        $gotmatch = 1 if $a->{type} =~ /match|ocr/;
+        $gotmatch = 1 if $area->{type} =~ /match|ocr/;
 
         $self->{area} ||= [];
-        push @{$self->{area}}, $a;
+        push @{$self->{area}}, $area;
     }
 
     # one match is mandatory
@@ -114,18 +145,18 @@ sub save {
     my ($self, $fn) = @_;
     $fn ||= $self->{file};
     my @area;
-    for my $a (@{$self->{area}}) {
-        my $aa = {};
+    for my $area_from_json (@{$self->{area}}) {
+        my $area = {};
         for my $tag (qw(xpos ypos width height max_offset processing_flags match type margin)) {
-            $aa->{$tag} = $a->{$tag} if defined $a->{$tag};
+            $area->{$tag} = $area_from_json->{$tag} if defined $area_from_json->{$tag};
         }
-        push @area, $aa;
+        push @area, $area;
     }
-    my $json = JSON->new->pretty->utf8->canonical->encode(
+    my $json = Cpanel::JSON::XS->new->pretty->utf8->canonical->encode(
         {
             tags       => [sort(@{$self->{tags}})],
             area       => \@area,
-            properties => [sort(@{$self->{properties}})],
+            properties => [$self->{properties}],
         });
     open(my $fh, '>', $fn);
     print $fh $json;
@@ -155,31 +186,93 @@ sub register {
     }
 }
 
+sub _load_image {
+    my ($self, $image_path) = @_;
+
+    # read PNG file measuring required time
+    my $watch = OpenQA::Benchmark::Stopwatch->new();
+    $watch->start();
+    my $image = tinycv::read($image_path);
+    $watch->stop();
+    if ($watch->as_data()->{total_time} > 0.1) {
+        bmwqemu::diag(sprintf("load of $image_path took %.2f seconds", $watch->as_data()->{total_time}));
+    }
+    return undef unless $image;
+
+    # call replacerect for exclude areas
+    for my $area (@{$self->{area}}) {
+        next unless $area->{type} eq 'exclude';
+        $image->replacerect($area->{xpos}, $area->{ypos}, $area->{width}, $area->{height});
+    }
+
+    return {
+        image      => $image,
+        image_path => $image_path,
+    };
+}
+
+my %image_cache;
+my $image_cache_tick = 0;
+
+sub _load_image_with_caching {
+    my ($self) = @_;
+
+    # insert newly loaded image to cache or recycle previously cached image
+    my $image_path       = $self->{png};
+    my $image_cache_item = $image_cache{$image_path};
+    if (!$image_cache_item) {
+        my $new_image_cache_item = $self->_load_image($image_path);
+        return undef unless $new_image_cache_item;
+
+        $image_cache_item = $image_cache{$image_path} = $new_image_cache_item;
+    }
+
+    $image_cache_item->{last_use} = ++$image_cache_tick;
+
+    return $image_cache_item->{image};
+}
+
+sub clean_image_cache {
+    my ($limit) = @_;
+    $limit //= 30;
+
+    # compute the number of images to delete
+    my @cache_items = values %image_cache;
+    my $cache_size  = scalar @cache_items;
+    my $to_delete   = $cache_size - $limit;
+    return unless $to_delete > 0 && $to_delete <= $cache_size;
+
+    # sort the cache items by their last use (ascending)
+    my @sorted_cache_items = sort { $a->{last_use} <=> $b->{last_use} } @cache_items;
+
+    # determine the minimum last use to lower the cache tick (so it won't overflow)
+    my $min_last_use = $to_delete == $cache_size ? $image_cache_tick : $sorted_cache_items[$to_delete]->{last_use};
+    $image_cache_tick -= $min_last_use;
+
+    my $index = -1;
+    for my $image_cache_item (@sorted_cache_items) {
+        if (++$index < $to_delete) {
+            # delete cache items up to the number of items to delete
+            delete $image_cache{$image_cache_item->{image_path}};
+        }
+        else {
+            # adapt last_use of items to keep to new $image_cache_tick
+            $image_cache_item->{last_use} -= $min_last_use;
+        }
+    }
+}
+
+sub image_cache_size {
+    return scalar keys %image_cache;
+}
+
 sub get_image {
     my ($self, $area) = @_;
 
-    if (!$self->{img}) {
-        my $watch = OpenQA::Benchmark::Stopwatch->new();
-        $watch->start();
-        $self->{img} = tinycv::read($self->{png});
-        $watch->stop();
-
-        if ($watch->as_data()->{total_time} > 0.1) {
-            bmwqemu::diag(sprintf("load of $self->{png} took %.2f seconds", $watch->as_data()->{total_time}));
-        }
-
-        for my $a (@{$self->{area}}) {
-            next unless $a->{type} eq 'exclude';
-            $self->{img}->replacerect($a->{xpos}, $a->{ypos}, $a->{width}, $a->{height});
-        }
-    }
-
-    return $self->{img} unless $area;
-
-    if (!$area->{img}) {
-        $area->{img} = $self->{img}->copyrect($area->{xpos}, $area->{ypos}, $area->{width}, $area->{height});
-    }
-    return $area->{img};
+    my $image = $self->_load_image_with_caching;
+    return undef  unless $image;
+    return $image unless $area;
+    return $area->{img} //= $image->copyrect($area->{xpos}, $area->{ypos}, $area->{width}, $area->{height});
 }
 
 sub has_tag {
@@ -191,11 +284,25 @@ sub has_tag {
 }
 
 sub has_property {
-    my ($self, $tag) = @_;
-    for my $t (@{$self->{properties}}) {
-        return 1 if ($t eq $tag);
+    my ($self, $property_name) = @_;
+
+    return grep { ref($_) eq "HASH" ? $_->{name} eq $property_name : $_ eq $property_name } @{$self->{properties}};
+}
+
+sub get_property_value {
+    my ($self, $property_name) = @_;
+
+    for my $property (@{$self->{properties}}) {
+        if (ref($property) eq "HASH") {
+            return $property->{value} if ($property->{name} eq $property_name);
+        }
     }
-    return 0;
+    if ($property_name eq "workaround") {
+        if ($self->{name} =~ /\S+\-(bsc|poo|bnc|boo)(\d+)\-\S+/) {
+            return $1 . "#" . $2;
+        }
+    }
+    return undef;
 }
 
 sub TO_JSON {
@@ -213,25 +320,35 @@ sub wanted_ {
     }
 }
 
-sub init {
-    ($needledir) = @_;
+sub default_needles_dir {
+    return "$bmwqemu::vars{PRODUCTDIR}/needles";
+}
 
-    $needledir //= "$bmwqemu::vars{PRODUCTDIR}/needles/";
-    -d $needledir || die "needledir not found: $needledir (check vars.json?)";
+sub init {
+    $needles_dir = ($bmwqemu::vars{NEEDLES_DIR} // default_needles_dir);
+    $needles_dir = File::Spec->catdir($bmwqemu::vars{CASEDIR}, $needles_dir) unless -d $needles_dir;
+    die "needles_dir not found: $needles_dir (check vars.json?)" unless -d $needles_dir;
+    $bmwqemu::vars{NEEDLES_GIT_HASH} = checkout_git_refspec($needles_dir => 'NEEDLES_GIT_REFSPEC');
 
     %needles = ();
     %tags    = ();
-    bmwqemu::diag("init needles from $needledir");
-    find({no_chdir => 1, wanted => \&wanted_, follow => 1}, $needledir);
+    bmwqemu::diag("init needles from $needles_dir");
+    find({no_chdir => 1, wanted => \&wanted_, follow => 1}, $needles_dir);
     bmwqemu::diag(sprintf("loaded %d needles", scalar keys %needles));
 
     if ($cleanuphandler) {
         &$cleanuphandler();
     }
+
+    return $needles_dir;
 }
 
+sub needles_dir { $needles_dir; }
+
+sub set_needles_dir { ($needles_dir) = @_; }
+
 sub tags {
-    my ($wanted) = @_;
+    my ($wanted)  = @_;
     my @wanted    = split(/ /, $wanted);
     my $first_tag = shift @wanted;
     my $goods     = $tags{$first_tag};
@@ -258,6 +375,3 @@ sub all {
 }
 
 1;
-
-# vim: set sw=4 et:
-

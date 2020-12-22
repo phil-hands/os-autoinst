@@ -1,4 +1,4 @@
-# Copyright © 2012-2017 SUSE LLC
+# Copyright © 2012-2020 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -14,14 +14,16 @@
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 
 package consoles::amtSol;
-use base 'consoles::console';
 
 use strict;
 use warnings;
-require IPC::System::Simple;
 use autodie ':all';
+
+use base 'consoles::console';
+
+require IPC::System::Simple;
 use POSIX '_exit';
-use bmwqemu 'diag';
+use bmwqemu;
 use IO::Pipe;
 
 sub activate {
@@ -93,15 +95,13 @@ sub disable {
     return unless $self->{serialpid};
     $self->{serial_pipe}->print("GO!\n");
     $self->{serial_pipe}->close;
-    bmwqemu::diag "killing amtterm $self->{serialpid}";
+    bmwqemu::diag "waiting for termination of amtterm $self->{serialpid}";
     my $ret = waitpid($self->{serialpid}, 0);
     $self->{serialpid} = undef;
     return $ret;
 }
 
-sub screen {
-    # we have no screen
-    return;
-}
+# we have no screen
+sub screen { }
 
 1;

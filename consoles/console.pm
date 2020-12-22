@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2015 SUSE LLC
+# Copyright © 2012-2020 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -25,13 +25,17 @@ Consoles should implement disable and reset if necessary as well as a number
 of other functions. See vnc_base and virtio_terminal to see how this works.
 
 =cut
+
 package consoles::console;
+
 use strict;
 use warnings;
-require IPC::System::Simple;
 use autodie ':all';
+use testapi 'check_var';
 
+require IPC::System::Simple;
 use Class::Accessor 'antlers';
+
 has backend => (is => "rw");
 
 sub new {
@@ -45,7 +49,10 @@ sub new {
 }
 
 sub init {
-    # nothing fancy
+    my ($self) = @_;
+    # Special keys like Ctrl-Alt-Fx are not passed to the VM by xfreerdp.
+    # That means switch from graphical to console is not possible on Hyper-V.
+    $self->{console_hotkey} = check_var('VIRSH_VMM_FAMILY', 'hyperv') ? 'alt-f' : 'ctrl-alt-f';
 }
 
 # SUT was e.g. rebooted
@@ -61,22 +68,8 @@ sub screen {
     return;
 }
 
-# helper function
-sub sshCommand {
-    my ($self, $username, $host, $gui) = @_;
-
-    my $sshopts = "-o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -o PubkeyAuthentication=no $username\@$host";
-
-    if ($gui) {
-        $sshopts = "-X $sshopts";
-    }
-
-    return "ssh $sshopts; read";
-}
-
 # to be overloaded
-sub trigger_select {
-}
+sub trigger_select { }
 
 sub select {
     my ($self) = @_;
@@ -92,22 +85,15 @@ sub select {
     return $activated;
 }
 
-sub activate {
-    my ($self) = @_;
-    return;
-}
+sub activate { }
 
-sub is_serial_terminal {
-    return 0;
-}
+sub is_serial_terminal { 0 }
 
 sub set_args {
     my ($self, %args) = @_;
 
     my $my_args = $self->{args};
-    for my $arg (keys %args) {
-        $my_args->{$arg} = $args{$arg};
-    }
+    $self->{args}->{$_} = $args{$_} for (keys %args);
     # no need to send changes to right process; console proxy already takes care
     # that this method is called in the right process
 }
@@ -118,6 +104,12 @@ sub set_tty {
     $self->{args}->{tty} = $tty;
     # no need to send changes to right process; console proxy already takes care
     # that this method is called in the right process
+}
+
+sub console_key {
+    my ($self) = @_;
+    return undef unless $self->{console_hotkey} && $self->{args}->{tty};
+    return $self->{console_hotkey} . $self->{args}->{tty};
 }
 
 1;

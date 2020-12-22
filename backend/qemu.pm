@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2017 SUSE LLC
+# Copyright © 2012-2020 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -15,25 +15,29 @@
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 
 package backend::qemu;
+
 use strict;
+use warnings;
+use autodie ':all';
+
 use base 'backend::virt';
+
+use File::Basename 'dirname';
 use File::Path 'mkpath';
 use File::Spec;
 use File::Which;
 use Time::HiRes qw(sleep gettimeofday);
-use IO::Select;
 use IO::Socket::UNIX 'SOCK_STREAM';
 use IO::Handle;
-use POSIX qw(strftime :sys_wait_h);
-use JSON;
+use POSIX qw(strftime :sys_wait_h mkfifo);
+use Mojo::JSON;
 use Carp;
 use Fcntl;
 use Net::DBus;
 use bmwqemu qw(fileContent diag save_vars);
 require IPC::System::Simple;
-use autodie ':all';
 use Try::Tiny;
-use osutils qw(find_bin gen_params qv simple_run runcmd);
+use osutils qw(find_bin gen_params qv run_diag runcmd);
 use List::Util 'max';
 use Data::Dumper;
 use Mojo::IOLoop::ReadWriteProcess::Session 'session';
@@ -68,13 +72,22 @@ sub raw_alive { shift->{proc}->_process->is_running }
 sub _wrap_hmc {
     my $cmdline = shift;
     return {
-        execute => 'human-monitor-command',
+        execute   => 'human-monitor-command',
         arguments => {'command-line' => $cmdline}};
 }
+
+# poo#66667: Since qemu 4.2, -audiodev is required to record sounds, as we need an audiodev id for 'wavcapture'
+sub requires_audiodev {
+    my ($self) = @_;
+    return (version->declare($self->{qemu_version}) ge version->declare(4.2));
+}
+
 sub start_audiocapture {
     my ($self, $args) = @_;
 
-    $self->handle_qmp_command(_wrap_hmc("wavcapture $args->{filename} 44100 16 1"));
+    # poo#66667: an audiodev id is required by wavcapture when audiodev is used
+    my $audiodev_id = 'snd0' if $self->requires_audiodev;
+    $self->handle_qmp_command(_wrap_hmc("wavcapture $args->{filename} $audiodev_id 44100 16 1"));
 }
 
 sub stop_audiocapture {
@@ -84,19 +97,14 @@ sub stop_audiocapture {
 }
 
 sub power {
-
     # parameters: acpi, reset, (on), off
     my ($self, $args) = @_;
-    my $action = $args->{action};
-    if ($action eq 'acpi') {
-        $self->handle_qmp_command({excecute => 'system_powerdown'});
-    }
-    elsif ($action eq 'reset') {
-        $self->handle_qmp_command({execute => 'system_reset'});
-    }
-    elsif ($action eq 'off') {
-        $self->handle_qmp_command({execute => 'quit'});
-    }
+    my %action_to_cmd = (
+        acpi  => 'system_powerdown',
+        reset => 'system_reset',
+        off   => 'quit',
+    );
+    $self->handle_qmp_command({execute => $action_to_cmd{$args->{action}}});
 }
 
 sub eject_cd {
@@ -118,71 +126,80 @@ sub do_start_vm {
     return {};
 }
 
-sub kill_qemu {
+sub stop_qemu {
     my ($self) = (@_);
-    $self->{proc}->_process->stop;
-    $self->_kill_children_processes;
+    $self->{proc}->stop_qemu;
+    $self->delete_virtio_console_fifo();
+    $self->_stop_children_processes;
+}
+
+sub _dbus_do_call {
+    my ($self, $fn, @args) = @_;
+    $self->{dbus}         ||= Net::DBus->system;
+    $self->{dbus_service} ||= $self->{dbus}->get_service("org.opensuse.os_autoinst.switch");
+    $self->{dbus_object}  ||= $self->{dbus_service}->get_object("/switch", "org.opensuse.os_autoinst.switch");
+    $self->{dbus_object}->$fn(@args);
 }
 
 sub _dbus_call {
-    my $self = shift;
-    my $fn   = shift;
-    my @args = @_;
-
+    my ($self, $fn, @args) = @_;
     my ($rt, $message);
     eval {
         # do not die on unconfigured service
         local $SIG{__DIE__};
-
-        $self->{dbus}         ||= Net::DBus->system;
-        $self->{dbus_service} ||= $self->{dbus}->get_service("org.opensuse.os_autoinst.switch");
-        $self->{dbus_object}  ||= $self->{dbus_service}->get_object("/switch", "org.opensuse.os_autoinst.switch");
-
-        ($rt, $message) = $self->{dbus_object}->$fn(@args);
+        ($rt, $message) = $self->_dbus_do_call($fn, @args);
         chomp $message;
-        if ($rt != 0) {
-            bmwqemu::diag "Failed to run dbus command '$fn' with arguments '@args'" . " : " . $message;
-        }
+        die $message unless $rt == 0;
     };
-    print "$@\n" if ($@);
-
-    return ($rt, $message, ($@) x !!($@));
+    my $error = $@;
+    if ($error) {
+        my $msg = "Open vSwitch command '$fn' with arguments '@args' failed: $error";
+        die "$msg\n" unless $bmwqemu::vars{QEMU_NON_FATAL_DBUS_CALL};
+        bmwqemu::diag $msg;
+    }
+    return ($rt, $message, ($error) x !!($error));
 }
 
 sub do_stop_vm {
     my $self = shift;
-    $self->{proc}->save_state();
-    $self->kill_qemu;
+
+    my $proc = $self->{proc};
+    if ($bmwqemu::vars{QEMU_WAIT_FINISH}) {
+        # wait until QEMU finishes on its own; used in t/18-qemu-options.t
+        if (my $qemu_pid = $proc->qemu_pid) {
+            waitpid $qemu_pid, 0;
+        }
+    }
+    $proc->save_state;
+    $self->stop_qemu;
 }
 
 sub can_handle {
     my ($self, $args) = @_;
     my $vars = \%bmwqemu::vars;
 
-    if ($args->{function} eq 'snapshots') {
-        return if $vars->{QEMU_DISABLE_SNAPSHOTS};
-
-        my $nvme = $vars->{HDDMODEL} eq 'nvme';
-        for my $i (1 .. $vars->{NUMDISKS}) {
-            last if $nvme;
-            $nvme = (defined $vars->{"HDDMODEL_$i"} && $vars->{"HDDMODEL_$i"} eq 'nvme');
-        }
-        if ($nvme) {
-            bmwqemu::fctwarn('NVMe drives can not be migrated which is required for snapshotting')
-              unless $args->{no_warn};
-            return;
-        }
-
-        return {ret => 1};
+    return unless $args->{function} eq 'snapshots';
+    return if $vars->{QEMU_DISABLE_SNAPSHOTS};
+    my $nvme = $vars->{HDDMODEL} eq 'nvme';
+    for my $i (1 .. $vars->{NUMDISKS}) {
+        last if $nvme;
+        $nvme = (defined $vars->{"HDDMODEL_$i"} && $vars->{"HDDMODEL_$i"} eq 'nvme');
     }
-    return;
+    if ($nvme) {
+        bmwqemu::fctwarn('NVMe drives can not be migrated which is required for snapshotting')
+          unless $args->{no_warn};
+        return;
+    }
+
+    return {ret => 1};
 }
 
 sub open_file_and_send_fd_to_qemu {
     my ($self, $path, $fdname) = @_;
     my $rsp;
 
-    my $fd = POSIX::open($path, &POSIX::O_CREAT | &POSIX::O_RDWR);
+    mkpath(dirname($path));
+    my $fd = POSIX::open($path, POSIX::O_CREAT() | POSIX::O_RDWR());
     die "Failed to open $path: $!" unless (defined $fd);
 
     $rsp = $self->handle_qmp_command(
@@ -203,7 +220,7 @@ sub set_migrate_capability {
                 capabilities => [
                     {
                         capability => $name,
-                        state => $state ? JSON::true : JSON::false,
+                        state      => $state ? Mojo::JSON::true : Mojo::JSON::false,
                     }]}
         },
         fatal => 1
@@ -214,12 +231,10 @@ sub _wait_while_status_is {
     my ($self, $status, $timeout, $fail_msg) = @_;
 
     my $rsp = $self->handle_qmp_command({execute => 'query-status'}, fatal => 1);
-    my $i = 0;
-    while ($rsp->{return}->{status} =~ $status) {
+    my $i   = 0;
+    while (($rsp->{return}->{status} // '') =~ $status) {
         $i += 1;
-        if ($i > $timeout) {
-            die $fail_msg . "; QEMU status is " . $rsp->{return}->{status};
-        }
+        die "$fail_msg; QEMU status is $rsp->{return}->{status}" if $i > $timeout;
         sleep(1);
         $rsp = $self->handle_qmp_command({execute => 'query-status'}, fatal => 1);
     }
@@ -230,33 +245,29 @@ sub _wait_for_migrate {
     my $migration_starttime = gettimeofday;
     my $execution_time      = gettimeofday;
     # We need to wait for qemu, since it will not honor timeouts
-    my $max_execution_time = 240;
+    # 240 seconds should be ok for 4GB
+    my $max_execution_time = $bmwqemu::vars{QEMU_MAX_MIGRATION_TIME} // 240;
     my $rsp;
 
     do {
-        #We want to wait a decent amount of time, a file of 1GB will be
+        # We want to wait a decent amount of time, a file of 1GB will be
         # migrated in about 40secs with an ssd drive. and no heavy load.
         sleep 0.5;
 
         $execution_time = gettimeofday - $migration_starttime;
-        $rsp = $self->handle_qmp_command({execute => "query-migrate"},
-            fatal => 1);
-
-        if ($rsp->{return}->{status} eq "failed") {
-            die "Migrate to file failed";
-        }
+        $rsp            = $self->handle_qmp_command({execute => 'query-migrate'}, fatal => 1);
+        die 'Migrate to file failed' if $rsp->{return}->{status} eq 'failed';
 
         diag "Migrating total bytes:     \t" . $rsp->{return}->{ram}->{total};
         diag "Migrating remaining bytes:   \t" . $rsp->{return}->{ram}->{remaining};
 
-        # 240 seconds should be ok for 4GB
         if ($execution_time > $max_execution_time) {
             # migrate_cancel returns an empty hash, so there is no need to check.
-            $rsp = $self->handle_qmp_command({execute => "migrate_cancel"});
-            die "Migrate to file failed, it has been running for more than $max_execution_time";
+            $rsp = $self->handle_qmp_command({execute => 'migrate_cancel'});
+            die "Migrate to file failed, it has been running for more than $max_execution_time seconds";
         }
 
-    } until ($rsp->{return}->{status} eq "completed");
+    } until ($rsp->{return}->{status} eq 'completed');
 
     # Avoid race condition where QEMU allows us to start the VM (set state to
     # running) then tries to transition to post-migarte which fails
@@ -276,7 +287,7 @@ sub _migrate_to_file {
     # Internally compressed dumps can't be opened by crash. They need to be
     # fed back into QEMU as an incoming migration.
     $self->set_migrate_capability('compress', 1) if $compress_level > 0;
-    $self->set_migrate_capability('events', 1);
+    $self->set_migrate_capability('events',   1);
 
     $self->handle_qmp_command(
         {
@@ -287,7 +298,7 @@ sub _migrate_to_file {
                 'compress-threads' => $compress_threads + 0,
                 # Ensure slow dump times are not due to a transfer rate cap
                 'max-bandwidth' => $max_bandwidth + 0,
-              }
+            }
         },
         fatal => 1
     );
@@ -300,7 +311,7 @@ sub _migrate_to_file {
     # migrate consumes the file descriptor, so we do not need to call closefd
     $self->handle_qmp_command(
         {
-            execute => 'migrate',
+            execute   => 'migrate',
             arguments => {uri => "fd:$fdname"}
         },
         fatal => 1
@@ -314,8 +325,8 @@ sub save_memory_dump {
     my $fdname           = 'dumpfd';
     my $vars             = \%bmwqemu::vars;
     my $compress_method  = $vars->{QEMU_DUMP_COMPRESS_METHOD} || 'xz';
-    my $compress_level   = $vars->{QEMU_COMPRESS_LEVEL} || 6;
-    my $compress_threads = $vars->{QEMU_COMPRESS_THREADS} || $vars->{QEMUCPUS} || 2;
+    my $compress_level   = $vars->{QEMU_COMPRESS_LEVEL}       || 6;
+    my $compress_threads = $vars->{QEMU_COMPRESS_THREADS}     || $vars->{QEMUCPUS} || 2;
     my $filename         = $args->{filename} . '-vm-memory-dump';
 
     my $rsp = $self->handle_qmp_command({execute => 'query-status'}, fatal => 1);
@@ -334,7 +345,7 @@ sub save_memory_dump {
 
     if ($compress_method eq 'xz') {
         if (defined which('xz')) {
-            system(('xz', '-T', $compress_threads, "-v$compress_level", "ulogs/$filename"));
+            runcmd('xz', '--no-warn', '-T', $compress_threads, "-v$compress_level", "ulogs/$filename");
         }
         else {
             bmwqemu::fctwarn('xz not found; falling back to bzip2');
@@ -343,7 +354,7 @@ sub save_memory_dump {
     }
 
     if ($compress_method eq 'bzip2') {
-        system(('bzip2', "-v$compress_level", "ulogs/$filename"));
+        runcmd('bzip2', "-v$compress_level", "ulogs/$filename");
     }
 
     return;
@@ -366,6 +377,42 @@ sub save_storage_drives {
     return;
 }
 
+sub inflate_balloon {
+    my $self = shift;
+    my $vars = \%bmwqemu::vars;
+
+    return unless $vars->{QEMU_BALLOON_TARGET};
+
+    my $target_bytes = $vars->{QEMU_BALLOON_TARGET} * 1048576;
+
+    $self->handle_qmp_command({execute => 'balloon',
+            arguments => {value => $target_bytes}},
+        fatal => 1);
+
+    my $rsp         = $self->handle_qmp_command({execute => 'query-balloon'}, fatal => 1);
+    my $prev_actual = $rsp->{return}->{actual};
+    my $i           = 0;
+    while ($i < 5) {
+        $i += 1;
+        sleep(1);
+        $rsp = $self->handle_qmp_command({execute => 'query-balloon'}, fatal => 1);
+        last if $prev_actual <= $rsp->{return}->{actual};
+    }
+}
+
+sub deflate_balloon {
+    my $self = shift;
+    my $vars = \%bmwqemu::vars;
+
+    return unless $vars->{QEMU_BALLOON_TARGET};
+
+    my $ram_bytes = $vars->{QEMURAM} * 1048576;
+
+    $self->handle_qmp_command({execute => 'balloon',
+            arguments => {value => $ram_bytes}},
+        fatal => 1);
+}
+
 sub save_snapshot {
     my ($self, $args) = @_;
     my $vars   = \%bmwqemu::vars;
@@ -375,7 +422,10 @@ sub save_snapshot {
     my $rsp = $self->handle_qmp_command({execute => 'query-status'}, fatal => 1);
     bmwqemu::diag("Saving snapshot (Current VM state is $rsp->{return}->{status}).");
     my $was_running = $rsp->{return}->{status} eq 'running';
-    $self->freeze_vm() if $was_running;
+    if ($was_running) {
+        $self->inflate_balloon();
+        $self->freeze_vm();
+    }
 
     $self->save_console_snapshots($vmname);
 
@@ -387,7 +437,7 @@ sub save_snapshot {
             my $drive = shift;
 
             my $overlay = $bdc->add_snapshot_to_drive($drive, $snapshot);
-            my $req = {execute => 'blockdev-snapshot-sync',
+            my $req     = {execute => 'blockdev-snapshot-sync',
                 arguments => {'node-name' => $overlay->backing_file->node_name,
                     'snapshot-node-name' => $overlay->node_name,
                     'snapshot-file'      => $overlay->file,
@@ -406,15 +456,17 @@ sub save_snapshot {
             diag('blockdev-snapshot-sync(' . Dumper($req) . ') -> ' . Dumper($rsp));
     });
 
-    mkpath(VM_SNAPSHOTS_DIR);
     $self->_migrate_to_file(
-        filename         => VM_SNAPSHOTS_DIR . '/' . $snapshot->name,
+        filename         => File::Spec->catfile(VM_SNAPSHOTS_DIR, $snapshot->name),
         compress_level   => $vars->{QEMU_COMPRESS_LEVEL} || 6,
         compress_threads => $vars->{QEMU_COMPRESS_THREADS} // $vars->{QEMUCPUS},
         max_bandwidth    => $vars->{QEMU_MAX_BANDWIDTH});
     diag('Snapshot complete');
 
-    $self->cont_vm() if $was_running;
+    if ($was_running) {
+        $self->cont_vm();
+        $self->deflate_balloon();
+    }
     return;
 }
 
@@ -437,11 +489,13 @@ sub load_snapshot {
 
     my $snapshot = $self->{proc}->revert_to_snapshot($vmname);
 
-    $self->{qemupipe}  = $self->{proc}->exec_qemu();
+    $self->create_virtio_console_fifo();
+    my $qemu_pipe = $self->{qemupipe} = $self->{proc}->exec_qemu();
     $self->{qmpsocket} = $self->{proc}->connect_qmp();
     my $init = myjsonrpc::read_json($self->{qmpsocket});
     my $hash = $self->handle_qmp_command({execute => 'qmp_capabilities'});
-    $self->{select}->add($self->{qemupipe});
+    $self->{select_read}->add($qemu_pipe);
+    $self->{select_write}->add($qemu_pipe);
 
     # Ideally we want to send a file descriptor to QEMU, but it doesn't seem
     # to work for incoming migrations, so we are forced to use exec:cat instead.
@@ -465,6 +519,7 @@ sub load_snapshot {
     $self->select_console({testapi_console => 'sut'});
     diag('Restored snapshot');
     $self->cont_vm();
+    $self->deflate_balloon();
 }
 
 sub do_extract_assets {
@@ -494,6 +549,49 @@ sub do_extract_assets {
 
 # baseclass virt method overwrite end
 
+sub find_ovmf {
+    foreach my $firmware (@bmwqemu::ovmf_locations) {
+        return $firmware if -e $firmware;
+    }
+}
+
+sub get_virtio_console_names {
+    my $self = shift;
+    my @names;
+    if ($bmwqemu::vars{VIRTIO_CONSOLE}) {
+        for (my $i = 0; $i < ($bmwqemu::vars{VIRTIO_CONSOLE_NUM} // 1); $i++) {
+            my $name = 'virtio_console' . ($i ? $i : '');
+            push(@names, $name);
+        }
+    }
+    return @names;
+}
+
+sub get_virtio_console_fifo_names {
+    my $self = shift;
+    return map { ($_ . '.in', $_ . '.out') } $self->get_virtio_console_names();
+}
+
+sub create_virtio_console_fifo {
+    my $self = shift;
+    for my $name ($self->get_virtio_console_fifo_names) {
+        if (-e $name) {
+            bmwqemu::fctwarn("Fifo pipe '$name' already exists!");
+        } else {
+            mkfifo($name, 0666) or bmwqemu::fctwarn("Failed to create pipe $name: $!");
+        }
+    }
+}
+
+sub delete_virtio_console_fifo {
+    my $self = shift;
+    for my $name ($self->get_virtio_console_fifo_names) {
+        if (-e $name) {
+            unlink($name) or bmwqemu::fctwarn("Could not unlink $name: $!");
+        }
+    }
+}
+
 sub start_qemu {
     my $self = shift;
     my $vars = \%bmwqemu::vars;
@@ -505,13 +603,17 @@ sub start_qemu {
 
     local *sp = sub { $self->{proc}->static_param(@_); };
 
+    if (($vars->{VIRTIO_CONSOLE} // '') ne 0) {
+        $vars->{VIRTIO_CONSOLE} = 1;
+    }
+
     unless ($qemubin) {
         if ($vars->{QEMU}) {
             $qemubin = find_bin('/usr/bin/', 'qemu-system-' . $vars->{QEMU});
         }
         else {
             (my $class = $vars->{WORKER_CLASS} || '') =~ s/qemu_/qemu-system\-/g;
-            my @execs = qw(kvm qemu-kvm qemu qemu-system-x86_64 qemu-system-ppc64);
+            my @execs   = qw(kvm qemu-kvm qemu qemu-system-x86_64 qemu-system-ppc64);
             my %allowed = map { $_ => 1 } @execs;
             for (split(/\s*,\s*/, $class)) {
                 if ($allowed{$_}) {
@@ -525,30 +627,31 @@ sub start_qemu {
 
     die "no kvm-img/qemu-img found\n" unless $qemuimg;
     die "no Qemu/KVM found\n"         unless $qemubin;
-    die "MULTINET is not supported with NICTYPE==tap\n" if ($vars->{MULTINET} && $vars->{NICTYPE} eq "tap");
 
     $self->{proc}->qemu_bin($qemubin);
     $self->{proc}->qemu_img_bin($qemuimg);
 
-    $vars->{BIOS} //= $vars->{UEFI_BIOS} if ($vars->{UEFI});    # XXX: compat with old deployment
-    $vars->{UEFI} = 1 if $vars->{UEFI_PFLASH};
+    # Get qemu version
+    my $qemu_version = `$qemubin -version`;
+    $qemu_version =~ /([0-9]+([.][0-9]+)+)/;
+    $qemu_version = $1;
+    $self->{qemu_version} = $qemu_version;
+    bmwqemu::diag "qemu version detected: $self->{qemu_version}";
 
-    if ($vars->{UEFI_PFLASH} && $vars->{ARCH} eq 'x86_64' && !$vars->{BIOS}) {
-        foreach my $firmware (@bmwqemu::ovmf_locations) {
-            if (-e $firmware) {
-                $vars->{BIOS} = $firmware;
-                last;
-            }
-        }
-        if (!$vars->{BIOS}) {
-            # We know this won't go well.
-            die "No UEFI firmware can be found! Please specify BIOS or UEFI_BIOS or install an appropriate package";
-        }
+    $vars->{BIOS} //= $vars->{UEFI_BIOS} if ($vars->{UEFI});        # XXX: compat with old deployment
+    $vars->{UEFI} = 1                    if $vars->{UEFI_PFLASH};
+
+
+    if ($vars->{UEFI_PFLASH} && (($vars->{ARCH} // '') eq 'x86_64')) {
+        $vars->{BIOS} //= find_ovmf =~ s/-code//r;
     }
-
+    elsif ($vars->{UEFI} && (($vars->{ARCH} // '') eq 'x86_64')) {
+        $vars->{UEFI_PFLASH_CODE} //= find_ovmf;
+        $vars->{UEFI_PFLASH_VARS} //= $vars->{UEFI_PFLASH_CODE} =~ s/code/vars/r;
+        die "No UEFI firmware can be found! Please specify UEFI_PFLASH_CODE/UEFI_PFLASH_VARS or BIOS or UEFI_BIOS or install an appropriate package" unless $vars->{UEFI_PFLASH_CODE};
+    }
     if ($vars->{UEFI_PFLASH} || $vars->{BIOS}) {
-        bmwqemu::fctinfo('UEFI_PFLASH and BIOS are deprecated, use UEFI_PFLASH_CODE and UEFI_PFLASH_VARS');
-        $vars->{UEFI_PFLASH} = undef if $vars->{UEFI_PFLASH_CODE};
+        bmwqemu::fctinfo('UEFI_PFLASH and BIOS are deprecated. It is recommended to use UEFI_PFLASH_CODE and UEFI_PFLASH_VARS instead. These variables can be auto-discovered, try to just remove UEFI_PFLASH.');
     }
 
     foreach my $attribute (qw(BIOS KERNEL INITRD)) {
@@ -589,7 +692,7 @@ sub start_qemu {
     }
 
     if ($vars->{HDDFORMAT}) {
-        die 'HDDFORMAT has been removed. If you are using existing images in some other format then qcow2 overalys will be created on top of them';
+        die 'HDDFORMAT has been removed. If you are using existing images in some other format then qcow2 overlays will be created on top of them';
     }
 
     # disk settings
@@ -597,7 +700,7 @@ sub start_qemu {
         $vars->{HDDMODEL} ||= "scsi-hd";
         $vars->{PATHCNT}  ||= 2;
     }
-    $vars->{NUMDISKS} ||= defined($vars->{RAIDLEVEL}) ? 4 : 1;
+    $vars->{NUMDISKS} //= defined($vars->{RAIDLEVEL}) ? 4 : 1;
     $vars->{HDDSIZEGB} ||= 10;
     $vars->{CDMODEL}   ||= "scsi-cd";
     $vars->{HDDMODEL}  ||= "virtio-blk";
@@ -617,8 +720,10 @@ sub start_qemu {
     # misc
     my $arch_supports_boot_order = $vars->{UEFI} ? 0 : 1;    # UEFI/OVMF supports ",bootindex=N", but not "-boot order=X"
     my $use_usb_kbd;
+    my $arch = $vars->{ARCH} // '';
+    $arch = 'arm' if ($arch =~ /armv6|armv7/);
 
-    if ($vars->{ARCH} eq 'aarch64' || $vars->{ARCH} eq 'arm') {
+    if ($arch eq 'aarch64' || $arch eq 'arm') {
         my $video_device = ($vars->{QEMU_OVERRIDE_VIDEO_DEVICE_AARCH64}) ? 'VGA' : 'virtio-gpu-pci';
         sp('device', $video_device);
         $arch_supports_boot_order = 0;
@@ -626,14 +731,14 @@ sub start_qemu {
     }
     elsif ($vars->{OFW}) {
         $vars->{QEMUVGA} ||= "std";
-        $vars->{QEMUMACHINE} = "usb=off";
+        $vars->{QEMUMACHINE} //= "usb=off";
         sp('g', '1024x768');
         $use_usb_kbd = 1;
+        # newer qemu needs safe cache capability level quirk settings
+        # https://progress.opensuse.org/issues/75259
+        my $caps = ',cap-cfpc=broken,cap-sbbc=broken,cap-ibs=broken';
+        $vars->{QEMUMACHINE} .= $caps if $self->{qemu_version} >= '4' && $vars->{QEMUMACHINE} !~ /$caps/;
     }
-    else {
-        $vars->{QEMUVGA} ||= "cirrus";
-    }
-
     sp('vga', $vars->{QEMUVGA}) if $vars->{QEMUVGA};
 
     my @nicmac;
@@ -664,8 +769,11 @@ sub start_qemu {
         # always set proper TAPDEV for os-autoinst when using tap network mode
         my $instance = ($vars->{WORKER_INSTANCE} || 'manual') eq 'manual' ? 255 : $vars->{WORKER_INSTANCE};
         # use $instance for tap name so it is predicable, network is still configured staticaly
-        $tapdev[$i] //= 'tap' . ($instance - 1 + $i * 64);
-        $nicvlan[$i] //= 0;
+        if (!defined($tapdev[$i]) || $tapdev[$i] eq 'auto') {
+            $tapdev[$i] = 'tap' . ($instance - 1 + $i * 64);
+        }
+        my $vlan = (@nicvlan) ? $nicvlan[-1] : 0;
+        $nicvlan[$i] //= $vlan;
     }
     push @tapscript,     "no" until @tapscript >= $num_networks;        #no TAPSCRIPT by default
     push @tapdownscript, "no" until @tapdownscript >= $num_networks;    #no TAPDOWNSCRIPT by default
@@ -673,8 +781,8 @@ sub start_qemu {
     # put it back to the vars for save_vars()
     $vars->{NICMAC}        = join ',', @nicmac;
     $vars->{NICVLAN}       = join ',', @nicvlan;
-    $vars->{TAPDEV}        = join ',', @tapdev if $vars->{NICTYPE} eq "tap";
-    $vars->{TAPSCRIPT}     = join ',', @tapscript if $vars->{NICTYPE} eq "tap";
+    $vars->{TAPDEV}        = join ',', @tapdev        if $vars->{NICTYPE} eq "tap";
+    $vars->{TAPSCRIPT}     = join ',', @tapscript     if $vars->{NICTYPE} eq "tap";
     $vars->{TAPDOWNSCRIPT} = join ',', @tapdownscript if $vars->{NICTYPE} eq "tap";
 
     if ($vars->{NICTYPE} eq "vde") {
@@ -710,13 +818,9 @@ sub start_qemu {
     mkpath($basedir);
 
     # do not use autodie here, it can fail on tmpfs, xfs, ...
-    simple_run('/usr/bin/chattr', '-f', '+C', $basedir);
+    run_diag('/usr/bin/chattr', '-f', '+C', $basedir);
 
     my $keephdds = $vars->{KEEPHDDS} || $vars->{SKIPTO};
-
-    if ($vars->{AUTO_INST}) {
-        die 'Ironically AUTO_INST has been removed from os-autoinst';
-    }
 
     if ($keephdds) {
         $self->{proc}->load_state();
@@ -730,18 +834,37 @@ sub start_qemu {
     sp('only-migratable') if $self->can_handle({function => 'snapshots', no_warn => 1});
     sp('chardev', 'ringbuf,id=serial0,logfile=serial0,logappend=on');
     sp('serial',  'chardev:serial0');
-    sp('soundhw', 'ac97');
+
+    if ($self->requires_audiodev) {
+        my $audiodev     = $vars->{QEMU_AUDIODEV}     // 'intel-hda';
+        my $audiobackend = $vars->{QEMU_AUDIOBACKEND} // 'none';
+        sp('audiodev', $audiobackend . ',id=snd0');
+        if ("$audiodev" eq "intel-hda") {
+            sp('device', $audiodev);
+            $audiodev = "hda-output";
+        }
+        sp('device', $audiodev . ',audiodev=snd0');
+    }
+    else {
+        my $soundhw = $vars->{QEMU_SOUNDHW} // 'hda';
+        sp('soundhw', $soundhw);
+    }
     {
-        # Remove floppy drive device on archictures
-        unless ($vars->{ARCH} eq 'aarch64' || $vars->{ARCH} eq 'arm' || $vars->{QEMU_NO_FDC_SET}) {
+        # Remove floppy drive device on architectures
+        unless ($arch eq 'aarch64' || $arch eq 'arm' || $vars->{QEMU_NO_FDC_SET}) {
             sp('global', 'isa-fdc.driveA=');
         }
 
         sp('m',       $vars->{QEMURAM})     if $vars->{QEMURAM};
         sp('machine', $vars->{QEMUMACHINE}) if $vars->{QEMUMACHINE};
         sp('cpu',     $vars->{QEMUCPU})     if $vars->{QEMUCPU};
-        sp('device',  'virtio-rng-pci')     if $vars->{QEMU_VIRTIO_RNG};
         sp('net',     'none')               if $vars->{OFFLINE_SUT};
+        if (my $path = $vars->{QEMU_HUGE_PAGES_PATH}) {
+            sp('mem-prealloc');
+            sp('mem-path', $path);
+        }
+
+        sp('device', 'virtio-balloon,deflate-on-oom=on') if $vars->{QEMU_BALLOON_TARGET};
 
         for (my $i = 0; $i < $num_networks; $i++) {
             if ($vars->{NICTYPE} eq "user") {
@@ -760,6 +883,12 @@ sub start_qemu {
             sp('device', [qv "$vars->{NICMODEL} netdev=qanet$i mac=$nicmac[$i]"]);
         }
 
+        # Keep additionnal virtio _after_ Ethernet setup to keep virtio-net as eth0
+        if ($vars->{QEMU_VIRTIO_RNG}) {
+            sp('object', 'rng-random,filename=/dev/urandom,id=rng0');
+            sp('device', 'virtio-rng-pci,rng=rng0');
+        }
+
         sp('smbios', $vars->{QEMU_SMBIOS}) if $vars->{QEMU_SMBIOS};
 
         if ($vars->{LAPTOP}) {
@@ -774,19 +903,44 @@ sub start_qemu {
             sp('append', "dhcp && sanhook iscsi:$vars->{WORKER_HOSTNAME}::3260:1:$vars->{NBF}", no_quotes => 1);
         }
 
-        if ($arch_supports_boot_order) {
-            if ($vars->{PXEBOOT}) {
-                sp("boot", "n");
+        if ($vars->{QEMUTPM}) {
+            my $tpmn = $vars->{QEMUTPM} eq 'instance' ? $vars->{WORKER_INSTANCE} : $vars->{QEMUTPM};
+            sp('chardev', "socket,id=chrtpm,path=/tmp/mytpm$tpmn/swtpm-sock");
+            sp('tpmdev',  'emulator,id=tpm0,chardev=chrtpm');
+            if ($arch eq 'aarch64') {
+                sp('device', 'tpm-tis-device,tpmdev=tpm0');
             }
-            elsif ($vars->{BOOTFROM}) {
-                sp("boot", [qv "order=$vars->{BOOTFROM} menu=on splash-time=5000"]);
+            elsif ($arch eq 'ppc64le') {
+                sp('device', 'tpm-spapr,tpmdev=tpm0');
+                sp('device', 'spapr-vscsi,id=scsi9,reg=0x00002000');
             }
             else {
-                sp("boot", [qw(once=d menu=on splash-time=5000)]);
+                # x86_64
+                sp('device', 'tpm-tis,tpmdev=tpm0');
             }
         }
 
-        if (!$vars->{UEFI_PFLASH} && $vars->{BIOS}) {
+        my @boot_args;
+        # Enable boot menu for aarch64 workaround, see bsc#1022064 for details
+        $vars->{BOOT_MENU} //= 1 if ($vars->{BOOTFROM} && ($arch eq 'aarch64'));
+        push @boot_args, ('menu=on,splash-time=' . ($vars->{BOOT_MENU_TIMEOUT} // '5000')) if $vars->{BOOT_MENU};
+        if ($arch_supports_boot_order) {
+            if (($vars->{PXEBOOT} // '') eq 'once') {
+                push @boot_args, 'once=n';
+            }
+            elsif ($vars->{PXEBOOT}) {
+                push @boot_args, 'n';
+            }
+            elsif ($vars->{BOOTFROM}) {
+                push @boot_args, "order=$vars->{BOOTFROM}";
+            }
+            else {
+                push @boot_args, 'once=d';
+            }
+        }
+        sp('boot', join(',', @boot_args)) if @boot_args;
+
+        if (!$vars->{UEFI} && $vars->{BIOS}) {
             sp("bios", $vars->{BIOS});
         }
 
@@ -794,13 +948,8 @@ sub start_qemu {
             sp(lc($attribute), $vars->{$attribute}) if $vars->{$attribute};
         }
 
-        if ($vars->{MULTINET}) {
-            sp('net', [qv "nic vlan=1 model=$vars->{NICMODEL} macaddr=52:54:00:12:34:57"]);
-            sp('net', [qw(none vlan=1)]);
-        }
-
         unless ($vars->{QEMU_NO_TABLET}) {
-            if ($vars->{OFW} || $vars->{ARCH} eq 'aarch64') {
+            if ($vars->{OFW} || $arch eq 'aarch64') {
                 sp('device', 'nec-usb-xhci');
             }
             else {
@@ -829,23 +978,37 @@ sub start_qemu {
         if ($vars->{VNC}) {
             my $vncport = $vars->{VNC} !~ /:/ ? ":$vars->{VNC}" : $vars->{VNC};
             sp('vnc', [qv "$vncport share=force-shared"]);
-            sp('k', $vars->{VNCKB}) if $vars->{VNCKB};
+            sp('k',   $vars->{VNCKB}) if $vars->{VNCKB};
         }
 
-        if ($vars->{VIRTIO_CONSOLE}) {
-            my $id = 'virtio_console';
+        my @virtio_consoles = $self->get_virtio_console_names;
+        if (@virtio_consoles) {
             sp('device', 'virtio-serial');
-            sp('chardev', [qv "socket path=$id server nowait id=$id logfile=$id.log logappend=on"]);
-            sp('device',  [qv "virtconsole chardev=$id name=org.openqa.console.$id"]);
+            for my $name (@virtio_consoles) {
+                sp('chardev', [qv "pipe id=$name path=$name logfile=$name.log logappend=on"]);
+                sp('device',  [qv "virtconsole chardev=$name name=org.openqa.console.$name"]);
+            }
         }
 
         my $qmpid = 'qmp_socket';
         sp('chardev', [qv "socket path=$qmpid server nowait id=$qmpid logfile=$qmpid.log logappend=on"]);
-        sp('qmp', "chardev:$qmpid");
+        sp('qmp',     "chardev:$qmpid");
         sp('S');
     }
 
-    $self->{qemupipe}  = $self->{proc}->exec_qemu();
+    # Add parameters from QEMU_APPEND var, if any.
+    # The first item will have '-' prepended to it.
+    if ($vars->{QEMU_APPEND}) {
+        # Split multiple options, if needed
+        my @spl = split(' -', $vars->{QEMU_APPEND});
+        foreach my $i (@spl) {
+            sp(split(' ', $i));
+        }
+    }
+
+    $self->create_virtio_console_fifo();
+    my $qemu_pipe = $self->{qemupipe} = $self->{proc}->exec_qemu();
+    return bmwqemu::fctinfo('Not connecting to QEMU as requested by QEMU_ONLY_EXEC') if $vars->{QEMU_ONLY_EXEC};
     $self->{qmpsocket} = $self->{proc}->connect_qmp();
     my $init = myjsonrpc::read_json($self->{qmpsocket});
     my $hash = $self->handle_qmp_command({execute => 'qmp_capabilities'});
@@ -910,7 +1073,8 @@ sub start_qemu {
         $self->handle_qmp_command({execute => 'cont'});
     }
 
-    $self->{select}->add($self->{qemupipe});
+    $self->{select_read}->add($qemu_pipe);
+    $self->{select_write}->add($qemu_pipe);
 }
 
 =head2 handle_qmp_command
@@ -929,20 +1093,24 @@ sub handle_qmp_command {
     my $wb;
     my $sk = $self->{qmpsocket};
 
-    my $line = JSON::to_json($cmd) . "\n";
+    my $line = Mojo::JSON::to_json($cmd) . "\n";
+    if ($bmwqemu::vars{QEMU_ONLY_EXEC}) {
+        bmwqemu::fctinfo("Skipping the following qmp_command because QEMU_ONLY_EXEC is enabled:\n$line");
+        return undef;
+    }
     if (defined $optargs{send_fd}) {
         $wb = tinycv::send_with_fd($sk, $line, $optargs{send_fd});
     }
     else {
         $wb = syswrite($sk, $line);
     }
-    die "syswrite failed $!" unless ($wb == length($line));
+    die "handle_qmp_command: syswrite failed $!" unless ($wb == length($line));
 
     my $hash;
     while (!$hash) {
         $hash = myjsonrpc::read_json($sk);
         if ($hash->{event}) {
-            bmwqemu::diag "EVENT " . JSON::to_json($hash);
+            bmwqemu::diag "EVENT " . Mojo::JSON::to_json($hash);
             # ignore
             $hash = undef;
         }
@@ -969,14 +1137,15 @@ sub read_qemupipe {
 
 sub close_pipes {
     my ($self) = @_;
-    $self->do_stop_vm();
+    $self->do_stop_vm() if $self->{started};
 
-    if ($self->{qemupipe}) {
+    if (my $qemu_pipe = $self->{qemupipe}) {
         # one last word?
-        fcntl($self->{qemupipe}, Fcntl::F_SETFL, Fcntl::O_NONBLOCK);
+        fcntl($qemu_pipe, Fcntl::F_SETFL, Fcntl::O_NONBLOCK);
         $self->read_qemupipe();
-        $self->{select}->remove($self->{qemupipe});
-        close($self->{qemupipe});
+        $self->{select_read}->remove($qemu_pipe);
+        $self->{select_write}->remove($qemu_pipe);
+        close($qemu_pipe);
         $self->{qemupipe} = undef;
     }
 
@@ -993,7 +1162,7 @@ sub is_shutdown {
     my $ret = $self->handle_qmp_command({execute => 'query-status'})->{return}->{status}
       || 'unknown';
 
-    diag("QEMU status is not shutdown it is $ret") if $ret ne 'shutdown';
+    diag("QEMU status is not 'shutdown', it is '$ret'") if $ret ne 'shutdown';
 
     return $ret eq 'shutdown';
 }
@@ -1004,9 +1173,7 @@ sub check_socket {
     my ($self, $fh, $write) = @_;
 
     if ($self->{qemupipe} && $fh == $self->{qemupipe}) {
-        if (!$write) {
-            $self->close_pipes() unless $self->read_qemupipe();
-        }
+        $self->close_pipes() if !$write && !$self->read_qemupipe();
         return 1;
     }
     return $self->SUPER::check_socket($fh);
@@ -1031,5 +1198,3 @@ sub cont_vm {
 }
 
 1;
-
-# vim: set sw=4 et:

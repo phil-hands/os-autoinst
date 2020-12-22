@@ -4,13 +4,13 @@ COVERAGE_THRESHOLD = 30.1
 
 doc_DATA = \
 	README.asciidoc \
-	INSTALL.asciidoc \
 	COPYING \
 	doc/basetest.html \
 	doc/testapi.html
 
 backendexecdir = $(pkglibexecdir)/backend
 backendexec_DATA = \
+	backend/amt.pm \
 	backend/baseclass.pm \
 	backend/console_proxy.pm \
 	backend/driver.pm \
@@ -18,29 +18,35 @@ backendexec_DATA = \
 	backend/ikvm.pm \
 	backend/ipmi.pm \
 	backend/qemu.pm \
+	backend/null.pm \
 	backend/s390x.pm \
 	backend/svirt.pm \
 	backend/pvm.pm \
 	backend/spvm.pm \
+	backend/pvm_hmc.pm \
 	backend/virt.pm
 
 consolesexecdir = $(pkglibexecdir)/consoles
 consolesexec_DATA = \
+	consoles/amtSol.pm \
 	consoles/console.pm \
 	consoles/icewm.cfg \
 	consoles/ipmiSol.pm \
 	consoles/localXvnc.pm \
 	consoles/remoteVnc.pm \
 	consoles/s3270.pm \
+	consoles/ssh_screen.pm \
 	consoles/sshX3270.pm \
 	consoles/sshVirtsh.pm \
+	consoles/sshVirtshSUT.pm \
 	consoles/sshIucvconn.pm \
 	consoles/sshXtermIPMI.pm \
 	consoles/sshXtermVt.pm \
 	consoles/ttyConsole.pm \
-	consoles/virtio_screen.pm \
+	consoles/serial_screen.pm \
 	consoles/virtio_terminal.pm \
 	consoles/vnc_base.pm \
+	consoles/network_console.pm \
 	consoles/VNC.pm
 
 openqaexecdir = $(pkglibexecdir)/OpenQA
@@ -73,6 +79,7 @@ openqaexecqemu_DATA = \
 openqaisotovideodir = $(pkglibexecdir)/OpenQA/Isotovideo
 openqaisotovideo_DATA = \
 	OpenQA/Isotovideo/CommandHandler.pm \
+	OpenQA/Isotovideo/NeedleDownloader.pm \
 	OpenQA/Isotovideo/Interface.pm \
 	OpenQA/Isotovideo/Utils.pm
 
@@ -91,7 +98,8 @@ perlexec_DATA = \
 	ocr.pm \
 	cv.pm \
 	needle.pm \
-	osutils.pm
+	osutils.pm \
+	signalblocker.pm
 
 pkglibexec_SCRIPTS = \
 	crop.py \
@@ -114,7 +122,7 @@ pkglibexec_FOLDERS = \
 pkglibexec_PROGRAMS = videoencoder
 
 videoencoder_SOURCES = videoencoder.cpp
-videoencoder_CFLAGS = -O2 -Wall -W $(OPENCV_CFLAGS)
+videoencoder_CXXFLAGS = -O2 -Wall -W $(OPENCV_CFLAGS)
 videoencoder_LDADD = $(OPENCV_LIBS) $(THEORAENC_LIBS) -lm
 
 EXTRA_DIST = \
@@ -191,57 +199,75 @@ dist-hook:
 
 distclean-local: clean-local
 
-check-local:
+check-local-files-specified:
+	$(srcdir)/tools/check-installed-files
+
+test-yaml:
+	@which yamllint >/dev/null 2>&1 || echo "Command 'yamllint' not found, can not execute YAML syntax checks"
+	$(srcdir)/tools/check-yaml-syntax
+
+check-local: check-local-files-specified test-yaml
 	$(srcdir)/tools/tidy --check
-	PERL5LIB=tools/lib/perlcritic:$$PERL5LIB perlcritic --gentle --include Perl::Critic::Policy::HashKeyQuote --include Perl::Critic::Policy::ConsistentQuoteLikeWords $(srcdir)
-	$(MAKE) check-doc
+	$(srcdir)/tools/check-perl-style perlcritic $(srcdir)
+	test x$(CHECK_DOC) = x0 || $(MAKE) check-doc
 
 .PHONY: check-doc
 check-doc: check-doc-testapi
 
 .PHONY: check-doc-testapi
 check-doc-testapi:
+	command -v podspell >/dev/null || (echo "Missing podspell"; exit 2)
+	command -v spell >/dev/null || (echo "Missing spell"; exit 2)
 	[ -z "$$(podspell testapi.pm | spell)" ]
 
 clean-local:
 	@if test -e ppmclibs/Makefile; then $(MAKE) -C ppmclibs distclean; fi
 	-rm -rf *.tar.*
-	-rm -rf t/cover_db/
+	-rm -rf cover_db/
 
-t/cover_db/: check
+.PHONY: test
+test:
+	( $(srcdir)/tools/invoke-tests --build-directory $(abs_builddir) )
 
-.PHONY: coverage-test
-coverage-test: t/cover_db/
+.PHONY: testv
+testv:
+	( PROVE_ARGS=-v $(srcdir)/tools/invoke-tests --build-directory $(abs_builddir) )
+
+.PHONY: test-cover
+test-cover:
+	( $(srcdir)/tools/invoke-tests --coverage --build-directory $(abs_builddir) )
+
+.PHONY: test-cover-summary
+test-cover-summary:
+	cover -summary cover_db
+
+cover_db/: test-cover
 
 .PHONY: coverage
 coverage: coverage-html
 
 .PHONY: coverage-codecov
-coverage-codecov: t/cover_db/
-	(cd t && cover -report codecov)
+coverage-codecov: cover_db/
+	cover -report codecov cover_db
 
-t/cover_db/coverage.html: t/cover_db/
-	(cd t && cover -report html_basic)
+cover_db/coverage.html: cover_db/
+	cover -report html_basic cover_db
 
 .PHONY: coverage-html
-coverage-html: t/cover_db/coverage.html
+coverage-html: cover_db/coverage.html
 
 .PHONY: coverage-check
-coverage-check: t/cover_db/coverage.html
-	(cd t && ../tools/check_coverage ${COVERAGE_THRESHOLD})
+coverage-check: cover_db/coverage.html
+	./tools/check_coverage ${COVERAGE_THRESHOLD}
 
 .PHONY: tidy-cpp
 tidy-cpp:
-	clang-format --style=WebKit -i $$(find . -name \*.cc -o -name \*.cpp)
-
-.PHONY: docker-test-build
-docker-test-build:
-	docker build --no-cache $(top_srcdir)/docker/travis_test -t os-autoinst/travis_test:latest
-
-.PHONY: docker-test-run
-docker-test-run:
-	docker run --rm -v $(abs_top_srcdir):/opt/repo os-autoinst/travis_test:latest 'make && make check VERBOSE=1'
+	clang-format --style=WebKit -i $$(find . -name \*.h -o -name \*.cc -o -name \*.cpp)
 
 .PHONY: docker-test
-docker-test: docker-test-build docker-test-run
-	echo "Use docker-rm and docker-rmi to remove the container and image if necessary"
+docker-test:
+	docker run --rm --entrypoint '' -v $(abs_top_srcdir):/opt/repo registry.opensuse.org/devel/openqa/containers/openqa_dev sh -c 'cd /opt/repo && ./autogen.sh && make && make check test VERBOSE=1'
+
+.PHONY: update-deps
+update-deps:
+	./tools/update-deps --specfile dist/rpm/os-autoinst.spec --dockerfile docker/travis_test/Dockerfile

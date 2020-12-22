@@ -1,4 +1,4 @@
-# Copyright © 2018 SUSE LLC
+# Copyright © 2018-2020 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -14,11 +14,13 @@
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 
 package backend::spvm;
-use strict;
-use base ('backend::virt');
-use testapi qw(get_var get_required_var check_var);
 
-use IO::Select;
+use strict;
+use warnings;
+
+use base 'backend::virt';
+
+use testapi qw(get_var get_required_var);
 
 # supporting the minimal command set of NovaLink through a ssh tunnel
 
@@ -34,18 +36,15 @@ sub new {
 # poweron to the test
 sub do_start_vm {
     my ($self) = @_;
-
-    # truncate the serial file
-    open(my $sf, '>', $self->{serialfile});
-    close($sf);
-
+    $self->truncate_serial_file;
     my $ssh = $testapi::distri->add_console(
         'novalink-ssh',
         'ssh-xterm',
         {
-            hostname => get_required_var('NOVALINK_HOSTNAME'),
-            password => get_required_var('NOVALINK_PASSWORD'),
-            username => get_var('NOVALINK_USERNAME', 'root')});
+            hostname   => get_required_var('NOVALINK_HOSTNAME'),
+            password   => get_required_var('NOVALINK_PASSWORD'),
+            username   => get_var('NOVALINK_USERNAME', 'root'),
+            persistent => 1});
     $ssh->backend($self);
 
     return {};
@@ -63,19 +62,9 @@ sub run_cmd {
     my ($self, $cmd, $hostname, $password) = @_;
     $hostname ||= get_required_var('NOVALINK_HOSTNAME');
     $password ||= get_required_var('NOVALINK_PASSWORD');
+    my $username = get_var('NOVALINK_USERNAME', 'root');
 
-    $self->{ssh} = $self->new_ssh_connection(
-        hostname => $hostname,
-        password => $password,
-        username => get_var('NOVALINK_USERNAME', 'root'));
-    my $chan = $self->{ssh}->channel();
-    $chan->exec($cmd);
-    get_ssh_output($chan);
-    $chan->send_eof;
-    my $ret = $chan->exit_status();
-    bmwqemu::diag "Command executed: $cmd, ret=$ret";
-    $chan->close();
-    return $ret;
+    return $self->run_ssh_cmd($cmd, username => $username, password => $password, hostname => $hostname, keep_open => 0);
 }
 
 sub can_handle {
@@ -85,17 +74,14 @@ sub can_handle {
 
 sub is_shutdown {
     my ($self) = @_;
-    # TODO
-    return 0;
+    my $lpar_id = get_required_var('NOVALINK_LPAR_ID');
+    return $self->run_cmd("! pvmctl  lpar list -i id=${lpar_id} | grep  'not a'");
 }
 
 sub check_socket {
     my ($self, $fh, $write) = @_;
 
-    if ($self->check_ssh_serial($fh)) {
-        return 1;
-    }
-    return $self->SUPER::check_socket($fh, $write);
+    return $self->check_ssh_serial($fh) || $self->SUPER::check_socket($fh, $write);
 }
 
 sub stop_serial_grab {
@@ -103,6 +89,19 @@ sub stop_serial_grab {
 
     $self->stop_ssh_serial;
     return;
+}
+
+sub power {
+    # parameters: on, off, reset
+    my ($self, $args) = @_;
+    my $action  = $args->{action};
+    my $lpar_id = get_required_var('NOVALINK_LPAR_ID');
+
+    my %cmds = (
+        on    => "pvmctl lpar power-on -i id=${lpar_id} --bootmode norm",
+        off   => "pvmctl lpar power-off -i id=${lpar_id} --hard",
+        reset => "pvmctl lpar restart -i id=${lpar_id}");
+    $self->run_cmd($cmds{$action}) if (exists($cmds{$action})) || die "Unknown power action ${action}";
 }
 
 1;

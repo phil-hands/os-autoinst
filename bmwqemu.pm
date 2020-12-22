@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2015 SUSE LLC
+# Copyright © 2012-2020 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -15,30 +15,32 @@
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 
 package bmwqemu;
+
 use strict;
 use warnings;
+use autodie ':all';
+
 use Time::HiRes qw(sleep gettimeofday);
 use IO::Socket;
 use Fcntl ':flock';
-
 use POSIX;
 use Carp;
-use JSON;
+use Mojo::JSON qw(encode_json);
+use Cpanel::JSON::XS ();
 use File::Path 'remove_tree';
 use Data::Dumper;
 use Mojo::Log;
+use Mojo::File;
 use File::Spec::Functions;
-use base 'Exporter';
-use Exporter;
+use Exporter 'import';
 use POSIX 'strftime';
-use Time::HiRes 'gettimeofday';
+use Term::ANSIColor;
+
 our $VERSION;
-our @EXPORT    = qw(fileContent save_vars);
-our @EXPORT_OK = qw(diag);
+our @EXPORT_OK = qw(diag fileContent save_vars);
 
 use backend::driver;
 require IPC::System::Simple;
-use autodie ':all';
 
 sub mydie;
 
@@ -62,11 +64,28 @@ our $direct_output;
 # the kraxel.org nightly packages, third is Fedora's edk2-ovmf package,
 # fourth is Debian's ovmf package.
 our @ovmf_locations = (
-    '/usr/share/qemu/ovmf-x86_64-ms.bin', '/usr/share/edk2.git/ovmf-x64/OVMF_CODE-pure-efi.fd',
-    '/usr/share/edk2/ovmf/OVMF_CODE.fd',  '/usr/share/OVMF/OVMF_CODE.fd'
+    '/usr/share/qemu/ovmf-x86_64-ms-code.bin', '/usr/share/edk2.git/ovmf-x64/OVMF_CODE-pure-efi.fd',
+    '/usr/share/edk2/ovmf/OVMF_CODE.fd',       '/usr/share/OVMF/OVMF_CODE.fd'
 );
 
 our %vars;
+
+sub result_dir { 'testresults' }
+
+sub logger { $logger //= Mojo::Log->new(level => 'debug', format => \&log_format_callback) }
+
+sub init_logger { logger->path(catfile(result_dir, 'autoinst-log.txt')) unless $direct_output }
+
+use constant STATE_FILE => 'base_state.json';
+
+# Write a JSON representation of the process termination to disk
+sub serialize_state {
+    my $state = {@_};
+    bmwqemu::diag($state->{msg}) if delete $state->{log};
+    return undef                 if -e STATE_FILE;
+    eval { Mojo::File->new(STATE_FILE)->spurt(encode_json($state)); };
+    bmwqemu::diag("Unable to serialize fatal error: $@") if $@;
+}
 
 sub load_vars {
     my $fn  = "vars.json";
@@ -75,7 +94,7 @@ sub load_vars {
     my $fh;
     eval { open($fh, '<', $fn) };
     return 0 if $@;
-    eval { $ret = JSON->new->relaxed->decode(<$fh>); };
+    eval { $ret = Cpanel::JSON::XS->new->relaxed->decode(<$fh>); };
     die "parse error in vars.json:\n$@" if $@;
     close($fh);
     %vars = %{$ret};
@@ -83,21 +102,24 @@ sub load_vars {
 }
 
 sub save_vars {
+    my (%args) = @_;
     my $fn = "vars.json";
     unlink "vars.json" if -e "vars.json";
     open(my $fd, ">", $fn);
     flock($fd, LOCK_EX) or die "cannot lock vars.json: $!\n";
-    truncate($fd, 0) or die "cannot truncate vars.json: $!\n";
+    truncate($fd, 0)    or die "cannot truncate vars.json: $!\n";
+
+    my $write_vars = \%vars;
+    if ($args{no_secret}) {
+        $write_vars = {};
+        $write_vars->{$_} = $vars{$_} for (grep !/^_SECRET_/, keys(%vars));
+    }
 
     # make sure the JSON is sorted
-    my $json = JSON->new->pretty->canonical;
-    print $fd $json->encode(\%vars);
+    my $json = Cpanel::JSON::XS->new->pretty->canonical;
+    print $fd $json->encode($write_vars);
     close($fd);
     return;
-}
-
-sub result_dir {
-    return "testresults";
 }
 
 our $gocrbin = "/usr/bin/gocr";
@@ -108,7 +130,7 @@ our $scriptdir;
 sub init {
     load_vars();
 
-    $bmwqemu::vars{BACKEND} ||= "qemu";
+    $vars{BACKEND} ||= "qemu";
 
     # remove directories for asset upload
     remove_tree("assets_public");
@@ -118,21 +140,20 @@ sub init {
     mkdir result_dir;
     mkdir join('/', result_dir, 'ulogs');
 
-    if ($direct_output) {
-        $logger = Mojo::Log->new(level => 'debug');
-    }
-    else {
-        $logger = Mojo::Log->new(level => 'debug', path => catfile(result_dir, 'autoinst-log.txt'));
-    }
+    init_logger;
+}
 
-    $logger->format(
-        sub {
-            my ($time, $level, @lines) = @_;
-            # Unfortunately $time doesn't have the precision we want. So we need to use Time::HiRes
-            $time = gettimeofday;
-            return sprintf(strftime("[%FT%T.%%04d %Z] [$level] ", localtime($time)), 1000 * ($time - int($time))) . join("\n", @lines, '');
-
-        });
+sub _check_publish_vars {
+    return 0 unless my $nd = $vars{NUMDISKS};
+    my @hdds = map { $vars{"HDD_$_"} } 1 .. $nd;
+    for my $i (1 .. $nd) {
+        for my $type (qw(STORE PUBLISH FORCE_PUBLISH)) {
+            my $name = $type . "_HDD_$i";
+            next unless my $out = $vars{$name};
+            die "HDD_$i also specified in $name. This is not supported" if grep { $_ && $_ eq $out } @hdds;
+        }
+    }
+    return 1;
 }
 
 sub ensure_valid_vars {
@@ -152,16 +173,8 @@ sub ensure_valid_vars {
     }
 
     die "CASEDIR variable not set, unknown test case directory" if !defined $vars{CASEDIR};
-    die "No scripts in $vars{CASEDIR}" if !-e "$vars{CASEDIR}";
-    unless ($vars{PRJDIR}) {
-        if (index($vars{CASEDIR}, $openqa_default_share) != 0) {
-            diag("PRJDIR not specified and CASEDIR ($vars{CASEDIR}) does not appear to be a subdir of default ($openqa_default_share), using CASEDIR instead");
-            $vars{PRJDIR} = $vars{CASEDIR};
-        }
-        else {
-            $vars{PRJDIR} = $openqa_default_share;
-        }
-    }
+    die "No scripts in $vars{CASEDIR}"                          if !-e "$vars{CASEDIR}";
+    _check_publish_vars();
     save_vars();
 }
 
@@ -171,18 +184,9 @@ sub ensure_valid_vars {
 
 # local vars
 
-our $backend;    #FIXME: make local after adding frontend-api to bmwqemu
+our $backend;
 
 # local vars end
-
-# global/shared var set functions
-
-sub set_ocr_rect {
-    @ocrrect = @_;
-    return;
-}
-
-# global/shared var set functions end
 
 # util and helper functions
 
@@ -190,14 +194,14 @@ sub log_format_callback {
     my ($time, $level, @lines) = @_;
     # Unfortunately $time doesn't have the precision we want. So we need to use Time::HiRes
     $time = gettimeofday;
-    return sprintf(strftime("[%FT%T.%%04d %Z] [$level] ", localtime($time)), 1000 * ($time - int($time))) . join("\n", @lines, '');
+    return sprintf(strftime("[%FT%T.%%03d %Z] [$level] ", localtime($time)), 1000 * ($time - int($time))) . join("\n", @lines, '');
 }
 
 sub diag {
     my ($args) = @_;
-    $logger = Mojo::Log->new(level => 'debug', format => \&log_format_callback) unless $logger;
     confess "missing input" unless $_[0];
-    $logger->debug("@_");
+    logger->append(color('white'));
+    logger->debug(@_)->append(color('reset'));
     return;
 }
 
@@ -205,8 +209,8 @@ sub fctres {
     my ($text, $fname) = @_;
 
     $fname //= (caller(1))[3];
-    $logger = Mojo::Log->new(level => 'debug', format => \&log_format_callback) unless $logger;
-    $logger->debug(">>> $fname: $text");
+    logger->append(color('green'));
+    logger->debug(">>> $fname: $text")->append(color('reset'));
     return;
 }
 
@@ -214,8 +218,8 @@ sub fctinfo {
     my ($text, $fname) = @_;
 
     $fname //= (caller(1))[3];
-    $logger = Mojo::Log->new(level => 'debug', format => \&log_format_callback) unless $logger;
-    $logger->info("::: $fname: $text");
+    logger->append(color('yellow'));
+    logger->info("::: $fname: $text")->append(color('reset'));
     return;
 }
 
@@ -223,14 +227,14 @@ sub fctwarn {
     my ($text, $fname) = @_;
 
     $fname //= (caller(1))[3];
-    $logger = Mojo::Log->new(level => 'debug', format => \&log_format_callback) unless $logger;
-    $logger->warn("!!! $fname: $text");
+    logger->append(color('red'));
+    logger->warn("!!! $fname: $text")->append(color('reset'));
     return;
 }
 
 sub modstart {
-    $logger = Mojo::Log->new(level => 'debug', format => \&log_format_callback) unless $logger;
-    $logger->debug("||| @{[join(' ', @_)]}");
+    logger->append(color('bold blue'));
+    logger->debug("||| @{[join(' ', @_)]}")->append(color('reset'));
     return;
 }
 
@@ -242,22 +246,22 @@ sub current_test {
 sub update_line_number {
     return unless current_test;
     return unless current_test->{script};
-    my $out    = "";
-    my $ending = quotemeta(current_test->{script});
-    for my $i (1 .. 10) {
-        my ($package, $filename, $line, $subroutine, $hasargs, $wantarray, $evaltext, $is_require, $hints, $bitmask, $hinthash) = caller($i);
-        last unless $filename;
-        next unless $filename =~ m/$ending$/;
-        $logger->debug("$filename:$line called $subroutine");
-        last;
+    my @out;
+    my $casedir = $vars{CASEDIR} // '';
+    for (my $i = 10; $i > 0; $i--) {
+        my ($package, $filename, $line, $subroutine) = caller($i);
+        next unless $filename && $filename =~ /\Q$casedir/;
+        $filename =~ s@$casedir/?@@;
+        push @out, "$filename:$line called $subroutine";
     }
+    $logger->debug(join(' -> ', @out));
     return;
 }
 
 # pretty print like Data::Dumper but without the "VAR1 = " prefix
 sub pp {
     # FTR, I actually hate Data::Dumper.
-    my $value_with_trailing_newline = Data::Dumper->new(\@_)->Terse(1)->Dump();
+    my $value_with_trailing_newline = Data::Dumper->new(\@_)->Terse(1)->Useqq(1)->Dump();
     chomp($value_with_trailing_newline);
     return $value_with_trailing_newline;
 }
@@ -265,13 +269,23 @@ sub pp {
 sub log_call {
     my $fname = (caller(1))[3];
     update_line_number();
-    my @result;
-    while (my ($key, $value) = splice(@_, 0, 2)) {
-        push @result, join("=", $key, pp($value));
+    my $params;
+    if (@_ == 1) {
+        $params = pp($_[0]);
     }
-    my $params = join(", ", @result);
-    $logger = Mojo::Log->new(level => 'debug', format => \&log_format_callback) unless $logger;
-    $logger->debug('<<< ' . $fname . "($params)");
+    else {
+        # key/value pairs
+        my @result;
+        while (my ($key, $value) = splice(@_, 0, 2)) {
+            if ($key =~ tr/0-9a-zA-Z_//c) {
+                # only quote if needed
+                $key = pp($key);
+            }
+            push @result, join("=", $key, pp($value));
+        }
+        $params = join(", ", @result);
+    }
+    logger->debug('<<< ' . $fname . "($params)");
     return;
 }
 
@@ -307,9 +321,9 @@ sub mydie {
 # store the obj as json into the given filename
 sub save_json_file {
     my ($result, $fn) = @_;
-
     open(my $fd, ">", "$fn.new");
-    print $fd to_json($result, {pretty => 1});
+    my $json = Cpanel::JSON::XS->new->pretty->canonical->encode($result);
+    print $fd $json;
     close($fd);
     return rename("$fn.new", $fn);
 }
@@ -334,11 +348,6 @@ sub random_string {
     return $string;
 }
 
-sub hashed_string {
-    fctwarn '@DEPRECATED: Use testapi::hashed_string instead';
-    return testapi::hashed_string(@_);
-}
-
 sub wait_for_one_more_screenshot {
     # sleeping for one second should ensure that one more screenshot is taken
     # uncoverable subroutine
@@ -347,5 +356,3 @@ sub wait_for_one_more_screenshot {
 }
 
 1;
-
-# vim: set sw=4 et:

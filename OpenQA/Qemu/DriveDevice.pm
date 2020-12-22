@@ -19,13 +19,18 @@ The device which the SUT sees. The data on the device depends on the block dev
 chain pointed to by 'drive'.
 
 =cut
+
 package OpenQA::Qemu::DriveDevice;
 use Mojo::Base 'OpenQA::Qemu::MutParams';
-use Mojo::JSON 'encode_json';
+
 use OpenQA::Qemu::DrivePath;
 use bmwqemu 'diag';
 
-use constant DEVICE_POSTFIX => '-device';
+use constant DEVICE_POSTFIX    => '-device';
+use constant QEMU_IMAGE_FORMAT => 'qcow2';
+
+use Exporter 'import';
+our @EXPORT_OK = qw(QEMU_IMAGE_FORMAT);
 
 =head3 drive
 
@@ -68,6 +73,13 @@ has 'serial';
 has 'id';
 has last_overlay_id => 0;
 
+=head3 num_queues
+
+The number of I/O queues of the drive, esp. for NVMe devices
+
+=cut
+has 'num_queues';
+
 sub new_overlay_id {
     my $self = shift;
 
@@ -91,9 +103,9 @@ sub _gen_node_name {
 
 sub gen_cmdline {
     my ($self) = @_;
-    my @cmdln = ();
-    my $paths = @{$self->paths} < 1 ? [OpenQA::Qemu::DrivePath->new()] : $self->paths;
-    my $pathn = scalar @$paths;
+    my @cmdln  = ();
+    my $paths  = @{$self->paths} < 1 ? [OpenQA::Qemu::DrivePath->new()] : $self->paths;
+    my $pathn  = scalar @$paths;
 
     # First create params which tell QEMU where the drive content is and what
     # format it is using
@@ -110,8 +122,10 @@ sub gen_cmdline {
         if (defined $path->controller) {
             push(@params, 'bus=' . $path->controller->id . '.0');
         }
-        $self->_push_ifdef(\@params, 'bootindex=', $self->bootindex);
-        $self->_push_ifdef(\@params, 'serial=',    $self->serial);
+        # Configure bootindex only for first path
+        $self->_push_ifdef(\@params, 'bootindex=',  $self->bootindex) if (!$path->id || $path->id eq 'path0');
+        $self->_push_ifdef(\@params, 'serial=',     $self->serial);
+        $self->_push_ifdef(\@params, 'num_queues=', $self->num_queues) if (($self->num_queues // -1) != -1);
         push(@cmdln, ('-device', join(',', @params)));
     }
 
@@ -127,7 +141,7 @@ sub gen_qemu_img_cmdlines {
 sub gen_qemu_img_convert {
     my ($self, $img_dir, $name) = @_;
 
-    return ['convert', '-c', '-O', 'qcow2', $self->drive->file, "$img_dir/$name"];
+    return ['convert', '-c', '-O', QEMU_IMAGE_FORMAT, $self->drive->file, "$img_dir/$name"];
 }
 
 sub gen_unlink_list {
@@ -158,11 +172,12 @@ sub _to_map {
     });
 
     return {drives => \@overlays,
-        model     => $self->model,
-        paths     => \@paths,
-        bootindex => $self->bootindex,
-        serial    => $self->serial,
-        id        => $self->id};
+        model      => $self->model,
+        paths      => \@paths,
+        bootindex  => $self->bootindex,
+        serial     => $self->serial,
+        id         => $self->id,
+        num_queues => $self->num_queues};
 }
 
 sub _from_map {
@@ -177,7 +192,8 @@ sub _from_map {
       ->paths(\@paths)
       ->bootindex($map->{bootindex})
       ->serial($map->{serial})
-      ->id($map->{id});
+      ->id($map->{id})
+      ->num_queues($map->{num_queues});
 }
 
 sub CARP_TRACE {

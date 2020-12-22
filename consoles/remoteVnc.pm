@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2015 SUSE LLC
+# Copyright © 2012-2020 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -15,9 +15,12 @@
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 
 package consoles::remoteVnc;
-use base 'consoles::vnc_base';
+
 use strict;
 use warnings;
+
+use base 'consoles::vnc_base';
+
 use testapi 'get_var';
 
 sub init {
@@ -39,7 +42,6 @@ sub activate {
 }
 
 # override
-sub select {
-}
+sub select { }
 
 1;

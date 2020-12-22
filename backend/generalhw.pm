@@ -1,4 +1,4 @@
-# Copyright © 2016 SUSE LLC
+# Copyright © 2016-2020 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -17,13 +17,17 @@
 # for serial line and power cycling
 
 package backend::generalhw;
+
 use strict;
+use warnings;
+use autodie ':all';
+
 use base 'backend::baseclass';
-use bmwqemu 'diag';
+
+use bmwqemu;
 use testapi qw(get_required_var get_var);
 use IPC::Run ();
 require IPC::System::Simple;
-use autodie ':all';
 use File::Basename 'basename';
 
 sub new {
@@ -37,26 +41,41 @@ sub get_cmd {
     my ($self, $cmd) = @_;
 
     my $dir = get_required_var('GENERAL_HW_CMD_DIR');
-    if (!-d $dir) {
-        die "GENERAL_HW_CMD_DIR is not pointing to a directory";
+    die 'GENERAL_HW_CMD_DIR is not pointing to a directory' unless -d $dir;
+
+    my %GENERAL_HW_ARG_VARIABLES_BY_CMD = ('GENERAL_HW_FLASH_CMD' => 'GENERAL_HW_FLASH_ARGS', 'GENERAL_HW_SOL_CMD' => 'GENERAL_HW_SOL_ARGS', 'GENERAL_HW_POWERON_CMD' => 'GENERAL_HW_POWERON_ARGS', 'GENERAL_HW_POWEROFF_CMD' => 'GENERAL_HW_POWEROFF_ARGS');
+    my $args = get_var($GENERAL_HW_ARG_VARIABLES_BY_CMD{$cmd}) if get_var($GENERAL_HW_ARG_VARIABLES_BY_CMD{$cmd});
+
+    # Append HDD infos to flash script
+    if ($cmd eq 'GENERAL_HW_FLASH_CMD' and get_var('HDD_1')) {
+        my $numdisks = get_var('NUMDISKS') // 1;
+        for my $i (1 .. $numdisks) {
+            # Pass path of HDD
+            $args .= " " . get_required_var("HDD_$i");
+            # Pass size of HDD
+            my $size = get_var("HDDSIZEGB_$i");
+            $size //= get_var('HDDSIZEGB') // 10;
+            $args .= " $size" . 'G';
+        }
     }
+
     $cmd = get_required_var($cmd);
     $cmd = "$dir/" . basename($cmd);
-    if (!-x $cmd) {
-        die "CMD $cmd is not an executable";
-    }
+    $cmd .= " $args" if $args;
     return $cmd;
 }
 
 sub run_cmd {
     my ($self, $cmd) = @_;
+    my @full_cmd = split / /, $self->get_cmd($cmd);
 
     my ($stdin, $stdout, $stderr, $ret);
-    $ret = IPC::Run::run([$self->get_cmd($cmd)], \$stdin, \$stdout, \$stderr);
+    eval { $ret = IPC::Run::run([@full_cmd], \$stdin, \$stdout, \$stderr) };
+    die "Unable to run command '@full_cmd' (deduced from test variable $cmd): $@\n" if $@;
     chomp $stdout;
     chomp $stderr;
 
-    die $cmd . ": $stderr" unless ($ret);
+    die "$cmd: $stderr" unless $ret;
     bmwqemu::diag("IPMI: $stdout");
     return $stdout;
 }
@@ -102,9 +121,14 @@ sub relogin_vnc {
 sub do_start_vm {
     my ($self) = @_;
 
+    $self->truncate_serial_file;
+    if (get_var('GENERAL_HW_FLASH_CMD')) {
+        $self->poweroff_host;    # Ensure system is off, before flashing
+        $self->run_cmd('GENERAL_HW_FLASH_CMD');
+    }
     $self->restart_host;
-    $self->relogin_vnc;
-    $self->start_serial_grab;
+    $self->relogin_vnc       if (get_var('GENERAL_HW_VNC_IP'));
+    $self->start_serial_grab if (get_var('GENERAL_HW_VNC_IP') || get_var('GENERAL_HW_SOL_CMD'));
     return {};
 }
 
@@ -112,8 +136,14 @@ sub do_stop_vm {
     my ($self) = @_;
 
     $self->poweroff_host;
-    $self->stop_serial_grab();
+    $self->stop_serial_grab() if (get_var('GENERAL_HW_VNC_IP') || get_var('GENERAL_HW_SOL_CMD'));
     return {};
+}
+
+sub check_socket {
+    my ($self, $fh, $write) = @_;
+
+    return $self->check_ssh_serial($fh) || $self->SUPER::check_socket($fh, $write);
 }
 
 # serial grab
@@ -122,15 +152,13 @@ sub start_serial_grab {
     my ($self) = @_;
 
     $self->{serialpid} = fork();
-    if ($self->{serialpid} == 0) {
-        setpgrp 0, 0;
-        open(my $serial, '>',  $self->{serialfile});
-        open(STDOUT,     ">&", $serial);
-        open(STDERR,     ">&", $serial);
-        exec($self->get_cmd('GENERAL_HW_SOL_CMD'));
-        die "exec failed $!";
-    }
-    return;
+    return unless $self->{serialpid} == 0;
+    setpgrp 0, 0;
+    open(my $serial, '>',  $self->{serialfile});
+    open(STDOUT,     ">&", $serial);
+    open(STDERR,     ">&", $serial);
+    exec($self->get_cmd('GENERAL_HW_SOL_CMD'));
+    die "exec failed $!";
 }
 
 sub stop_serial_grab {
@@ -143,5 +171,3 @@ sub stop_serial_grab {
 # serial grab end
 
 1;
-
-# vim: set sw=4 et:

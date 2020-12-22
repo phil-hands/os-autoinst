@@ -4,8 +4,9 @@
 use strict;
 use warnings;
 use Test::More;
-use Test::Warnings;
+use Test::Warnings ':report_warnings';
 
+use FindBin '$Bin';
 use Try::Tiny;
 use File::Basename;
 use File::Path qw(make_path remove_tree);
@@ -13,16 +14,12 @@ use File::Temp 'tempfile';
 use Cwd;
 
 
-BEGIN {
-    unshift @INC, '..';
-}
-
 use OpenQA::Benchmark::Stopwatch;
 
 
 # optional but very useful
-eval 'use Test::More::Color';                 ## no critic
-eval 'use Test::More::Color "foreground"';    ## no critic
+eval 'use Test::More::Color';
+eval 'use Test::More::Color "foreground"';
 
 use needle;
 use cv;
@@ -33,14 +30,14 @@ require tinycv;
 
 my ($res, $needle, $image, $cand, $img_src);
 
-my $data_dir   = 't/data';
+my $data_dir   = "$Bin/data";
 my $result_dir = "$data_dir/results";
 
 make_path($result_dir);
 
-opendir(DIR, $data_dir) or die("Cannot read directories: $data_dir");
+opendir(my $dir, $data_dir) or die("Cannot read directories: $data_dir");
 
-my @all_images = grep { /\.png$/ } readdir DIR;
+my @all_images = grep { /\.png$/ } readdir $dir;
 
 my $watch = OpenQA::Benchmark::Stopwatch->new();
 $watch->start();
@@ -62,5 +59,3 @@ print $watch->summary();
 
 
 done_testing();
-
-# vim: set sw=4 et:

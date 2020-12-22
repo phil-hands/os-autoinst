@@ -18,9 +18,10 @@
 Configure block devices and drives.
 
 =cut
+
 package OpenQA::Qemu::BlockDevConf;
 use Mojo::Base 'OpenQA::Qemu::MutParams';
-use Mojo::JSON 'encode_json';
+
 use OpenQA::Qemu::BlockDev;
 use OpenQA::Qemu::DriveDevice;
 use OpenQA::Qemu::PFlashDevice;
@@ -95,7 +96,7 @@ sub del_overlay {
 }
 
 sub _push_new_drive_dev {
-    my ($self, $id, $drive, $model) = @_;
+    my ($self, $id, $drive, $model, $num_queues) = @_;
 
     die 'PFlash drives are not supported by DriveDevice, use PFlashDevice'
       if $model eq 'pflash';
@@ -103,7 +104,8 @@ sub _push_new_drive_dev {
     my $dd = OpenQA::Qemu::DriveDevice->new()
       ->id($id)
       ->drive($drive)
-      ->model($model);
+      ->model($model)
+      ->num_queues($num_queues);
     push(@{$self->_drives}, $dd);
 
     return $dd;
@@ -115,11 +117,11 @@ Create a new drive device and qcow2 image.
 
 =cut
 sub add_new_drive {
-    my ($self, $id, $model, $size) = @_;
+    my ($self, $id, $model, $size, $num_queues) = @_;
 
     my $base_drive = $self->add_new_base($id, $id, $size);
 
-    return $self->_push_new_drive_dev($id, $base_drive, $model);
+    return $self->_push_new_drive_dev($id, $base_drive, $model, $num_queues);
 }
 
 =head3 add_existing_drive
@@ -129,12 +131,12 @@ new overlay is created so that the existing qcow2 image is not modified.
 
 =cut
 sub add_existing_drive {
-    my ($self, $id, $file_name, $model, $size) = @_;
+    my ($self, $id, $file_name, $model, $size, $num_queues) = @_;
 
     my $base_drive = $self->add_existing_base($id, $file_name, $size)->implicit(1);
-    my $overlay = $self->add_new_overlay($id . OVERLAY_POSTFIX . '0', $base_drive);
+    my $overlay    = $self->add_new_overlay($id . OVERLAY_POSTFIX . '0', $base_drive);
 
-    return $self->_push_new_drive_dev($id, $overlay, $model);
+    return $self->_push_new_drive_dev($id, $overlay, $model, $num_queues);
 }
 
 
@@ -168,7 +170,7 @@ sub add_pflash_drive {
       ->implicit(1)
       ->driver($file_name =~ qr/\.qcow2$/ ? 'qcow2' : 'raw');
     my $overlay = $self->add_new_overlay($id . OVERLAY_POSTFIX . '0', $base_drive);
-    my $pflash = OpenQA::Qemu::PFlashDevice->new()
+    my $pflash  = OpenQA::Qemu::PFlashDevice->new()
       ->id($id)
       ->drive($overlay);
 
@@ -307,7 +309,7 @@ sub gen_unlink_list {
 
 # See MutParams.pm
 sub to_map {
-    my $self = shift;
+    my $self   = shift;
     my @drives = map { $_->_to_map() } @{$self->_drives};
 
     return {basedir => $self->basedir, drives => \@drives};

@@ -15,18 +15,18 @@ use 5.018;
 use warnings;
 use Carp 'confess';
 use English -no_match_vars;
-use POSIX qw( :sys_wait_h sigprocmask sigsuspend );
+use POSIX qw( :sys_wait_h sigprocmask sigsuspend mkfifo);
+use Fcntl qw( :flock :seek );
 use Socket qw( PF_UNIX SOCK_STREAM sockaddr_un );
 use Time::HiRes 'usleep';
 use File::Temp 'tempfile';
 use Mojo::Log;
+use Mojo::JSON qw( encode_json decode_json );
 
 use Test::More;
-use Test::Warnings;
-
-BEGIN {
-    unshift @INC, '..';
-}
+use Test::Warnings ':report_warnings';
+use FindBin '$Bin';
+my $main_pid = $$;
 
 use consoles::virtio_terminal;
 use testapi ();
@@ -36,6 +36,7 @@ our $VERSION;
 
 $testapi::password = 'd*97Jlk/.d';
 my $socket_path       = './virtio_console';
+my $sharefile         = "$Bin/fork-share.txt";
 my $login_prompt_data = <<'FIN.';
 
 
@@ -72,7 +73,7 @@ my ($logfd, $log_path) = tempfile('10-terminalXXXXX',       TMPDIR => 1, SUFFIX 
 my ($errfd, $err_path) = tempfile('10-terminal-ERRORXXXXX', TMPDIR => 1, SUFFIX => '.log');
 
 $bmwqemu::direct_output = 0;
-$bmwqemu::logger = Mojo::Log->new(path => $err_path);
+$bmwqemu::logger        = Mojo::Log->new(path => $err_path);
 
 # Either write $msg to the socket or die
 sub try_write {
@@ -114,7 +115,7 @@ sub try_write_sequence {
 # Once we have read the data, echo it back like a real terminal, unless the
 # message is $next_test which we just use for synchronisation.
 sub try_read {
-    my ($fd, $expected) = @_;
+    my ($fd, $fd_w, $expected) = @_;
     my ($buf, $text);
 
     while (1) {
@@ -139,7 +140,7 @@ sub try_read {
     $text .= $buf;
 
     if ($expected ne $next_test) {
-        try_write($fd, $text);
+        try_write($fd_w, $text);
     }
     elsif ($text ne $next_test) {
         confess 'fake_terminal: Expecting special $next_test message, but got: ' . $text;
@@ -150,40 +151,23 @@ sub try_read {
 
 # A mock terminal which we can communicate with over a UNIX socket
 sub fake_terminal {
-    my ($sock_path) = @_;
+    my ($pipe_in, $pipe_out) = @_;
     my ($fd, $listen_fd);
 
     $SIG{ALRM} = sub {
-        fail('fake_terminal timed out while waiting for a connection');
-        done_testing;
+        report_child_test(fail => 'fake_terminal timed out while waiting for a connection');
         exit(1);
     };
 
     alarm $timeout;
 
-    socket($listen_fd, PF_UNIX, SOCK_STREAM, 0)
-      || confess "fake_terminal: Could not create socket: $ERRNO";
-    unlink($sock_path);
-    bind($listen_fd, sockaddr_un($sock_path))
-      || confess "fake_terminal: Could not bind socket to path $sock_path: $ERRNO";
-    listen($listen_fd, 1)
-      || confess "fake_terminal: Could not list on socket: $ERRNO";
-
-    #Signal to parent that the socket is listening
-    kill 'CONT', getppid;
-
-  ACCEPT: {
-        accept($fd, $listen_fd) || do {
-            if ($ERRNO{EINTR}) {
-                next ACCEPT;
-            }
-            confess "fake_terminal: Failed to accept connection: $ERRNO";
-        };
-    }
+    open(my $fd_r, "<", $pipe_in)
+      or die "Can't open in pipe for writing $!";
+    open(my $fd_w, ">", $pipe_out)
+      or die "Can't open out pipe for reading $!";
 
     $SIG{ALRM} = sub {
-        fail('fake_terminal timed out while performing IO');
-        done_testing;
+        report_child_test(fail => 'fake_terminal timed out while performing IO');
         exit(1);
     };
 
@@ -193,74 +177,72 @@ sub fake_terminal {
     my $tb = Test::More->builder;
     $tb->reset;
 
-    try_write($fd, $login_prompt_data);
-    ok(try_read($fd, $user_name_data), 'fake_terminal reads: Entered user name');
+    try_write($fd_w, $login_prompt_data);
+    report_child_test(ok => (scalar try_read($fd_r, $fd_w, $user_name_data)), 'fake_terminal reads: Entered user name');
 
-    try_write($fd, $password_prompt_data);
-    ok(try_read($fd, $password_data), 'fake_terminal reads: Entered password');
+    try_write($fd_w, $password_prompt_data);
+    report_child_test(ok => try_read($fd_r, $fd_w, $password_data), 'fake_terminal reads: Entered password');
 
-    try_write($fd, $first_prompt_data);
-    ok(try_read($fd, $set_prompt_data), 'fake_terminal reads: Normalised bash prompt');
+    try_write($fd_w, $first_prompt_data);
+    report_child_test(ok => try_read($fd_r, $fd_w, $set_prompt_data), 'fake_terminal reads: Normalised bash prompt');
 
-    try_write($fd, $normalised_prompt_data);
+    try_write($fd_w, $normalised_prompt_data);
 
-    ok(try_read($fd, $C0_EOT), 'fake_terminal reads: C0 EOT control code');
-    ok(try_read($fd, $C0_ETX), 'fake_terminal reads: C0 ETX control code');
-    ok(try_read($fd, "\n"),    'fake_terminal reads: ret');
-    try_write($fd, $login_prompt_data);
+    report_child_test(ok => try_read($fd_r, $fd_w, $C0_EOT), 'fake_terminal reads: C0 EOT control code');
+    report_child_test(ok => try_read($fd_r, $fd_w, $C0_ETX), 'fake_terminal reads: C0 ETX control code');
+    report_child_test(ok => try_read($fd_r, $fd_w, "\n"),    'fake_terminal reads: ret');
+    try_write($fd_w, $login_prompt_data);
 
     alarm $timeout;
 
     # This for loop corresponds to the 'large amount of data tests'
     for (1 .. 2) {
-        try_read($fd, $next_test);
-        try_write_sequence($fd, $US_keyboard_data, $repeat_sequence_count, $stop_code_data);
+        try_read($fd_r, $fd_w, $next_test);
+        try_write_sequence($fd_w, $US_keyboard_data, $repeat_sequence_count, $stop_code_data);
     }
 
     # Trailing data/carry buffer tests
     for (1 .. 2) {
-        try_read($fd, $next_test);
-        try_write($fd, $US_keyboard_data . $stop_code_data . $stop_code_data);
+        try_read($fd_r, $fd_w, $next_test);
+        try_write($fd_w, $US_keyboard_data . $stop_code_data . $stop_code_data);
     }
 
     #alarm $timeout * 2;
     #try_write($fd, ($US_keyboard_data x 100_000) . $stop_code_data);
 
-    try_write($fd, $first_prompt_data);
-    try_read($fd, $next_test);
+    try_write($fd_w, $first_prompt_data);
+    try_read($fd_r, $fd_w, $next_test);
 
     alarm $timeout;
     $SIG{ALRM} = sub {
-        fail('fake_terminal timed out first');
-        done_testing;
+        report_child_test(fail => 'fake_terminal timed out first');
         exit(0);
     };
 
-    try_read($fd, $next_test);
-    try_write($fd, $US_keyboard_data);
+    try_read($fd_r, $fd_w, $next_test);
+    try_write($fd_w, $US_keyboard_data);
     # Keep the socket open while we test the timeout
-    try_read($fd, $next_test);
+    try_read($fd_r, $fd_w, $next_test);
 
     alarm 0;
-    pass('fake_terminal managed to get all the way to the end without timing out!');
-    done_testing;
+    report_child_test(pass => 'fake_terminal managed to get all the way to the end without timing out!');
 }
 
 sub is_matched {
     my ($result, $expected, $name) = @_;
-    is_deeply($result, {matched => 1, string => $expected}, $name);
+    report_child_test(is_deeply => $result, {matched => 1, string => $expected}, $name);
 }
 
 sub test_terminal_directly {
     my $tb = Test::More->builder;
     $tb->reset;
 
-    testapi::set_var('VIRTIO_CONSOLE', 1);
+    my $term = consoles::virtio_terminal->new('unit-test-console', {tty => 3});
+    report_child_test(ok => $term->console_key eq "ctrl-alt-f3", 'console_key set correct');
 
-    my $term = consoles::virtio_terminal->new('unit-test-console', []);
     $term->activate;
     my $scrn = $term->screen;
-    ok(defined($scrn), 'Create screen');
+    report_child_test(ok => defined($scrn), 'Create screen');
 
     local *type_string = sub {
         $scrn->type_string({text => shift});
@@ -281,7 +263,7 @@ sub test_terminal_directly {
     $scrn->type_string({text => '', terminate_with => 'ETX'});
     $scrn->send_key({key => 'ret'});
 
-    like($scrn->read_until([qr/.*\: /, qr/7/], $timeout)->{string}, qr/.*\Q$login_prompt_data\E/, 'direct: use array of regexs');
+    report_child_test(like => $scrn->read_until([qr/.*\: /, qr/7/], $timeout)->{string}, qr/.*\Q$login_prompt_data\E/, 'direct: use array of regexs');
 
     # Note that a real terminal would echo this back to us causing the next test to fail
     # unless we suck up the echo.
@@ -292,12 +274,12 @@ sub test_terminal_directly {
         no_regex    => 1,
         buffer_size => 256
     );
-    is(length($result->{string}), 256, 'direct: returned data is same length as buffer');
-    like($result->{string}, qr/\Q$US_keyboard_data\E$stop_code_data$/, 'direct: read a large amount of data with small ring buffer');
+    report_child_test(is => length($result->{string}), 256, 'direct: returned data is same length as buffer');
+    report_child_test(like => $result->{string}, qr/\Q$US_keyboard_data\E$stop_code_data$/, 'direct: read a large amount of data with small ring buffer');
     type_string($next_test);
 
-    like(
-        $scrn->read_until(qr/$stop_code_data$/, $timeout, record_output => 1)->{string},
+    report_child_test(like =>
+          $scrn->read_until(qr/$stop_code_data$/, $timeout, record_output => 1)->{string},
         qr/^(\Q$US_keyboard_data\E){$repeat_sequence_count}$stop_code_data$/,
         'direct: record a large amount of data'
     );
@@ -306,12 +288,12 @@ sub test_terminal_directly {
     # In theory, even if the carry buffer is not implemented, this may succeed
     # if the kernel is preempted in, and/or a kernel buffer ends in just the
     # right place.
-    is($scrn->read_until($US_keyboard_data, $timeout, no_regex => 1)->{matched}, 1, 'direct: read including trailing data with no_regex');
-    is($scrn->read_until(qr/$stop_code_data$/, $timeout)->{matched}, 1, 'direct: trailing data is carried over to next read');
+    report_child_test(is => $scrn->read_until($US_keyboard_data, $timeout, no_regex => 1)->{matched}, 1, 'direct: read including trailing data with no_regex');
+    report_child_test(is => $scrn->read_until(qr/$stop_code_data$/, $timeout)->{matched}, 1, 'direct: trailing data is carried over to next read');
     type_string($next_test);
 
-    is($scrn->read_until(qr/\Q$US_keyboard_data\E/, $timeout)->{matched}, 1, 'direct: read including trailing data');
-    is($scrn->read_until(qr/$stop_code_data$stop_code_data/, $timeout)->{matched}, 1,
+    report_child_test(is => $scrn->read_until(qr/\Q$US_keyboard_data\E/, $timeout)->{matched}, 1, 'direct: read including trailing data');
+    report_child_test(is => $scrn->read_until(qr/$stop_code_data$stop_code_data/, $timeout)->{matched}, 1,
         'direct: trailing data is carried over to next read');
     type_string($next_test);
 
@@ -322,16 +304,25 @@ sub test_terminal_directly {
     do {
         $res = $scrn->peak();
     } while (length($res) < 1);
-    ok($res, 'direct: peaked');
-    is($scrn->read_until($first_prompt_data, $timeout, no_regex => 1)->{matched}, 1,
+    report_child_test(ok => $res, 'direct: peaked');
+    report_child_test(is => $scrn->read_until($first_prompt_data, $timeout, no_regex => 1)->{matched}, 1,
         'direct: read after peak');
     type_string($next_test);
 
-    is_deeply($scrn->read_until('we timeout', 1), {matched => 0, string => $US_keyboard_data}, 'direct: timeout');
+    report_child_test(is_deeply => $scrn->read_until('we timeout', 1), {matched => 0, string => $US_keyboard_data}, 'direct: timeout');
     type_string($next_test);
 
     $term->reset;
-    done_testing;
+}
+
+sub test_terminal_disabled {
+    my $tb = Test::More->builder;
+    $tb->reset;
+
+    testapi::set_var('VIRTIO_CONSOLE', 0);
+
+    my $term = consoles::virtio_terminal->new('unit-test-console', {});
+    $term->activate;
 }
 
 sub test_terminal_through_testapi {
@@ -340,12 +331,15 @@ sub test_terminal_through_testapi {
 
 # Called after waitpid to check child's exit
 sub check_child {
-    my ($child)     = @_;
+    my ($child, $expected_exit_status) = @_;
+    $expected_exit_status //= 0;
+
     my $exited      = WIFEXITED($CHILD_ERROR);
     my $exit_status = WEXITSTATUS($CHILD_ERROR);
+
     ok($exited, "$child process exits cleanly");
     if ($exited) {
-        is($exit_status, 0, "$child process exit status is zero");
+        is($exit_status, $expected_exit_status, "$child process exit status is $expected_exit_status");
     }
 }
 
@@ -353,27 +347,91 @@ sub check_child {
 # so wait for fake terminal to create socket and emit SIGCONT. Sigsuspend only
 # returns if a signal is received which has a handler set. We must initially
 # block the signal incase SIGCONT is emitted before we reach sigsuspend.
-$SIG{CONT} = sub { };
-my $blockmask = POSIX::SigSet->new(&POSIX::SIGCONT);
-my $oldmask   = POSIX::SigSet->new();
-sigprocmask(POSIX::SIG_BLOCK, $blockmask, $oldmask);
+my $pipe_in  = $socket_path . ".in";
+my $pipe_out = $socket_path . ".out";
+
+for (($pipe_in, $pipe_out)) {
+    unlink($_) if (-p $_);
+    mkfifo($_, 0666) or die("Cannot create fifo pipe $_");
+}
 
 my $fpid = fork || do {
-    fake_terminal($socket_path);
+    fake_terminal($pipe_in, $pipe_out);
     exit 0;
 };
 
-sigsuspend($oldmask);
 my $tpid = fork || do {
     test_terminal_directly;
+    exit 0;
+};
+
+my $tpid2 = fork || do {
+    test_terminal_disabled;
     exit 0;
 };
 
 waitpid($fpid, 0);
 check_child('Fake terminal');
 waitpid($tpid, 0);
-check_child('Direct test');
+check_child('Direct test VIRTIO_CONSOLE not set');
+waitpid($tpid2, 0);
+check_child('Direct test with VIRTIO_CONSOLE=0', 255);
+my $child_tests = retrieve_child_tests();
+for my $pid (sort keys %$child_tests) {
+    my $tests = $child_tests->{$pid};
+    for my $test (@$tests) {
+        my ($method, @args) = @$test;
+        if (my $sub = Test::More->can($method)) {
+            if ($method eq 'like') {
+                $args[1] = qr{$args[1]};
+            }
+            $args[-1] = "[Child $pid] " . $args[-1];
+            $sub->(@args);
+        }
+    }
+}
 
 done_testing;
-unlink $socket_path;
+unlink $socket_path . ".in";
+unlink $socket_path . ".out";
 say "The IO log file is at $log_path and the error log is $err_path.";
+
+# We need this because the test numbers need to be in the right order
+# so that prove doesn't complain
+# Otherwise the childs will output test numbers in arbitrary order,
+# so we temporarily save the tests in a JSON file and output them when
+# all childs have finished
+# Test::SharedFork is usually used to share test numbers between forks,
+# but it doesn't work with this test
+sub report_child_test {
+    my ($method, @args) = @_;
+    my $json = encode_json([$$, [$method => @args]]);
+    open my $fh, '>>', $sharefile or die $!;
+    flock $fh, LOCK_EX;
+    seek $fh, 0, SEEK_END;
+    print $fh "$json\n";
+    close $fh;
+}
+
+sub retrieve_child_tests {
+    return unless -e $sharefile;
+    open my $fh, '<', $sharefile or die $!;
+    flock $fh, LOCK_SH;
+    my %tests;
+    while (my $json = <$fh>) {
+        my $data = eval { decode_json($json) };
+        if (my $error = $@) {
+            diag("Error decoding '$json': $error");
+            ok(0, "Valid JSON");
+            next;
+        }
+        my ($pid, $test) = @$data;
+        push @{$tests{$pid}}, $test;
+    }
+    close $fh;
+    return \%tests;
+}
+
+END {
+    unlink $sharefile if $$ == $main_pid;
+}

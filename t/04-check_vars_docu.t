@@ -1,6 +1,6 @@
 #!/usr/bin/perl
 #
-# Copyright (c) 2015 SUSE LINUX GmbH, Nuernberg, Germany.
+# Copyright (c) 2015 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -19,6 +19,8 @@
 use strict;
 use warnings;
 
+use Test::Warnings ':report_warnings';
+use Test::More;
 use FindBin;
 use File::Find;
 require IPC::System::Simple;
@@ -31,11 +33,11 @@ use constant {
 use constant VARS_DOC => DOC_DIR . '/backend_vars.asciidoc';
 
 # array of ignored "backends"
-my @backend_blacklist = qw();
-# blacklist of vars per backend. These vars will be ignored during vars exploration
-my %var_blacklist = (QEMU => ['WORKER_ID', 'WORKER_INSTANCE']);
+my @backend_blocklist = qw();
+# blocklist of vars per backend. These vars will be ignored during vars exploration
+my %var_blocklist = (QEMU => ['WORKER_ID', 'WORKER_INSTANCE']);
 # in case we want to present backend under different name, place it here
-my %backend_renames = (BASECLASS => 'Common');
+my %backend_renames = (BASECLASS => 'Common', IKVM => 'IPMI');
 
 my %documented_vars = ();
 my %found_vars;
@@ -56,23 +58,23 @@ sub read_doc {
     open($docfh, '<', VARS_DOC);
     my $backend;
     my $reading;
-    while (<$docfh>) {
-        if (!$backend && /^\.([^ ]+) backend$/) {
+    for my $line (<$docfh>) {
+        if (!$backend && $line =~ /^\.([^ ]+) backend$/) {
             $backend = $1;
         }
         elsif ($backend) {
-            if (/^\|====/) {
+            if ($line =~ /^\|====/) {
                 $reading = $reading ? 0 : 1;
                 $backend = undef unless $reading;
             }
             elsif ($reading) {
-                next if (/$table_header/);
-                my ($var, $value, $default, $explanation) = $_ =~ /^([^;]+);\s*([^;]*);\s*([^;]*);\s*(.*)$/;
+                next if ($line =~ /$table_header/);
+                my ($var, $value, $default, $explanation) = $line =~ /^([^;]+);\s*([^;]*);\s*([^;]*);\s*(.*)$/;
                 next unless ($var);
                 $default = '' unless (defined $default);
                 $value   = '' unless (defined $value);
                 unless ($explanation) {
-                    say "still missing explanation for backend $backend variable $var";
+                    fail "still missing explanation for backend $backend variable $var";
                 }
                 $documented_vars{$backend}{$var} = [$value, $default, $explanation];
             }
@@ -83,7 +85,7 @@ sub read_doc {
 
 sub write_doc {
     my $docfh;
-    open($docfh, '>', VARS_DOC);
+    open($docfh, '>', VARS_DOC . '.newvars');
     print $docfh <<EO_HEADER;
 Supported variables per backend
 -------------------------------
@@ -101,11 +103,11 @@ EO_BACKEND_HEADER
         for my $var (sort keys %{$found_vars{$backend}}) {
             # skip perl variables i.e. $bmwqemu{$k}
             next if ($var =~ /^\$[a-zA-Z]/);
-            next if (grep { /$var/ } @{$var_blacklist{$backend}});
+            next if (grep { /$var/ } @{$var_blocklist{$backend}});
             unless ($documented_vars{$backend}{$var}) {
                 $error_found = 1;
                 $documented_vars{$backend}{$var} = ['', '', ''];
-                say "missing documentation for backend $backend variable $var, please update backend_vars";
+                fail "missing documentation for backend $backend variable $var, please update backend_vars";
             }
             my @var_docu = @{$documented_vars{$backend}{$var}};
             printf $docfh "%s;%s;%s;%s\n", $var, @var_docu;
@@ -120,7 +122,7 @@ EO_BACKEND_FOOTER
 sub read_backend_pm {
     my ($backend) = $_ =~ /^([^\.]+)\.pm/;
     return unless $backend;
-    return if (grep { /$backend/i } @backend_blacklist);
+    return if (grep { /$backend/i } @backend_blocklist);
     $backend = uc $backend;
     $backend = uc $backend_renames{$backend} if $backend_renames{$backend};
     my $fh;
@@ -128,8 +130,8 @@ sub read_backend_pm {
     if (my $E = $@) {
         say 'Unable to open ' . $File::Find::name && return;
     }
-    while (<$fh>) {
-        my @vars = /(?:\$bmwqemu::|\$)vars(?:->)?{["']?([^}"']+)["']?}/g;
+    for my $line (<$fh>) {
+        my @vars = $line =~ /(?:\$bmwqemu::|\$)vars(?:->)?{["']?([^}"']+)["']?}/g;
         for my $var (@vars) {
             # initially I used array and kept greping through to maintain uniqueness, but I had problem greping ISO_$i
             # and HDD_$i variables. And hash is faster anyway, memory consumption is no issue here.
@@ -145,4 +147,5 @@ find(\&read_backend_pm, (BACKEND_DIR));
 # check if vars are properly documented and update data
 write_doc;
 $error_found = $ignore_errors ? 0 : $error_found;
-exit $error_found;
+ok($error_found ? 0 : 1, "No errors found");
+done_testing;

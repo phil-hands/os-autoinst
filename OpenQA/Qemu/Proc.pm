@@ -1,4 +1,4 @@
-# Copyright © 2018 SUSE LLC
+# Copyright © 2018-2020 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -29,14 +29,20 @@ are static parameters which are stored as simple strings and mutable
 parameters which are represented as complex objects.
 
 =cut
+
 package OpenQA::Qemu::Proc;
 use Mojo::Base -base;
+
+use Data::Dumper;
+use File::Basename;
+use File::Which;
 use Mojo::JSON qw(encode_json decode_json);
 use Mojo::File 'path';
 use OpenQA::Qemu::BlockDevConf;
 use OpenQA::Qemu::ControllerConf;
+use OpenQA::Qemu::DriveDevice 'QEMU_IMAGE_FORMAT';
 use OpenQA::Qemu::SnapshotConf;
-use osutils qw(gen_params runcmd simple_run);
+use osutils qw(gen_params runcmd run);
 use Mojo::IOLoop::ReadWriteProcess 'process';
 use Mojo::IOLoop::ReadWriteProcess::Session 'session';
 
@@ -100,7 +106,7 @@ sub configure_controllers {
     # deprecated for a long time.
     for my $var (qw(HDDMODEL CDMODEL)) {
         if ($vars->{$var} =~ /virtio-scsi.*/) {
-            die "Set $var to scsi-" . lc(substr($var, 0, 1)) . ' and SCSICONTROLLER to '
+            die "Set $var to scsi-" . lc(substr($var, 0, 1)) . 'd and SCSICONTROLLER to '
               . $vars->{$var};
         }
     }
@@ -110,7 +116,7 @@ sub configure_controllers {
     }
 
     my $scsi_con = $vars->{SCSICONTROLLER} || 0;
-    my $cc = $self->controller_conf;
+    my $cc       = $self->controller_conf;
 
     if ($scsi_con) {
         $cc->add_controller($scsi_con, 'scsi0');
@@ -130,14 +136,31 @@ sub configure_controllers {
     return $self;
 }
 
+sub get_img_json_field {
+    my ($self, $path, $field) = @_;
+    my $json = run($self->qemu_img_bin, 'info', '--output=json', $path);
+    # We can't check the exit code of qemu-img, because it sometimes returns 1
+    # even for a successful command on ppc. Instead we just hide and ignore
+    # JSON decode failures and assume the previous command has printed the
+    # error string already
+    my $map;
+    {
+        local $SIG{__DIE__} = 'DEFAULT';
+        $map = eval { decode_json($json) }
+    };
+    die "$json\n" if $@;
+    die "No $field field in: " . Dumper($map) unless defined $map->{$field};
+    return $map->{$field};
+}
+
 sub get_img_size {
     my ($self, $path) = @_;
-    my $json = simple_run($self->qemu_img_bin, 'info', '--output=json', $path);
-    my $map = decode_json($json);
+    return $self->get_img_json_field($path, 'virtual-size');
+}
 
-    die 'No size field in: ' . Dumper($map) unless defined $map->{'virtual-size'};
-
-    return $map->{'virtual-size'};
+sub get_img_format {
+    my ($self, $path) = @_;
+    return $self->get_img_json_field($path, 'format');
 }
 
 =head3 configure_blockdevs
@@ -158,16 +181,25 @@ sub configure_blockdevs {
         my $node_id      = 'hd' . ($i - 1);
         my $hdd_serial   = $vars->{"HDDSERIAL_$i"} || $node_id;
         my $size         = $vars->{"HDDSIZEGB_$i"};
+        my $num_queues   = $vars->{"HDDNUMQUEUES_$i"} || -1;
         my $drive;
 
         $size .= 'G' if defined($size);
 
         if (defined $backing_file) {
+            # Handle files compressed as *.xz
+            my ($name, $path, $ext) = fileparse($backing_file, ".xz");
+            if ($ext =~ qr /.xz/) {
+                die 'unxz was not found in PATH' unless defined which('unxz');
+                bmwqemu::diag("Extract XZ compressed file");
+                runcmd('nice', 'ionice', 'unxz', '-k', '-f', $backing_file);
+                $backing_file = $path . $name;
+            }
             $size //= $self->get_img_size($backing_file);
-            $drive = $bdc->add_existing_drive($node_id, $backing_file, $hdd_model, $size);
+            $drive = $bdc->add_existing_drive($node_id, $backing_file, $hdd_model, $size, $num_queues);
         } else {
             $size //= $vars->{HDDSIZEGB} . 'G';
-            $drive = $bdc->add_new_drive($node_id, $hdd_model, $size);
+            $drive = $bdc->add_new_drive($node_id, $hdd_model, $size, $num_queues);
         }
 
         if ($i == 1 && $bootfrom eq 'disk') {
@@ -203,7 +235,7 @@ sub configure_blockdevs {
         my $i        = $k;
         $i =~ s/^ISO_//;
 
-        my $size = $self->get_img_size($addoniso);
+        my $size  = $self->get_img_size($addoniso);
         my $drive = $bdc->add_iso_drive("cd$i", $addoniso, $vars->{CDMODEL}, $size);
         $drive->serial("cd$i");
         # first connected cdrom gets ",bootindex=0 when booting from cdrom and
@@ -287,8 +319,15 @@ sub init_blockdev_images {
         unlink($file) if -e $file;
     }
 
+    my $tries = $ENV{QEMU_IMG_CREATE_TRIES} // 3;
     for my $qicmd ($self->blockdev_conf->gen_qemu_img_cmdlines()) {
-        runcmd($self->qemu_img_bin, @$qicmd);
+        for (1 .. $tries) {
+            undef $@;
+            eval { runcmd($self->qemu_img_bin, @$qicmd) };
+            last unless $@;
+            bmwqemu::diag("init_blockdev_images: '@$qicmd' failed: $@, try $_ out of $tries");
+        }
+        die "init_blockdev_images: '@$qicmd' failed after $tries tries: $@" if $@;
     }
 
     $self->blockdev_conf->mark_all_created();
@@ -313,6 +352,12 @@ sub export_blockdev_images {
 
     for my $qicmd ($self->blockdev_conf->gen_qemu_img_convert($filter, $img_dir, $name)) {
         runcmd('nice', 'ionice', $self->qemu_img_bin, @$qicmd);
+
+        my $img        = "$img_dir/$name";
+        my $exp_format = OpenQA::Qemu::DriveDevice::QEMU_IMAGE_FORMAT;
+        my $format     = $self->get_img_format($img);
+        die "'$format': unexpected format for '$img' (expected '$exp_format'), maybe snapshotting failed" unless $format eq $exp_format;
+
         $count++;
     }
 
@@ -344,29 +389,42 @@ sub gen_runfile {
 }
 
 sub exec_qemu {
-    my $self   = shift;
+    my ($self) = @_;
+
     my @params = $self->gen_cmdline();
     session->enable;
-
-    session->on(
-        collected_orphan => sub {
-            my ($session, $p) = @_;
-            bmwqemu::diag("Collected unknown process with pid " . $p->pid . " and exit status: " . $p->exit_status);
-        });
-
-    bmwqemu::diag("starting: " . join(" ", @params));
+    bmwqemu::diag('starting: ' . join(' ', @params));
     session->enable_subreaper;
-    $self->_process->code(sub {
+
+    my $process = $self->_process;
+    $self->{_qemu_terminated} = 0;
+    $process->on(
+        collected => sub {
+            $self->{_qemu_terminated} = 1;
+            bmwqemu::serialize_state(component => 'backend', msg => 'QEMU exited unexpectedly, see log for details')
+              unless $self->{_stopping};
+        });
+    $process->code(sub {
             $SIG{__DIE__} = undef;    # overwrite the default - just exit
             system $self->qemu_bin, '-version';
             # don't try to talk to the host's PA
             $ENV{QEMU_AUDIO_DRV} = "none";
+            exec(@params);
+    });
+    $process->separate_err(0)->start();
 
-            exec(@params) })->separate_err(0)->start();
-    fcntl($self->_process->read_stream, Fcntl::F_SETFL, Fcntl::O_NONBLOCK) or die "can't setfl(): $!\n";
-
-    return $self->_process->read_stream;
+    fcntl($process->read_stream, Fcntl::F_SETFL, Fcntl::O_NONBLOCK) or die "can't setfl(): $!\n";
+    return $process->read_stream;
 }
+
+sub stop_qemu {
+    my ($self) = @_;
+
+    $self->{_stopping} = 1;
+    $self->_process->stop;
+}
+
+sub qemu_pid { shift->_process->process_id }
 
 =head3 connect_qmp
 
@@ -376,30 +434,27 @@ using the JSON QAPI. QMP and QAPI are documented in the QEMU source tree.
 =cut
 sub connect_qmp {
     my ($self) = @_;
-    my $sk;
 
+    my $sk;
     osutils::attempt {
-        attempts  => 20,
+        attempts  => $ENV{QEMU_QMP_CONNECT_ATTEMPTS} // 20,
         condition => sub { $sk },
+        or        => sub { die "Can't open QMP socket" },
         cb        => sub {
+            die 'QEMU terminated before QMP connection could be established' if $self->{_qemu_terminated};
             $sk = IO::Socket::UNIX->new(
                 Type     => IO::Socket::UNIX::SOCK_STREAM,
-                Peer     => "qmp_socket",
+                Peer     => 'qmp_socket',
                 Blocking => 0
             );
         },
-        or => sub {
-            die "can't open qmp";
-        }
     };
 
     $sk->autoflush(1);
     binmode $sk;
-    my $flags = fcntl($sk, Fcntl::F_GETFL, 0) or die "can't getfl(): $!\n";
-    $flags = fcntl($sk, Fcntl::F_SETFL, $flags | Fcntl::O_NONBLOCK) or die "can't setfl(): $!\n";
-
-    bmwqemu::diag(sprintf("qmpsocket %d", fileno($sk)));
-
+    my $flags = fcntl($sk, Fcntl::F_GETFL, 0) or die "Can't get file status flags of QMP socket: $!\n";
+    $flags = fcntl($sk, Fcntl::F_SETFL, $flags | Fcntl::O_NONBLOCK) or die "Can't set file status flags of QMP socket: $!\n";
+    bmwqemu::diag(sprintf("QMP socket: %d", fileno($sk)));
     return $sk;
 }
 
@@ -415,7 +470,7 @@ sub revert_to_snapshot {
 
     my $snapshot = $self->snapshot_conf->revert_to_snapshot($name);
     $bdc->for_each_drive(sub {
-            my $drive = shift;
+            my $drive     = shift;
             my $del_files = $bdc->revert_to_snapshot($drive, $snapshot);
 
             die "Snapshot $name not found for " . $drive->id unless defined($del_files);

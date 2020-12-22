@@ -17,44 +17,44 @@
 # it is used in s390x backend for serial connection
 
 package consoles::sshIucvconn;
-use base 'consoles::console';
+
 use strict;
 use warnings;
-use testapi 'get_var';
-require IPC::System::Simple;
 use autodie ':all';
-use XML::LibXML;
 
-sub new {
-    my ($class, $testapi_console, $args) = @_;
-    my $self = $class->SUPER::new($testapi_console, $args);
-    return $self;
-}
+use base 'consoles::network_console';
 
-sub activate {
-    my ($self)   = @_;
-    my $hostname = $self->{args}->{hostname};
+use testapi 'get_var';
+
+sub connect_remote {
+    my ($self, $args) = @_;
+    my $hostname = $args->{hostname};
     my $zvmguest = get_var('ZVM_GUEST');
 
     # ssh connection to SUT for agetty
-    my $ttyconn = $self->backend->new_ssh_connection(hostname => $hostname, password => $self->{args}->{password}, username => 'root');
+    my $ttyconn = $self->backend->new_ssh_connection(hostname => $hostname, password => $args->{password}, username => 'root');
 
     # start agetty to ensure that iucvconn is not killed
-    my $chan = $ttyconn->channel;
-
+    my $chan = $ttyconn->channel() || $ttyconn->die_with_error();
     $chan->blocking(0);
     $chan->pty(1);
+    if (!$chan->exec('smart_agetty hvc0')) {
+        bmwqemu::diag('Unable to execute "smart_agetty hvc0" at this point: ' . ($ttyconn->error // 'unknown SSH error'));
+    }
 
-    $chan->exec("smart_agetty hvc0");
     # Save objects to prevent unexpected closings
     $self->{ttychan} = $chan;
     $self->{ttyconn} = $ttyconn;
 
     # ssh connection to SUT for iucvconn
-    my $serialchan = $self->backend->start_ssh_serial(hostname => $hostname, password => $self->{args}->{password}, username => 'root');
-
+    my ($ssh, $serialchan) = $self->backend->start_ssh_serial(hostname => $args->{hostname}, password => $args->{password}, username => 'root');
     # start iucvconn
-    $serialchan->exec("iucvconn $zvmguest lnxhvc0");
+    bmwqemu::diag('ssh iucvconn: grabbing serial console');
+    $ssh->blocking(1);
+    if (!$serialchan->exec("iucvconn $zvmguest lnxhvc0")) {
+        bmwqemu::diag('ssh iucvconn: unable to grab serial console at this point: ' . ($ssh->error // 'unknown SSH error'));
+    }
+    $ssh->blocking(0);
 }
 
 # to be called on reconnect
@@ -64,9 +64,7 @@ sub kill_ssh {
     $self->backend->stop_ssh_serial;
 }
 
-sub screen {
-    # we have no screen
-    return;
-}
+# we have no screen
+sub screen { }
 
 1;

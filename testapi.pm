@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2018 SUSE LLC
+# Copyright © 2012-2019 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -29,10 +29,12 @@ use Mojo::DOM;
 require IPC::System::Simple;
 use autodie ':all';
 use OpenQA::Exceptions;
+use OpenQA::Isotovideo::NeedleDownloader;
 use Digest::MD5 'md5_base64';
 use Carp qw(cluck croak);
 use MIME::Base64 'decode_base64';
-use Scalar::Util 'looks_like_number';
+use Scalar::Util qw(looks_like_number reftype);
+use B::Deparse;
 
 require bmwqemu;
 use constant OPENQA_LIBPATH => '/usr/share/openqa/lib';
@@ -46,7 +48,7 @@ our @EXPORT = qw($realname $username $password $serialdev %cmd %vars
 
   assert_screen check_screen assert_and_dclick save_screenshot
   assert_and_click mouse_hide mouse_set mouse_click
-  mouse_dclick mouse_tclick match_has_tag
+  mouse_dclick mouse_tclick match_has_tag click_lastmatch mouse_drag
 
   assert_script_run script_run assert_script_sudo script_sudo
   script_output validate_script_output
@@ -57,8 +59,8 @@ our @EXPORT = qw($realname $username $password $serialdev %cmd %vars
 
   upload_asset data_url check_shutdown assert_shutdown parse_junit_log parse_extra_log upload_logs
 
-  wait_idle wait_screen_change assert_screen_change wait_still_screen wait_serial
-  record_soft_failure record_info
+  wait_screen_change assert_screen_change wait_still_screen assert_still_screen wait_serial
+  record_soft_failure record_info force_soft_failure
   become_root x11_start_program ensure_installed eject_cd power
 
   save_memory_dump save_storage_drives freeze_vm resume_vm
@@ -106,6 +108,36 @@ os-autoinst is used in the openQA project.
 
 =head1 internal
 
+=head2 _calculate_clickpoint
+
+This subroutine is used to by several subroutines dealing with mouse clicks to calculate
+a clickpoint, when only the needle area is available. It takes the area coordinates and
+returns the center of that area. It is meant to be a helper subroutine not available 
+to be used in tests.
+
+=cut    
+
+sub _calculate_clickpoint {
+    my ($needle_to_use, $needle_area, $click_point) = @_;
+    # If there is no needle area defined, take it from the needle itself.
+    if (!$needle_area) {
+        $needle_area = $needle_to_use->{area}->[-1];
+    }
+    # If there is no clickpoint defined, or if it has been specifically defined as "center"
+    # then calculate the click point as a central point of the specified area.
+    if (!$click_point || $click_point eq 'center') {
+        $click_point = {
+            xpos => $needle_area->{w} / 2,
+            ypos => $needle_area->{h} / 2,
+        };
+    }
+    # Use the click point coordinates (which are relative numbers inside of the area)
+    # to calculate the absolute click point position.
+    my $x = int($needle_area->{x} + $click_point->{xpos});
+    my $y = int($needle_area->{y} + $click_point->{ypos});
+    return $x, $y;
+}
+
 =for stopwords xen hvc0 xvc0 ipmi ttyS
 
 =head2 init
@@ -115,16 +147,15 @@ Used for internal initialization, do not call from tests.
 =cut
 
 sub init {
-    if (get_var('SERIALDEV')) {
-        $serialdev = get_var('SERIALDEV');
-    }
-    elsif (get_var('OFW') || check_var('BACKEND', 's390x')) {
+    if (get_var('OFW') || get_var('BACKEND', '') =~ /s390x|pvm_hmc/) {
         $serialdev = "hvc0";
+    }
+    elsif (get_var('SERIALDEV')) {
+        $serialdev = get_var('SERIALDEV');
     }
     else {
         $serialdev = 'ttyS0';
     }
-    $serialdev = 'ttyS1' if check_var('BACKEND', 'ipmi');
     return;
 }
 
@@ -140,7 +171,6 @@ You can use distribution object to implement distribution specific helpers.
 
 =cut
 
-## no critic (ProhibitSubroutinePrototypes)
 sub set_distribution {
     ($distri) = @_;
     return $distri->init();
@@ -164,11 +194,16 @@ sub save_screenshot {
 
 =head2 record_soft_failure
 
+=for stopwords softfail
+
   record_soft_failure([$reason]);
 
 Record a soft failure on the current test modules result. The result will
 still be counted as a success. Use this to mark where workarounds are applied.
-Takes an optional C<$reason> string which is recorded in the log file.
+Takes an optional C<$reason> string which is recorded in the log file. See
+C<force_soft_failure> to forcefully override a failed test module status from
+a C<post_fail_hook> or C<record_info> when the status should not be
+influenced.
 
 =cut
 
@@ -177,7 +212,6 @@ sub record_soft_failure {
     bmwqemu::log_call(reason => $reason);
 
     $autotest::current_test->record_soft_failure_result($reason);
-    $autotest::current_test->{dents}++;
 }
 
 sub _is_valid_result {
@@ -213,6 +247,26 @@ sub record_info {
     $autotest::current_test->record_resultfile($title, $output, %nargs);
 }
 
+=head2 force_soft_failure
+
+=for stopwords softfail
+
+  force_soft_failure([$reason]);
+
+Similar to C<record_soft_failure> but can be used to override the test module
+status to softfail from a C<post_fail_hook> if the module would be set to fail
+otherwise. This can be used for easier tracking of known issues without
+needing to handle failed tests a lot.
+
+=cut
+
+sub force_soft_failure {
+    my ($reason) = @_;
+    bmwqemu::log_call(reason => $reason);
+
+    $autotest::current_test->record_soft_failure_result($reason, force_status => 1);
+}
+
 sub _handle_found_needle {
     my ($foundneedle, $rsp, $tags) = @_;
     # convert the needle back to an object
@@ -237,14 +291,32 @@ sub _check_backend_response {
         return _handle_found_needle($foundneedle, $rsp, $tags);
     }
     elsif ($rsp->{timeout}) {
-        my $method = $check ? 'check_screen' : 'assert_screen';
+        my $method         = $check ? 'check_screen' : 'assert_screen';
         my $status_message = "match=" . join(',', @$tags) . " timed out after $timeout ($method)";
         bmwqemu::fctres($status_message);
 
-        # make and upload a screenshot because we might want to create a new needle from this so far unexpected screen
-        my $current_test = $autotest::current_test;
-        $current_test->take_screenshot();
-        $current_test->save_test_result();
+        # add the final mismatch as 'unk' result to be able to create a new needle from it
+        # note: add the screenshot only if configured to pause on timeout - otherwise we would
+        #       record each failure twice
+        my $failed_screens = $rsp->{failed_screens};
+        my $final_mismatch = $failed_screens->[-1];
+        if (query_isotovideo(is_configured_to_pause_on_timeout => {check => $check})) {
+            my $current_test = $autotest::current_test;
+            if ($final_mismatch) {
+                $autotest::current_test->record_screenfail(
+                    img     => tinycv::from_ppm(decode_base64($final_mismatch->{image})),
+                    needles => $final_mismatch->{candidates},
+                    tags    => $tags,
+                    result  => 'unk',
+                    frame   => $final_mismatch->{frame},
+                );
+            }
+            else {
+                bmwqemu::fctwarn("ran into $method timeout but there's no final mismatch - just taking a screenshot");
+                $current_test->take_screenshot();
+            }
+            $current_test->save_test_result();
+        }
 
         # do a special rpc call to isotovideo which will block if the test should be paused
         # (if the test should not be paused this call will return 0; on resume (after pause) it will return 1)
@@ -254,14 +326,12 @@ sub _check_backend_response {
                 check => $check,
         }) and return 'try_again';
 
-        my $failed_screens = $rsp->{failed_screens};
-        my $final_mismatch = $failed_screens->[-1];
         if ($check) {
             # only care for the last one
             $failed_screens = [$final_mismatch];
         }
         for my $l (@$failed_screens) {
-            my $img = tinycv::from_ppm(decode_base64($l->{image}));
+            my $img    = tinycv::from_ppm(decode_base64($l->{image}));
             my $result = $check ? 'unk' : 'fail';
             $result = 'unk' if ($l != $final_mismatch);
             if ($rsp->{saveresult}) {
@@ -323,9 +393,11 @@ sub _check_backend_response {
 
 sub _check_or_assert {
     my ($mustmatch, $check, %args) = @_;
-    $args{timeout} = bmwqemu::scale_timeout($args{timeout});
 
+    die "no tags specified" if (!$mustmatch || (ref $mustmatch eq 'ARRAY' && scalar @$mustmatch == 0));
     die "current_test undefined" unless $autotest::current_test;
+
+    $args{timeout} = bmwqemu::scale_timeout($args{timeout});
 
     while (1) {
         my $rsp = query_isotovideo('check_screen', {mustmatch => $mustmatch, check => $check, timeout => $args{timeout}, no_wait => $args{no_wait}});
@@ -336,6 +408,9 @@ sub _check_or_assert {
 
         # return the response unless we should try again after resuming from paused state
         return $backend_response if (!$backend_response || $backend_response ne 'try_again');
+
+        # download new needles
+        OpenQA::Isotovideo::NeedleDownloader->new()->download_missing_needles($rsp->{new_needles} // []);
 
         # reload needles before trying again
         query_isotovideo('backend_reload_needles', {});
@@ -421,47 +496,82 @@ sub match_has_tag {
 
 =head2 assert_and_click
 
-  assert_and_click($mustmatch, [$button], [$timeout], [$click_time], [$dclick]);
+  assert_and_click($mustmatch [, timeout => $timeout] [, button => $button] [, clicktime => $clicktime ] [, dclick => 1 ] [, mousehide => 1 ]);
 
 Wait for needle with C<$mustmatch> tag to appear on SUT screen. Then click
-C<$button> in the middle of the last match region as defined in the needle
-JSON file. If C<$dclick> is set, do double click instead.  C<$mustmatch> can
+C<$button> at the "click_point" position as defined in the needle JSON file,
+or - if the JSON has not explicit "click_point" - in the middle of the last
+needle area. If C<$dclick> is set, do double click instead.  C<$mustmatch> can
 be string or C<ARRAYREF> of strings (C<['tag1', 'tag2']>).  C<$button> is by
-default C<'left'>. C<'left'> and C<'right'> is supported.
+default C<'left'>. C<'left'> and C<'right'> is supported. If C<$mousehide> is
+true then always move mouse to the 'hidden' position after clicking to prevent
+to hide the area where user wants to assert/click in second step.
 
 Throws C<FailedNeedle> exception if C<$timeout> timeout is hit. Default timeout is 30s.
 
 =cut
 
 sub assert_and_click {
-    my ($mustmatch, $button, $timeout, $clicktime, $dclick) = @_;
-    $timeout //= $bmwqemu::default_timeout;
+    my ($mustmatch, %args) = @_;
+    $args{timeout} //= $bmwqemu::default_timeout;
 
-    $dclick //= 0;
+    $last_matched_needle = assert_screen($mustmatch, $args{timeout});
+    bmwqemu::log_call(mustmatch => $mustmatch, %args);
 
-    $last_matched_needle = assert_screen($mustmatch, $timeout);
+    my %click_args = map { $_ => $args{$_} } qw(button dclick mousehide);
+    return click_lastmatch(%click_args);
+}
+
+=head2 click_lastmatch
+
+  click_lastmatch([, button => $button] [, clicktime => $clicktime ] [, dclick => 1 ] [, mousehide => 1 ]);
+
+Click C<$button> at the "click_point" position as defined in the needle JSON file
+of the last matched needle, or - if the JSON has not explicit "click_point" -
+in the middle of the last match area. If C<$dclick> is set, do double click
+instead. Supported values for C<$button> are C<'left'> and C<'right'>, C<'left'>
+is the default. If C<$mousehide> is true then always move mouse to the 'hidden'
+position after clicking to prevent to disturb the area where user wants to
+assert/click in second step, otherwise move the mouse back to its previous
+position.
+
+=cut
+
+sub click_lastmatch {
+    my %args = @_;
+    $args{button}    //= 'left';
+    $args{dclick}    //= 0;
+    $args{mousehide} //= 0;
+
+    return unless $last_matched_needle;
+
     my $old_mouse_coords = query_isotovideo('backend_get_last_mouse_set');
-    bmwqemu::log_call(mustmatch => $mustmatch, button => $button, timeout => $timeout);
 
-    # last_matched_needle has to be set, or the assert is buggy :)
-    my $lastarea = $last_matched_needle->{area}->[-1];
-    my $rx       = 1;                                                  # $origx / $img->xres();
-    my $ry       = 1;                                                  # $origy / $img->yres();
-    my $x        = int(($lastarea->{x} + $lastarea->{w} / 2) * $rx);
-    my $y        = int(($lastarea->{y} + $lastarea->{h} / 2) * $ry);
+    # determine click coordinates from the last area which has those explicitly specified
+    my $relevant_area;
+    my $relative_click_point;
+    for my $area (reverse @{$last_matched_needle->{area}}) {
+        next unless ($relative_click_point = $area->{click_point});
+        $relevant_area = $area;
+        last;
+    }
+
+    # Calculate the absolute click point.
+    my ($x, $y) = _calculate_clickpoint($last_matched_needle, $relevant_area, $relative_click_point);
     bmwqemu::diag("clicking at $x/$y");
     mouse_set($x, $y);
-    if ($dclick) {
-        mouse_dclick($button, $clicktime);
+    if ($args{dclick}) {
+        mouse_dclick($args{button}, $args{clicktime});
     }
     else {
-        mouse_click($button, $clicktime);
+        mouse_click($args{button}, $args{clicktime});
     }
-    # We can't just move the mouse, or we end up in a click-and-drag situation
+
+    # move mouse back to where it was before we clicked, or to the 'hidden' position if it had never been
+    # positioned
+    # note: We can not move the mouse instantly. Otherwise we might end up in a click-and-drag situation.
     sleep 1;
-    # move mouse back to where it was before we clicked, or to the 'hidden'
-    # position if it had never been positioned
-    if ($old_mouse_coords->{x} > -1 && $old_mouse_coords->{y} > -1) {
+    if ($old_mouse_coords->{x} > -1 && $old_mouse_coords->{y} > -1 && !$args{mousehide}) {
         return mouse_set($old_mouse_coords->{x}, $old_mouse_coords->{y});
     }
     else {
@@ -471,15 +581,16 @@ sub assert_and_click {
 
 =head2 assert_and_dclick
 
-  assert_and_dclick($mustmatch, $button, [$timeout], [$click_time]);
+  assert_and_dclick($mustmatch [, timeout => $timeout] [, button => $button] [, clicktime => $clicktime ] [, dclick => 1 ] [, mousehide => 1 ]);
 
 Alias for C<assert_and_click> with C<$dclick> set.
 
 =cut
 
 sub assert_and_dclick {
-    my ($mustmatch, $button, $timeout, $clicktime) = @_;
-    return assert_and_click($mustmatch, $button, $timeout, $clicktime, 1);
+    my ($mustmatch, %args) = @_;
+    $args{dclick} = 1;
+    return assert_and_click($mustmatch, %args);
 }
 
 =head2 wait_screen_change
@@ -520,6 +631,7 @@ sub wait_screen_change(&@) {
     $args{similarity_level} //= 50;
 
     bmwqemu::log_call(timeout => $timeout, %args);
+    $timeout = bmwqemu::scale_timeout($timeout);
 
     # get the initial screen
     query_isotovideo('backend_set_reference_screenshot');
@@ -555,7 +667,11 @@ Example:
 =cut
 
 sub assert_screen_change(&@) {
-    ::wait_screen_change(@_) or die 'assert_screen_change failed to detect a screen change';
+    # Need to parse code reference and pass to the method explicitly as
+    # wait_screen_change uses prototype which expects code block as an argument
+    # This resolves compile time issues
+    my ($coderef, @args) = @_;
+    wait_screen_change(\&{$coderef}, @_) or die 'assert_screen_change failed to detect a screen change';
 }
 
 
@@ -576,8 +692,8 @@ Default timeout is 30s, default stilltime is 7s.
 
 sub wait_still_screen {
     my $stilltime = looks_like_number($_[0]) ? shift : 7;
-    my $timeout = (@_ % 2) ? shift : $bmwqemu::default_timeout;
-    my %args = (stilltime => $stilltime, timeout => $timeout, @_);
+    my $timeout   = (@_ % 2)                 ? shift : $bmwqemu::default_timeout;
+    my %args      = (stilltime => $stilltime, timeout => $timeout, @_);
     $args{similarity_level} //= 47;
     bmwqemu::log_call(%args);
     $timeout   = bmwqemu::scale_timeout($args{timeout});
@@ -615,6 +731,19 @@ sub wait_still_screen {
     return 0;
 }
 
+=head2 assert_still_screen
+
+  assert_still_screen([$args...])
+
+Run C<wait_still_screen> but C<die> if screen changed within timeout. Look
+into C<wait_still_screen> for details.
+
+=cut
+
+sub assert_still_screen(@) {
+    wait_still_screen(@_) or die 'assert_still_screen failed to detect a still screen';
+}
+
 =head1 test variable access
 
 =head2 get_var
@@ -648,6 +777,7 @@ sub get_required_var {
   set_var($variable, $value [, reload_needles => 1] );
 
 Set test variable C<$variable> to value C<$value>.
+Variables starting with C<_SECRET_> will not appear in the C<vars.json> file.
 
 Specify a true value for the C<reload_needles> flag to trigger a reloading
 of needles in the backend and call the cleanup handler with the new variables
@@ -691,8 +821,9 @@ Return the given variable as array reference (split variable value by , | or ; )
 
 sub get_var_array {
     my ($var, $default) = @_;
-    my @vars = split(/,|;/, $bmwqemu::vars{$var} || '');
-    return $default if !@vars;
+    my @vars    = split(/,|;/, $bmwqemu::vars{$var} || '');
+    my @default = split(/,|;/, $default             || '');
+    return \@default if !@vars;
     return \@vars;
 }
 
@@ -728,7 +859,7 @@ rely on needles. This sub is not exported by default as most tests I<will not
 benefit> from changing their behaviour depending on if communication happens
 over serial or VNC.
 
-For more info see consoles/virtio_console.pm and consoles/virtio_screen.pm.
+For more info see consoles/virtio_console.pm and consoles/serial_screen.pm.
 
 =cut
 
@@ -737,7 +868,7 @@ sub is_serial_terminal {
     state $last_seen = '';
     if (defined current_console() && current_console() ne $last_seen) {
         $last_seen = current_console();
-        $ret = query_isotovideo('backend_is_serial_terminal', {});
+        $ret       = query_isotovideo('backend_is_serial_terminal', {});
     }
     return $ret->{yesorno};
 }
@@ -745,34 +876,49 @@ sub is_serial_terminal {
 
 =head2 wait_serial
 
-  wait_serial($regex or ARRAYREF of $regexes [[, $timeout], $expect_not_found]);
+  wait_serial($regex or ARRAYREF of $regexes, [, timeout => $timeout] [, expect_not_found => $expect_not_found] [, %args]);
+
+Deprecated mode
+
+  wait_serial($regex or ARRAYREF of $regexes [, $timeout [, $expect_not_found [, @args ]]]);
 
 Wait for C<$regex> or anyone of C<$regexes> to appear on serial output.
+
+Setting C<$no_regex> will cause it to do a plain string search.
+
+Set C<$quiet>, to avoid recording serial_result.
+
+For serial_terminal there are more options available, like C<record_output>,
+C<buffer_size>. See C<consoles::serial_screen::read_unitl> for details.
 
 Returns the string matched or C<undef> if C<$expect_not_found> is false
 (default).
 
 Returns C<undef> or (after timeout) the string that I<did _not_ match> if
-C<$expect_not_found> is true.
+C<$expect_not_found> is true. The default timeout is 90 seconds.
 
 =cut
 
 sub wait_serial {
+    my $regexp = shift;
+    my %args   = compat_args(
+        {
+            regexp           => $regexp,
+            timeout          => 90,
+            expect_not_found => 0,
+            quiet            => undef,
+            no_regex         => 0,
+            buffer_size      => undef,
+            record_output    => undef,
+        }, ['timeout', 'expect_not_found'], @_);
 
-    # wait for a message to appear on serial output
-    my $regexp           = shift;
-    my $timeout          = shift || 90;    # seconds
-    my $expect_not_found = shift || 0;     # expected can not found the term in serial output
+    bmwqemu::log_call(%args);
+    $args{timeout} = bmwqemu::scale_timeout($args{timeout});
 
-    my %nargs = (@_, (regexp => $regexp, timeout => $timeout));
-
-    bmwqemu::log_call(%nargs);
-    $nargs{timeout} = bmwqemu::scale_timeout($nargs{timeout});
-
-    my $ret = query_isotovideo('backend_wait_serial', \%nargs);
+    my $ret     = query_isotovideo('backend_wait_serial', \%args);
     my $matched = $ret->{matched};
 
-    if ($expect_not_found) {
+    if ($args{expect_not_found}) {
         $matched = !$matched;
     }
     bmwqemu::wait_for_one_more_screenshot() unless is_serial_terminal;
@@ -782,7 +928,7 @@ sub wait_serial {
     $matched = $matched ? 'ok' : 'fail';
     # convert dos2unix (poo#20542)
     $ret->{string} =~ s,\r\n,\n,g;
-    $autotest::current_test->record_serialresult(bmwqemu::pp($regexp), $matched, $ret->{string});
+    $autotest::current_test->record_serialresult(bmwqemu::pp($regexp), $matched, $ret->{string}) unless ($args{quiet});
     bmwqemu::fctres("$regexp: $matched");
     return $ret->{string} if ($matched eq "ok");
     return;    # false
@@ -814,7 +960,7 @@ sub _handle_script_run_ret {
 
 =head2 assert_script_run
 
-  assert_script_run($cmd [, timeout => $timeout] [, fail_message => $fail_message]);
+  assert_script_run($cmd [, timeout => $timeout] [, fail_message => $fail_message] [,quiet => $quiet]);
 
 Deprecated mode
 
@@ -834,38 +980,41 @@ should work on *nix operating systems with a configured serial device.>
 =cut
 
 sub assert_script_run {
-    my ($cmd) = shift;
-    my %args;
-    if (@_ == 1) {
-        %args = (timeout => $_[0]);
-    }
-    elsif (@_ == 2 && $_[0] ne 'fail_message' && $_[0] ne 'timeout') {
-        %args = (timeout => $_[0], fail_message => $_[1]);
-    }
-    else {
-        %args = @_;
-    }
-    # assert_script_run originally had the implicit default timeout of
-    # wait_serial which we are repeating here to preserve old behaviour and
-    # not change default timeout.
-    $args{timeout} //= 90;
-    bmwqemu::log_call(cmd => $cmd, wait => $args{timeout}, fail_message => $args{fail_message});
-    my $ret = $distri->script_run($cmd, $args{timeout});
+    my $cmd  = shift;
+    my %args = compat_args(
+        {
+            # assert_script_run originally had the implicit default timeout of
+            # wait_serial which we are repeating here to preserve old behaviour and
+            # not change default timeout.
+            timeout      => 90,
+            fail_message => '',
+            quiet        => testapi::get_var('_QUIET_SCRIPT_CALLS')
+        }, ['timeout', 'fail_message'], @_);
+
+    bmwqemu::log_call(cmd => $cmd, %args);
+    my $ret = $distri->script_run($cmd, timeout => $args{timeout}, quiet => $args{quiet});
     _handle_script_run_ret($ret, $cmd, %args);
     return;
 }
 
 =head2 script_run
 
-  script_run($cmd [, $wait]);
+  script_run($cmd [, timeout => $timeout] [, output => ''] [, quiet => $quiet]);
+
+Deprecated mode
+
+  script_run($cmd [, $timeout]);
 
 Run C<$cmd> (in the default implementation, by assuming the console prompt and typing
-the command). If $wait_seconds is greater than 0, wait for that length of time for
+the command). If C<$timeout> is greater than 0, wait for that length of time for
 execution to complete (otherwise, returns undef immediately). See C<distri->script_run>
 for default timeout.
 
-<Returns> exit code received from I<$cmd>, or undef if $wait_seconds is 0 or execution
-does not complete within $wait_seconds.
+C<$output> can be used as an explanatory text that will be displayed with the execution of
+the command.
+
+<Returns> exit code received from I<$cmd>, or undef if $timeout is 0 or execution
+does not complete within $timeout.
 
 I<The implementation is distribution specific and not always available.>
 
@@ -876,10 +1025,16 @@ device C<$serialdev>.
 =cut
 
 sub script_run {
-    my ($cmd, $wait) = @_;
+    my $cmd  = shift;
+    my %args = compat_args(
+        {
+            timeout => undef,
+            output  => '',
+            quiet   => testapi::get_var('_QUIET_SCRIPT_CALLS')
+        }, ['timeout'], @_);
 
-    bmwqemu::log_call(cmd => $cmd, wait => $wait);
-    return $distri->script_run($cmd, $wait);
+    bmwqemu::log_call(cmd => $cmd, %args);
+    return $distri->script_run($cmd, %args);
 }
 
 =head2 assert_script_sudo
@@ -931,7 +1086,7 @@ sub script_sudo {
 
 =head2 script_output
 
-  script_output($script [, $wait, type_command => 1, proceed_on_failure => 1])
+  script_output($script [, $wait, type_command => 1, proceed_on_failure => 1] [,quiet => $quiet])
 
 Executing script inside SUT with C<bash -eox> (in case of serial console with C<bash -eo>)
 and directs C<stdout> (I<not> C<stderr>!) to the serial console and returns
@@ -954,7 +1109,16 @@ and can be tweaked by setting the C<$wait> positional parameter.
 =cut
 
 sub script_output {
-    return $distri->script_output(@_);
+    my $script = shift;
+    my %args   = testapi::compat_args(
+        {
+            timeout            => undef,
+            proceed_on_failure => undef,                                     # fail on error by default
+            quiet              => testapi::get_var('_QUIET_SCRIPT_CALLS'),
+            type_command       => undef,
+        }, ['timeout'], @_);
+
+    return $distri->script_output($script, %args);
 }
 
 
@@ -1014,32 +1178,70 @@ sub get_test_data {
 
 =head2 validate_script_output
 
+  validate_script_output($script, $code | $regexp [, timeout => $timeout] [,quiet => $quiet])
+
+Deprecated mode
+
   validate_script_output($script, $code, [$wait])
 
-Wrapper around script_output, that runs a callback on the output. Use it as
+Wrapper around script_output, that runs a callback on the output, or
+alternatively matches a regular expression. Use it as
 
-  validate_script_output "cat /etc/hosts", sub { m/127.*localhost/ }
+  validate_script_output "cat /etc/hosts", sub { m/127.*localhost/ };
+  validate_script_output "cat /etc/hosts", qr/127.*localhost/;
+  validate_script_output "cat /etc/hosts", sub { $_ !~ m/987.*somehost/ };
 
 =cut
 
-sub validate_script_output($&;$) {
-    my ($script, $code, $wait) = @_;
-    $wait ||= 30;
+sub validate_script_output {
+    my ($script, $check) = splice(@_, 0, 2);
+    my %args = compat_args(
+        {
+            timeout => 30,
+            quiet   => testapi::get_var('_QUIET_SCRIPT_CALLS')
+        }, ['timeout'], @_);
 
-    my $output = script_output($script, $wait);
-    my $res = 'ok';
+    my $output = script_output($script, %args);
+    my $res    = 'ok';
 
-    # set $_ so the callbacks can be simpler code
-    $_ = $output;
-    if (!$code->()) {
-        $res = 'fail';
-        bmwqemu::diag("output does not pass the code block:\n$output");
+    my $message = '';
+    if (reftype $check eq 'CODE') {
+        # set $_ so the callbacks can be simpler code
+        $_ = $output;
+        if (!$check->()) {
+            $res = 'fail';
+            bmwqemu::diag("output does not pass the code block:\n$output");
+        }
+        my $deparse = B::Deparse->new("-p");
+        # avoid "use strict; use warnings" in the output to make it shorter
+        $deparse->ambient_pragmas(warnings => [], strict => "all");
+
+        my $body = $deparse->coderef2text($check);
+
+        $message = sprintf
+          "validate_script_output got:\n%s\n\nCheck function (deparsed code):\n%s",
+          $output, $body;
     }
-    # abusing the function
-    $autotest::current_test->record_serialresult($output, $res, $output);
+    elsif (reftype $check eq 'REGEXP') {
+        if ($output !~ $check) {
+            $res = 'fail';
+            bmwqemu::diag("output does not match the regex:\n$output");
+        }
+        $message = sprintf
+          "validate_script_output got:\n%s\n\nRegular expression:\n%s",
+          $output, $check;
+    }
+    else {
+        croak "Invalid use of validate_script_output(), second arg must be a coderef or regexp";
+    }
+    $autotest::current_test->record_resultfile(
+        'validate_script_output', $message,
+        result => $res,
+    );
     if ($res eq 'fail') {
         croak "output not validating";
     }
+    return 0;
 }
 
 =head2 become_root
@@ -1094,9 +1296,10 @@ sub hashed_string {
 
 =head2 send_key
 
-  send_key($key [, $do_wait]);
+  send_key($key [, wait_screen_change => $wait_screen_change]);
 
-Send one C<$key> to SUT keyboard input.
+Send one C<$key> to SUT keyboard input. Waits for the screen to change when
+C<$wait_screen_change> is true.
 
 Special characters naming:
 
@@ -1107,11 +1310,17 @@ Special characters naming:
 =cut
 
 sub send_key {
-    my ($key, $do_wait) = @_;
-    $do_wait //= 0;
-    bmwqemu::log_call(key => $key, do_wait => $do_wait);
-    query_isotovideo('backend_send_key', {key => $key});
-    wait_idle() if $do_wait;
+    my $key  = shift;
+    my %args = (@_ == 1) ? (do_wait => +shift()) : @_;
+    $args{do_wait}            //= 0;
+    $args{wait_screen_change} //= 0;
+    bmwqemu::log_call(key => $key, %args);
+    if ($args{wait_screen_change}) {
+        wait_screen_change { query_isotovideo('backend_send_key', {key => $key}) };
+    }
+    else {
+        query_isotovideo('backend_send_key', {key => $key});
+    }
 }
 
 =head2 hold_key
@@ -1171,7 +1380,8 @@ sub send_key_until_needlematch {
 
 =head2 type_string
 
-  type_string($string [, max_interval => <num> ] [, wait_screen_changes => <num> ] [, wait_still_screen => <num> ] [, secret => 1 ] );
+  type_string($string [, max_interval => <num> ] [, wait_screen_changes => <num> ] [, wait_still_screen => <num> ] [, secret => 1 ]
+  [, timeout => <num>] [, similarity_level => <num>] );
 
 send a string of characters, mapping them to appropriate key names as necessary
 
@@ -1183,8 +1393,12 @@ C<max_interval> the slower the typing.
 C<wait_screen_change> if set, type only this many characters at a time
 C<wait_screen_change> and wait for the screen to change between sets.
 
-C<wait_still_screen> if set, C<wait_still_screen> for the given seconds
-after the whole string is typed.
+C<wait_still_screen> if set, C<wait_still_screen> returns true if screen is not
+changed for given C<$wait_still_screen> seconds or false if the screen is not still
+for the given seconds within defined C<timeout> after the whole string is typed.
+Default timeout is 30s, default stilltime is 0s.
+
+C<similarity_level> can be passed as argument for wrapped C<wait_still_screen> calls.
 
 C<secret (bool)> suppresses logging of the actual string typed.
 
@@ -1208,43 +1422,53 @@ sub type_string {
         return;
     }
 
-    my $max_interval = $args{max_interval} // 250;
-    my $wait         = $args{wait_screen_change} // 0;
-    my $wait_still   = $args{wait_still_screen} // 0;
-    bmwqemu::log_call(string => $log, max_interval => $max_interval, wait_screen_changes => $wait, wait_still_screen => $wait_still);
+    my $max_interval   = $args{max_interval}       // 250;
+    my $wait           = $args{wait_screen_change} // 0;
+    my $wait_still     = $args{wait_still_screen}  // 0;
+    my $wait_timeout   = $args{timeout}            // 30;
+    my $wait_sim_level = $args{similarity_level}   // 47;
+    bmwqemu::log_call(string => $log, max_interval => $max_interval, wait_screen_changes => $wait, wait_still_screen => $wait_still,
+        timeout => $wait_timeout, similarity_level => $wait_sim_level);
+    my @pieces;
     if ($wait) {
         # split string into an array of pieces of specified size
         # https://stackoverflow.com/questions/372370
-        my @pieces = unpack("(a${wait})*", $string);
-        for my $piece (@pieces) {
-            wait_screen_change { query_isotovideo('backend_type_string', {text => $piece, max_interval => $max_interval}); };
-            if ($wait_still) {
-                wait_still_screen($wait_still);
-            }
-        }
+        @pieces = unpack("(a${wait})*", $string);
     }
     else {
-        query_isotovideo('backend_type_string', {text => $string, max_interval => $max_interval});
-        if ($wait_still) {
-            wait_still_screen($wait_still);
+        push @pieces, $string;
+    }
+    for my $piece (@pieces) {
+        if ($wait) {
+            wait_screen_change { query_isotovideo('backend_type_string', {text => $piece, max_interval => $max_interval}); };
+        }
+        else {
+            query_isotovideo('backend_type_string', {text => $piece, max_interval => $max_interval});
+        }
+        if ($wait_still && !wait_still_screen(stilltime => $wait_still,
+                timeout => $wait_timeout, similarity_level => $wait_sim_level)) {
+            die "wait_still_screen timed out after ${wait_timeout}s!";
         }
     }
 }
 
 =head2 type_password
 
-  type_password([$password]);
+  type_password($password [, max_interval => <num> ] [, wait_screen_changes => <num> ] [, wait_still_screen => <num> ] [, timeout => <num>]
+  [, similarity_level => <num>] );
 
 A convenience wrapper around C<type_string>, which doesn't log the string.
 
 Uses C<$testapi::password> if no string is given.
+
+You can pass same optional parameters as for C<type_string> function.
 
 =cut
 
 sub type_password {
     my ($string, %args) = @_;
     $string //= $password;
-    type_string $string, secret => 1, max_interval => ($args{max_interval} // 100);
+    type_string $string, secret => 1, max_interval => ($args{max_interval} // 100), %args;
 }
 
 =head1 mouse support
@@ -1269,7 +1493,7 @@ sub mouse_set {
   mouse_click([$button, $hold_time]);
 
 Click mouse C<$button>. Can be C<'left'> or C<'right'>. Set C<$hold_time> to hold button for set time in seconds.
-Default hold time is 1s
+Default hold time is 0.15s
 
 =cut
 
@@ -1278,7 +1502,6 @@ sub mouse_click {
     my $time   = shift || 0.15;
     bmwqemu::log_call(button => $button, cursor_down => $time);
     query_isotovideo('backend_mouse_button', {button => $button, bstate => 1});
-    # FIXME sleep resolution = 1s, use usleep
     sleep $time;
     query_isotovideo('backend_mouse_button', {button => $button, bstate => 0});
 }
@@ -1296,7 +1519,6 @@ sub mouse_dclick(;$$) {
     my $time   = shift || 0.10;
     bmwqemu::log_call(button => $button, cursor_down => $time);
     query_isotovideo('backend_mouse_button', {button => $button, bstate => 1});
-    # FIXME sleep resolution = 1s, use usleep
     sleep $time;
     query_isotovideo('backend_mouse_button', {button => $button, bstate => 0});
     sleep $time;
@@ -1344,6 +1566,66 @@ sub mouse_hide(;$) {
     query_isotovideo('backend_mouse_hide', {offset => $border_offset});
 }
 
+=head2 mouse_drag
+  mouse_drag([$startpoint, $endpoint, $startx, $starty, $endx, $endy, $button, $timeout]);
+
+Click mouse C<$button>, C<'left'> or C<'right'>, at a given location, hold the button and drag 
+the mouse to another location where the button is released. You can set the C<$startpoint> 
+and C<$endpoint> by passing the name of the needle tag, i.e. the mouse drag happens between
+the two needle areas. Alternatively, you can set all the coordinates explicitly with C<$startx>,
+C<$starty>, C<$endx>, and C<$endy>. You can also set one point using a needle and another one
+using coordinates.  If both the coordinates and the needle are provided, the coordinates 
+will be used to set up the locations and the needle location will be overridden.
+
+=cut
+
+sub mouse_drag {
+    my %args = @_;
+    my ($startx, $starty, $endx, $endy);
+    # If full coordinates are provided, work with them as a priority,
+    if (defined $args{startx} and defined $args{starty}) {
+        $startx = $args{startx};
+        $starty = $args{starty};
+    }
+    # If the coordinates were not complete, use the needle as a fallback solution.
+    elsif (defined $args{startpoint}) {
+        my $startmatch = $args{startpoint};
+        # Check that the needle exists.
+        my $start_matched_needle = assert_screen($startmatch, $args{timeout});
+        # Calculate the click point from the area defined by the needle (take the center of it)
+        ($startx, $starty) = _calculate_clickpoint($start_matched_needle);
+    }
+    # If neither coordinates nor a needle is provided, report an error and quit.
+    else {
+        die "The starting point of the drag was not correctly provided. Either provide the 'startx' and 'starty' coordinates, or a needle marking the starting point.";
+    }
+
+    # Repeat the same for endpoint coordinates or needles.
+    if (defined $args{endx} and defined $args{endy}) {
+        $endx = $args{endx};
+        $endy = $args{endy};
+    }
+    elsif (defined $args{endpoint}) {
+        my $endmatch           = $args{endpoint};
+        my $end_matched_needle = assert_screen($endmatch, $args{timeout});
+        ($endx, $endy) = _calculate_clickpoint($end_matched_needle);
+    }
+    else {
+        die "The ending point of the drag was not correctly provided. Either provide the 'endx' and 'endy' coordinates, or a needle marking the end point.";
+    }
+    # Get the button variable. If no button has been provided, assume the "left" button.
+    my $button = $args{button} // "left";
+
+    # Now, perform the actual mouse drag. Navigate to the startpoint location,
+    # press and hold the mouse button, then navigate to the endpoint location
+    # and release the mouse button.
+    mouse_set($startx, $starty);
+    query_isotovideo('backend_mouse_button', {button => $button, bstate => 1});
+    mouse_set($endx, $endy);
+    query_isotovideo('backend_mouse_button', {button => $button, bstate => 0});
+    bmwqemu::log_call(message => "Mouse dragged from $startx,$starty to $endx, $endy", button => $button);
+}
+
 =head1 multi console support
 
 All C<testapi> commands that interact with the system under test do that
@@ -1374,7 +1656,8 @@ tests to select
 You need to do this in your distribution and not in tests. It will not trigger
 any action on the system under test, but only store the parameters.
 
-The console parameters are console specific.
+The console parameters are console specific. Parameter C<persistent> skips
+console reset and console is persistent during the test execution.
 
 I<The implementation is distribution specific and not always available.>
 
@@ -1499,7 +1782,7 @@ I<Only supported by qemu backend.>
 =cut
 
 sub start_audiocapture {
-    my $fn = $autotest::current_test->capture_filename;
+    my $fn       = $autotest::current_test->capture_filename;
     my $filename = join('/', bmwqemu::result_dir(), $fn);
     bmwqemu::log_call(filename => $filename);
     return query_isotovideo('backend_start_audiocapture', {filename => $filename});
@@ -1508,7 +1791,7 @@ sub start_audiocapture {
 sub _check_or_assert_sound {
     my ($mustmatch, $check) = @_;
 
-    my $result = $autotest::current_test->stop_audiocapture();
+    my $result  = $autotest::current_test->stop_audiocapture();
     my $wavfile = join('/', bmwqemu::result_dir(), $result->{audio});
     system("snd2png $wavfile $result->{audio}.png");
 
@@ -1693,20 +1976,21 @@ sub save_storage_drives {
   freeze_vm;
 
 If the backend supports it, freeze the virtual machine. This will allow the
-virtual machine to be paused/frozen within the test, but only from the
-post_fail_hook. So that memory and disk dumps can be extracted without any
-risk of data changing.
-
-Call this method to ensure memory and disk dump refer to the same machine state.
+virtual machine to be paused/frozen within the test, it is recommended to call
+this within a C<post_fail_hook> so that memory and disk dumps can be extracted
+without any risk of data changing, or in rare cases call it before the tests
+tests have already begun, to avoid unexpected behaviour.
 
 I<Currently only qemu backend is supported.>
 
 =cut
 
 sub freeze_vm {
-    #While it might be a good idea to allow the user to stop the vm within a test
-    #we're not allowing them to do that outside a post_fail_hook.
-    die "Method should be called within a post_fail_hook" unless ((caller(1))[3]) =~ /post_fail_hook/;
+    # While it might be a good idea to allow the user to stop the vm within a test
+    # we're not encouraging them to do that outside a post_fail_hook or at any point
+    # in the test code.
+    bmwqemu::diag "Call freeze_vm within a post_fail_hook or very early in your test"
+      unless ((caller(1))[3]) =~ /post_fail_hook/;
     bmwqemu::log_call();
     query_isotovideo('backend_freeze_vm');
 }
@@ -1784,38 +2068,6 @@ sub parse_extra_log {
     return $autotest::current_test->register_extra_test_results(\@tests);
 }
 
-=head2 wait_idle
-
-  wait_idle([$timeout_sec]);
-
-B<Deprecated: > It is recommended to avoid the use of C<wait_idle>. See
-L<https://progress.opensuse.org/issues/5830> for details.
-
-This function will basically just sleep some time as this is the only viable
-option considering all backend implementations. Previously this function tried
-to wait until a test system becomes idle or timeout which only reliably worked
-on qemu backend and was just sleeping on other backends. As such it is wasting
-a lot of time and should be avoided as such.
-
-Default timeout is 19s.
-
-=cut
-
-sub wait_idle {
-    my $timeout = shift || 19;
-    $timeout = bmwqemu::scale_timeout($timeout);
-
-    # report wait_idle calls while we work on
-    # https://progress.opensuse.org/issues/5830
-    cluck "DEPRECATED: wait_idle called, update your test code";
-
-    bmwqemu::log_call(timeout => $timeout);
-
-    my $rsp = query_isotovideo('backend_wait_idle', {timeout => $timeout});
-    bmwqemu::fctres("slept $timeout seconds");
-    return;
-}
-
 =head1 log and data upload and download helpers
 
 =for stopwords diag
@@ -1837,10 +2089,10 @@ sub diag {
 =for stopwords kvm VM
 
     Return VM's host IP
-    in a kvm instance you reach the VM's host under 10.0.2.2
+    in a kvm instance you reach the VM's host under default 10.0.2.2
 =cut
 sub host_ip {
-    return check_var('BACKEND', 'qemu') ? '10.0.2.2' : get_required_var('WORKER_HOSTNAME');
+    return check_var('BACKEND', 'qemu') ? get_var('QEMU_HOST_IP', '10.0.2.2') : get_required_var('WORKER_HOSTNAME');
 }
 
 =head2 autoinst_url
@@ -1864,7 +2116,7 @@ sub autoinst_url {
     my ($path, $query) = @_;
     $path  //= '';
     $query //= {};
-    my $hostname = host_ip();
+    my $hostname = get_var('AUTOINST_URL_HOSTNAME', host_ip());
     # QEMUPORT is historical for the base port of the worker instance
     my $workerport = get_var("QEMUPORT") + 1;
 
@@ -1918,7 +2170,7 @@ timeout is 90s. C<log_name> parameter allow to control resulted job's attachment
 sub upload_logs {
     my $file    = shift;
     my %args    = @_;
-    my $failok  = $args{failok} || 0;
+    my $failok  = $args{failok}  || 0;
     my $timeout = $args{timeout} || 90;
 
     if (get_var('OFFLINE_SUT')) {
@@ -1986,6 +2238,27 @@ sub upload_asset {
     }
 }
 
-1;
+=head2 compat_args
 
-# vim: set sw=4 et:
+Helper function to create backward compatible function arguments when moving
+from positional arguments to named one.
+
+    compat_args( $hash_ref_defaults, $arrayref_old_fixed, [ $arg1, $arg2, ...])
+
+A typical call would look like:
+
+    my %args = compat_args({timeout => 60, .. }, ['timeout'], @_);
+=cut
+sub compat_args {
+    my ($def_args, $fix_keys) = splice(@_, 0, 2);
+    my %ret;
+    for my $key (@{$fix_keys}) {
+        $ret{$key} = shift if (scalar(@_) >= 1 && (!defined($_[0]) || !grep(/^$_[0]$/, keys(%{$def_args}))));
+    }
+    carp("Odd number of arguments") unless ((@_ % 2) == 0);
+    %ret = (%{$def_args}, %ret, @_);
+    map { $ret{$_} //= $def_args->{$_} } keys(%{$def_args});
+    return %ret;
+}
+
+1;

@@ -1,4 +1,4 @@
-// Copyright © 2012-2016 SUSE LLC
+// Copyright © 2012-2020 SUSE LLC
 //
 // This program is free software; you can redistribute it and/or modify
 // it under the terms of the GNU General Public License as published by
@@ -14,6 +14,9 @@
 // with this program; if not, see <http://www.gnu.org/licenses/>.
 
 #include <cerrno>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
 #include <exception>
 #include <iostream>
 #include <cstdint>
@@ -22,6 +25,7 @@
 
 #include <algorithm> // std::min
 #include <vector>
+#include <cmath> // std::isnan
 
 #include "opencv2/calib3d/calib3d.hpp"
 #include "opencv2/core/core.hpp"
@@ -53,7 +57,7 @@ struct Image {
         // Union of earlier requests and current
         _prep_roi |= roi;
 
-        cvtColor(img, _preped, CV_BGR2GRAY);
+        cvtColor(img, _preped, cv::COLOR_BGR2GRAY);
 
         if (img.total() * 0.5 <= _prep_roi.area())
             _prep_roi = Rect(Point(0, 0), img.size());
@@ -228,7 +232,7 @@ std::vector<int> search_TEMPLATE(const Image* scene, const Image* object,
     // http://docs.opencv.org/trunk/doc/tutorials/imgproc/histograms/template_matching/template_matching.html
     // http://docs.opencv.org/modules/imgproc/doc/object_detection.html
     // Used metric is (sum of) squared differences
-    matchTemplate(scene_roi, object_roi, result, CV_TM_SQDIFF);
+    matchTemplate(scene_roi, object_roi, result, cv::TM_SQDIFF);
 
     // Use error at original location as upper bound
     Point center = Point(x - scene_x, y - scene_y);
@@ -301,6 +305,11 @@ double getPSNR(const Mat& I1, const Mat& I2)
 
     double noise = norm(I1, I2);
 
+    if (std::isnan(noise)) {
+        std::cerr << "WARNING: cv::norm() returned NaN (poo#68474)\n";
+        return VERY_DIFF;
+    }
+
     if (!noise) {
         return VERY_SIM;
     }
@@ -308,6 +317,60 @@ double getPSNR(const Mat& I1, const Mat& I2)
     double signal = 255.0 * 255 * 3 * I1.total();
 
     return 10.0 * log10(signal / (noise * noise));
+}
+
+using OpenCVParallelFunction = std::function<void(const Range &)>;
+#if defined(CV_VERSION_MAJOR) && (CV_VERSION_MAJOR >= 4)
+using RunFunctionInParallel = OpenCVParallelFunction;
+#else
+class RunFunctionInParallel : public ParallelLoopBody {
+public:
+    explicit RunFunctionInParallel(OpenCVParallelFunction &&functor) : functor(std::move(functor)) {}
+    void operator() (const Range &range) const override { functor(range); }
+private:
+    OpenCVParallelFunction functor;
+};
+#endif
+
+/*!
+ * \brief Creates OpenCV's threads upfront.
+ *
+ * This allows one to take control over spawning these threads, e.g. to block signals. One can
+ * also specify the number of threads to be created (instead of using OpenCV's default).
+ *
+ * \remarks
+ * - This function invokes parallel_for_ because there seems no designated function for explicitly
+ *   spawning the threads upfront. This could be done on the level of the underlying parallelisation
+ *   framework (e.g. OpenMP or TBB) but that would mean multiple code paths depending on OpenCV's
+ *   configuration.
+ * - We can not simply invoke `parallel_for_(Range(0, arbitrary_high_number), [&] (const Range &) {}`
+ *   because that would not guarantee that actually up to \a thread_count are kept busy at the same
+ *   time and indeed does not work in practice for high \a thread_count values like 32. Hence we
+ *   keep the threads idling until the expected number of threads has been spawned.
+ */
+void create_opencv_threads(int thread_count)
+{
+    // use the number of CPU cores as default \a thread_count
+    if (thread_count < 0) {
+        thread_count = std::max(0, cv::getNumberOfCPUs());
+    }
+
+    // set the number of threads explicitly in any case so the number of expected threads is fix
+    cv::setNumThreads(thread_count);
+
+    // execute a parallel algorithm which ensures that \a thread_count are busy at the same time
+    std::mutex m;
+    std::condition_variable cv;
+    int threads_spawned = 0;
+    parallel_for_(Range(0, thread_count), RunFunctionInParallel([&] (const Range &) {
+        // keep the thread idling until the expected number of threads has been spawned
+        std::unique_lock<std::mutex> lock(m);
+        if (++threads_spawned >= thread_count) {
+            cv.notify_all(); // note: The last thread releases all previously spawned threads.
+        } else {
+            cv.wait(lock);
+        }
+    }));
 }
 
 void image_destroy(Image* s) { delete (s); }
@@ -322,10 +385,11 @@ Image* image_new(long width, long height)
 Image* image_read(const char* filename)
 {
     Image* image = new Image;
-    image->img = imread(filename, CV_LOAD_IMAGE_COLOR);
+    image->img = imread(filename, cv::IMREAD_COLOR);
     if (!image->img.data) {
         std::cerr << "Could not open image " << filename << std::endl;
-        return 0L;
+        delete image;
+        return nullptr;
     }
     return image;
 }
@@ -334,12 +398,16 @@ Image* image_from_ppm(const unsigned char* data, size_t len)
 {
     std::vector<uchar> buf(data, data + len);
     Image* image = new Image;
-    image->img = imdecode(buf, CV_LOAD_IMAGE_COLOR);
+    image->img = imdecode(buf, cv::IMREAD_COLOR);
     return image;
 }
 
 bool image_write(const Image* const s, const char* filename)
 {
+    if (s->img.empty()) {
+        std::cerr << "Could not write image " << filename << ": image is empty\n";
+        return false;
+    }
     return imwrite(filename, s->img);
 }
 
@@ -374,7 +442,7 @@ void image_replacerect(Image* s, long x, long y, long width, long height)
         return;
     }
 
-    rectangle(s->img, Rect(x, y, width, height), CV_RGB(0, 255, 0), CV_FILLED);
+    rectangle(s->img, Rect(x, y, width, height), CV_RGB(0, 255, 0), cv::FILLED);
 }
 
 /* copies the given range into a new image */

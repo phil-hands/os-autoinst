@@ -14,8 +14,13 @@
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 
 package backend::amt;
+
 use strict;
+use warnings;
+use autodie ':all';
+
 use base 'backend::baseclass';
+
 use Time::HiRes qw(sleep gettimeofday);
 use Data::Dumper;
 require Carp;
@@ -23,7 +28,6 @@ use bmwqemu qw(fileContent diag save_vars diag);
 use testapi 'get_required_var';
 use IPC::Run ();
 require IPC::System::Simple;
-use autodie ':all';
 
 # xml namespaces
 my $IPS = "http://intel.com/wbem/wscim/1/ips-schema/1";
@@ -195,13 +199,7 @@ sub select_next_boot {
 
 sub restart_host {
     my ($self) = @_;
-
-    if ($self->is_shutdown) {
-        $self->set_power_state(2);
-    }
-    else {
-        $self->set_power_state(5);
-    }
+    $self->set_power_state($self->is_shutdown() ? 2 : 5);
 }
 
 sub do_start_vm {
@@ -218,13 +216,8 @@ sub do_start_vm {
     # remove backend.crashed
     $self->unlink_crash_file;
     $self->restart_host;
-
     sleep(5);
-
-    # truncate the serial file
-    open(my $sf, '>', $self->{serialfile});
-    close($sf);
-
+    $self->truncate_serial_file;
     my $sol = $testapi::distri->add_console('sol', 'amt-sol');
     $sol->backend($self);
 
@@ -264,5 +257,3 @@ sub is_shutdown {
 }
 
 1;
-
-# vim: set sw=4 et:
