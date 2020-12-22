@@ -11,6 +11,10 @@ override_dh_auto_configure:
 	dh_auto_configure -- -DOS_AUTOINST_DOC_DIR=/usr/share/doc/$(DEB_SOURCE) \
 		-DSYSTEMD_SERVICE_DIR=/lib/systemd/system -DCMAKE_BUILD_TYPE=RelWithDebInfo
 
+override_dh_auto_install:
+	dh_auto_install
+	find $(CURDIR)/debian/os-autoinst/usr/lib/ -name "*.packlist" -delete
+
 override_dh_auto_test:
 	cd build && CI=1 ninja -v check-pkg-build
 
