@@ -12,7 +12,7 @@ override_dh_auto_configure:
 		-DSYSTEMD_SERVICE_DIR=/lib/systemd/system -DCMAKE_BUILD_TYPE=RelWithDebInfo
 
 override_dh_auto_test:
-	cd build && ninja -v check-pkg-build
+	cd build && CI=1 ninja -v check-pkg-build
 
 override_dh_auto_clean:
 	cd $(CURDIR) && rm -f snd2png/snd2png ppmclibs/blib/arch/auto/tinycv/tinycv.so \
