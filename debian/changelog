@@ -1,3 +1,12 @@
+os-autoinst (4.6.1604525166.912dfbd-0.2) unstable; urgency=medium
+
+  * Non-maintainer upload
+  * Use CI=1 to increase test timeouts (Closes: #918584)
+  * Add d/gbp.conf to easy gbp usage
+  * Remove .packlist files (Closes: #974573)
+
+ -- Frédéric Bonnard <frediz@debian.org>  Tue, 22 Dec 2020 15:00:29 +0100
+
 os-autoinst (4.6.1604525166.912dfbd-0.1) unstable; urgency=medium
 
   * Non-maintainer upload
