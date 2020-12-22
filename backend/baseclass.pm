@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2016 SUSE LLC
+# Copyright © 2012-2020 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -16,25 +16,30 @@
 
 # this is an abstract class
 package backend::baseclass;
+
 use strict;
 use warnings;
-use Carp qw(cluck carp confess);
-use JSON 'to_json';
+use feature 'say';
+use autodie ':all';
+
+use Carp qw(carp confess);
+use Mojo::JSON;    # booleans
+use Cpanel::JSON::XS ();
 use File::Copy 'cp';
 use File::Basename;
 use Time::HiRes qw(gettimeofday time tv_interval);
+use Try::Tiny;
 use POSIX qw(_exit :sys_wait_h);
-use bmwqemu;
 use IO::Select;
 require IPC::System::Simple;
-use autodie ':all';
 use myjsonrpc;
-use Net::SSH2;
-use feature 'say';
+use Net::SSH2 'LIBSSH2_ERROR_EAGAIN';
 use OpenQA::Benchmark::Stopwatch;
 use MIME::Base64 'encode_base64';
 use List::Util 'min';
 use List::MoreUtils 'uniq';
+use Scalar::Util 'looks_like_number';
+use Mojo::File 'path';
 
 # should be a singleton - and only useful in backend process
 our $backend;
@@ -51,17 +56,26 @@ __PACKAGE__->mk_accessors(
 
 sub new {
     my $class = shift;
-    my $self = bless({class => $class}, $class);
-    $self->{started}              = 0;
-    $self->{serialfile}           = "serial0";
-    $self->{serial_offset}        = 0;
-    $self->{video_frame_data}     = [];
-    $self->{video_frame_number}   = 0;
-    $self->{min_image_similarity} = 10000;
-    $self->{min_video_similarity} = 10000;
-    $self->{children}             = [];
+    my $self  = bless({class => $class}, $class);
+    $self->{started}                           = 0;
+    $self->{serialfile}                        = "serial0";
+    $self->{serial_offset}                     = 0;
+    $self->{video_frame_data}                  = [];
+    $self->{video_frame_number}                = 0;
+    $self->{video_encoders}                    = {};
+    $self->{external_video_encoder_image_data} = [];
+    $self->{min_image_similarity}              = 10000;
+    $self->{min_video_similarity}              = 10000;
+    $self->{children}                          = [];
+    $self->{ssh_connections}                   = {};
 
     return $self;
+}
+
+sub truncate_serial_file {
+    my ($self) = @_;
+    open(my $sf, '>', $self->{serialfile});
+    close($sf);
 }
 
 # runs in the backend process to deserialize VNC commands
@@ -77,7 +91,8 @@ sub handle_command {
 
 sub die_handler {
     my $msg = shift;
-    cluck "DIE $msg\n";
+    bmwqemu::diag "Backend process died, backend errors are reported below in the following lines:\n$msg";
+    bmwqemu::serialize_state(component => 'backend', msg => $msg);
     $backend->stop_vm();
     $backend->close_pipes();
 }
@@ -111,8 +126,10 @@ sub run {
 
     bmwqemu::diag "started mgmt loop with pid $$";
 
-    $self->{select} = IO::Select->new();
-    $self->{select}->add($self->{cmdpipe});
+    my $select_read  = $self->{select_read}  = IO::Select->new;
+    my $select_write = $self->{select_write} = IO::Select->new;
+    $select_read->add($self->{cmdpipe});
+    $select_write->add($self->{cmdpipe});
 
     $self->last_update_request("-Inf" + 0);
     $self->last_screenshot(undef);
@@ -129,6 +146,24 @@ sub run {
     $self->run_capture_loop;
 
     bmwqemu::diag("management process exit at " . POSIX::strftime("%F %T", gmtime));
+}
+
+sub _write_buffered_data_to_file_handle {
+    my ($self, $program_name, $array_of_buffers, $fh) = @_;
+
+    # write as much data as possible (this is called when $fh is ready to write)
+    my $data         = shift @$array_of_buffers;
+    my $data_written = $fh->syswrite($data);
+    die "$program_name not accepting data: $!" unless defined $data_written;
+
+    # put remaining data it back into the queue
+    unshift @$array_of_buffers, substr($data, $data_written) unless $data_written == length($data);
+
+    # remove file handle from selects if there's no more data to write
+    if (!@$array_of_buffers) {
+        $self->{select_read}->remove($fh);
+        $self->{select_write}->remove($fh);
+    }
 }
 
 =head2 run_capture_loop($timeout)
@@ -157,7 +192,7 @@ sub run_capture_loop {
         # Time slot buckets
         my $buckets         = {};
         my $wait_time_limit = $bmwqemu::vars{_CHKSEL_RATE_WAIT_TIME} // 30;
-        my $hits_limit      = $bmwqemu::vars{_CHKSEL_RATE_HITS} // 15_000;
+        my $hits_limit      = $bmwqemu::vars{_CHKSEL_RATE_HITS}      // 15_000;
 
         while (1) {
 
@@ -195,24 +230,18 @@ sub run_capture_loop {
             }
 
             my $time_to_next = min($time_to_screenshot, $time_to_update_request, $time_to_timeout);
-            my ($read_set, $write_set) = IO::Select->select($self->{select}, $self->{select}, undef, $time_to_next);
+            my ($read_set, $write_set) = IO::Select->select($self->{select_read}, $self->{select_write}, undef, $time_to_next);
 
             # We need to check the video encoder and the serial socket
-            my ($video_encoder, $other) = (0, 0);
+            my ($video_encoder, $external_video_encoder, $other) = (0, 0, 0);
             for my $fh (@$write_set) {
                 if ($fh == $self->{encoder_pipe}) {
-                    # check the video encoder pipe, it has the most traffic
-                    my $fdata        = shift @{$self->{video_frame_data}};
-                    my $data_written = $self->{encoder_pipe}->syswrite($fdata);
-                    die "Encoder not accepting data" unless defined $data_written;
-                    if ($data_written != length($fdata)) {
-                        # put it back into the queue
-                        unshift @{$self->{video_frame_data}}, substr($fdata, $data_written);
-                    }
-                    if (!@{$self->{video_frame_data}}) {
-                        $self->{select}->remove($self->{encoder_pipe});
-                    }
+                    $self->_write_buffered_data_to_file_handle('Encoder', $self->{video_frame_data}, $fh);
                     $video_encoder = 1;
+                }
+                elsif ($fh == $self->{external_video_encoder_cmd_pipe}) {
+                    $self->_write_buffered_data_to_file_handle('External encoder', $self->{external_video_encoder_image_data}, $fh);
+                    $external_video_encoder = 1;
                 }
                 else {
                     next if $other;
@@ -221,7 +250,7 @@ sub run_capture_loop {
                         die "huh! $fh\n";
                     }
                 }
-                last if $video_encoder == 1 && $other;
+                last if $video_encoder == 1 && $external_video_encoder == 1 && $other;
             }
 
             for my $fh (@$read_set) {
@@ -229,7 +258,7 @@ sub run_capture_loop {
                 # There are three ways to solve this problem:
                 # + Send a message either to the application protocol (null message) or to the application protocol framing (an empty message)
                 #   Disadvantages: Requires changes on both ends of the communication. (for example: on SSH connection i realized that after a
-                #   while i start getting "bad packet length" errors)
+                #   while I start getting "bad packet length" errors)
                 # + Polling the connections (Note: This is how HTTP servers work when dealing with persistent connections)
                 #    Disadvantages: False positives
                 # + Change the keepalive packet settings
@@ -238,7 +267,8 @@ sub run_capture_loop {
                     # Very high limits! On a working socket, the maximum hits per 10 seconds will be around 60.
                     # The maximum hits per 10 seconds saw on a half open socket was >100k
                     if (check_select_rate($buckets, $wait_time_limit, $hits_limit, fileno $fh)) {
-                        die "The console isn't responding correctly. Maybe half-open socket?";
+                        my $console = $self->{current_console}->{testapi_console};
+                        OpenQA::Exception::ConsoleReadError->throw(error => "The console '$console' is not responding (half-open socket?). Make sure the console is reachable or disable stall detection on expected disconnects with '\$console->disable_vnc_stalls', for example in case of intended machine shutdown");
                     }
                 }
 
@@ -296,18 +326,102 @@ sub check_select_rate {
     return 0;
 }
 
+sub _invoke_video_encoder {
+    my ($self, $pipe_name, $display_name, @cmd) = @_;
+
+    my $pid  = open($self->{$pipe_name}, '|-', @cmd);
+    my $pipe = $self->{$pipe_name};
+    $self->{video_encoders}->{$pid} = {name => $display_name, pipe => $pipe};
+    $pipe->blocking(0);
+}
+
+sub _start_external_video_encoder_if_configured {
+    my ($self) = @_;
+
+    return 0 if $bmwqemu::vars{NOVIDEO};
+
+    my $cmd              = $bmwqemu::vars{EXTERNAL_VIDEO_ENCODER_CMD} or return 0;
+    my $output_file_name = $bmwqemu::vars{EXTERNAL_VIDEO_ENCODER_OUTPUT_FILE_EXTENSION} // 'webm';
+    my $output_file_path = Cwd::getcwd . "/video.$output_file_name";
+    $cmd .= " '$output_file_path'" unless $cmd =~ s/%OUTPUT_FILE_NAME%/$output_file_path/;
+
+    bmwqemu::diag "Launching external video encoder: $cmd";
+    $self->_invoke_video_encoder(external_video_encoder_cmd_pipe => 'external video encoder', $cmd);
+    return 1;
+}
+
 sub start_encoder {
     my ($self) = @_;
 
-    my $cwd = Cwd::getcwd();
-    my @cmd = qw(nice -n 19);
-    push(@cmd, ("$bmwqemu::scriptdir/videoencoder", "$cwd/video.ogv"));
-    push(@cmd, '-n') if $bmwqemu::vars{NOVIDEO};
-    open($self->{encoder_pipe}, '|-', @cmd);
+    # start external video encoder if configured
+    my $has_external_video_encoder_configured = $self->_start_external_video_encoder_if_configured;
 
-    $self->{encoder_pipe}->blocking(0);
+    # start internal video encoder; only start it to generate PNGs if an external video encoder is used or NOVIDEO set
+    my $cwd = Cwd::getcwd;
+    my @cmd = (qw(nice -n 19), "$bmwqemu::scriptdir/videoencoder", "$cwd/video.ogv");
+    push(@cmd, '-n') if $bmwqemu::vars{NOVIDEO} || ($has_external_video_encoder_configured && !$bmwqemu::vars{EXTERNAL_VIDEO_ENCODER_ADDITIONALLY});
+    $self->_invoke_video_encoder(encoder_pipe => 'built-in video encoder', @cmd);
+
+    # open file for recording real time clock timestamps as subtitle
+    open($self->{vtt_caption_file}, '>', "$cwd/video_time.vtt");
+    $self->{vtt_caption_file}->print("WEBVTT\n");
 
     return;
+}
+
+sub _stop_video_encoder {
+    my ($self) = @_;
+
+    my $video_encoders = delete $self->{video_encoders};
+    return undef unless defined $video_encoders && keys %$video_encoders;
+
+    # pass remaining video frames to the video encoder
+    bmwqemu::diag 'Passing remaining frames to the video encoder';
+    my $timeout                         = 30;
+    my $video_data_for_internal_encoder = $self->{video_frame_data};
+    my $video_data_for_external_encoder = $self->{external_video_encoder_image_data};
+    my $select                          = IO::Select->new;
+    $select->add(my $internal_pipe = $self->{encoder_pipe})                    if @$video_data_for_internal_encoder;
+    $select->add(my $external_pipe = $self->{external_video_encoder_cmd_pipe}) if @$video_data_for_external_encoder;
+    try {
+        while ($select->count) {
+            $! = 0;
+            die($! ? "$!\n" : 'timeout exceeded') unless my @ready = $select->can_write($timeout);
+            for my $fh (@ready) {
+                if (defined $internal_pipe && $fh == $internal_pipe) {
+                    $self->_write_buffered_data_to_file_handle('Encoder', $video_data_for_internal_encoder, $fh);
+                    $select->remove($fh) unless @$video_data_for_internal_encoder;
+                }
+                elsif (defined $external_pipe && $fh == $external_pipe) {
+                    $self->_write_buffered_data_to_file_handle('External encoder', $video_data_for_external_encoder, $fh);
+                    $select->remove($fh) unless @$video_data_for_external_encoder;
+                }
+            }
+        }
+    }
+    catch {
+        bmwqemu::diag "Unable to pass remaining frames to video encoder: $_";
+    };
+
+    # give the video encoder processes time to finalize the video
+    # note: Closing the pipe should cause the video encoder to terminate. Not sending SIGTERM/SIGINT because the signal might be
+    #       already sent by the worker or shell and ffmpeg will not continue finalizing the video after receiving a 2nd exit signal.
+    no autodie qw(close waitpid);
+    close $video_encoders->{$_}->{pipe} for keys %$video_encoders;
+    bmwqemu::diag 'Waiting for video encoder to finalize the video';
+    for (my $interval = 0.25; $timeout > 0; sleep($interval), $timeout -= $interval) {
+        for my $pid (keys %$video_encoders) {
+            my $ret = waitpid($pid, WNOHANG);
+            if ($ret == $pid || $ret == -1) {
+                bmwqemu::diag "The $video_encoders->{$pid}->{name} (pid $pid) terminated";
+                delete $video_encoders->{$pid};
+            }
+        }
+        last unless keys %$video_encoders;
+    }
+    return undef unless keys %$video_encoders;
+    bmwqemu::diag "Unable to terminate $video_encoders->{$_}->{name}, sending SIGKILL" for keys %$video_encoders;
+    kill KILL => (keys %$video_encoders);
 }
 
 # new api
@@ -326,15 +440,10 @@ sub stop_vm {
         no autodie 'unlink';
         unlink('backend.run');
         $self->do_stop_vm();
-        # flush frames
-        $self->{encoder_pipe}->blocking(1);
-        for my $fdata (@{$self->{video_frame_data}}) {
-            $self->{encoder_pipe}->print($fdata);
-        }
-        $self->{encoder_pipe}->close if $self->{encoder_pipe};
-        $self->{encoder_pipe} = undef;
-        $self->{started}      = 0;
+        $self->{started} = 0;
     }
+    $self->_stop_video_encoder();
+    $self->close_ssh_connections();
     $self->close_pipes();    # does not return
     return;
 }
@@ -404,6 +513,22 @@ sub cpu_stat {
     return [];
 }
 
+sub format_vtt_timestamp {
+    my ($self, $walltime) = @_;
+
+    my $frametime_ms = 1000 * $self->{video_frame_number} / 24;
+    my $caption      = "\n$self->{video_frame_number}\n";
+    # presentation time span (one frame)
+    $caption .= sprintf(POSIX::strftime("%T.%%03d", gmtime($frametime_ms / 1000)), $frametime_ms % 1000);
+    $frametime_ms += 1000 / 24;
+    $caption .= " --> ";
+    $caption .= sprintf(POSIX::strftime("%T.%%03d\n", gmtime($frametime_ms / 1000)), $frametime_ms % 1000);
+    # clock value as caption text
+    $caption .= sprintf(POSIX::strftime("[%FT%T.%%03d]\n", localtime($walltime)), 1000 * ($walltime - int($walltime)));
+
+    return $caption;
+}
+
 sub enqueue_screenshot {
     my ($self, $image) = @_;
 
@@ -427,6 +552,8 @@ sub enqueue_screenshot {
     $self->{min_video_similarity} -= 1;
     $self->{min_video_similarity} = $sim if $sim < $self->{min_video_similarity};
 
+    $self->{vtt_caption_file}->print($self->format_vtt_timestamp(gettimeofday));
+
     # we have two different similarity levels - one (slightly higher value, based
     # t/data/user-settings-*) to determine if it's worth it to recheck needles
     # and one (slightly lower as less significant) determining if we write the frame
@@ -436,17 +563,28 @@ sub enqueue_screenshot {
         $self->{min_image_similarity} = 10000;
     }
 
+    my $external_video_encoder_cmd_pipe = $self->{external_video_encoder_cmd_pipe};
     if ($self->{min_video_similarity} > 50) {    # we ignore smaller differences
-        push(@{$self->{video_frame_data}}, "R\n");
+        push(@{$self->{video_frame_data}},                  "R\n");
+        push(@{$self->{external_video_encoder_image_data}}, $self->{last_image_data})
+          if defined $external_video_encoder_cmd_pipe && defined $self->{last_image_data};
     }
     else {
-        my $imgdata = $image->ppm_data;
+        my $imgdata = $self->{last_image_data} = $image->ppm_data;
         $watch->lap("convert ppm data");
         push(@{$self->{video_frame_data}}, 'E ' . length($imgdata) . "\n");
         push(@{$self->{video_frame_data}}, $imgdata);
         $self->{min_video_similarity} = 10000;
+        push(@{$self->{external_video_encoder_image_data}}, $imgdata)
+          if defined $external_video_encoder_cmd_pipe;
     }
-    $self->{select}->add($self->{encoder_pipe});
+    my $encoder_pipe = $self->{encoder_pipe};
+    $self->{select_read}->add($encoder_pipe);
+    $self->{select_write}->add($encoder_pipe);
+    if (defined $external_video_encoder_cmd_pipe) {
+        $self->{select_read}->add($external_video_encoder_cmd_pipe);
+        $self->{select_write}->add($external_video_encoder_cmd_pipe);
+    }
     $self->{video_frame_number} += 1;
 
     $watch->stop();
@@ -469,7 +607,7 @@ sub close_pipes {
     return unless $self->{rsppipe};
 
     bmwqemu::diag "sending magic and exit";
-    $self->{rsppipe}->print('{"QUIT":1}');
+    myjsonrpc::send_json($self->{rsppipe}, {QUIT => 1});
     close($self->{rsppipe}) || die "close $!\n";
     Devel::Cover::report() if Devel::Cover->can('report');
     _exit(0);
@@ -487,9 +625,7 @@ sub check_socket {
             my $rsp = {rsp => ($self->handle_command($cmd) // 0)};
             $rsp->{json_cmd_token} = $cmd->{json_cmd_token};
             if ($self->{rsppipe}) {    # the command might have closed it
-                my $JSON = JSON->new()->convert_blessed();
-                my $json = $JSON->encode($rsp);
-                $self->{rsppipe}->print($json);
+                myjsonrpc::send_json($self->{rsppipe}, $rsp);
             }
         }
         else {
@@ -510,8 +646,8 @@ sub check_socket {
 # switching means: turn to the right vnc and if it's the Xvnc,
 # iconify/deiconify the right x3270 terminal window.
 #
-# FIXME? for now, we just raise the terminal window to the front on
-# the local-Xvnc DISPLAY.
+# For now, we just raise the terminal window to the front on the local-Xvnc
+# DISPLAY.
 #
 # should we hide the other windows, somehow?
 #if exists $self->{current_console} ...
@@ -526,7 +662,13 @@ sub select_console {
     my $testapi_console = $args->{testapi_console};
 
     my $selected_console = $self->console($testapi_console);
-    my $activated        = $selected_console->select;
+    my $activated        = try {
+        local $SIG{__DIE__} = 'DEFAULT';
+        $selected_console->select;
+    }
+    catch {
+        {error => $_};
+    };
 
     return $activated if ref($activated);
     $self->{current_console} = $selected_console;
@@ -540,7 +682,7 @@ sub reset_consoles {
 
     # we iterate through all consoles
     for my $console (keys %{$testapi::distri->{consoles}}) {
-        #next if ($console eq 'x3270');
+        next if $self->console($console)->{args}->{persistent};
         $self->reset_console({testapi_console => $console});
     }
     return;
@@ -562,6 +704,64 @@ sub deactivate_console {
     }
     $console_info->disable();
     return;
+}
+
+sub disable_consoles {
+    my ($self) = @_;
+
+    for my $console (keys %{$testapi::distri->{consoles}}) {
+        my $console_info = $self->console($console);
+        if ($console_info->can('disable')) {
+            $console_info->disable();
+        }
+    }
+}
+
+sub reenable_consoles {
+    my ($self) = @_;
+
+    for my $console (keys %{$testapi::distri->{consoles}}) {
+        my $console_info = $self->console($console);
+        if ($console_info->{activated} && $console_info->can('disable')) {
+            $console_info->activate();
+        }
+    }
+}
+
+=head3 save_console_snapshots
+
+Should be called when a snapshot of the SUT is taken to save the current state
+of any consoles which have state. For example: text consoles may have
+unprocessed output from the SUT in their buffers which is needed by test
+module after the snpashot.
+
+=cut
+sub save_console_snapshots {
+    my ($self, $name) = @_;
+
+    for my $console (keys %{$testapi::distri->{consoles}}) {
+        my $console_info = $self->console($console);
+        if ($console_info->can('save_snapshot')) {
+            $console_info->save_snapshot($name);
+        }
+    }
+}
+
+=head3 load_console_snapshots
+
+Should be called when a snapshot of the SUT is loaded to ensure consoles are
+in the same state as when the snapshot was taken.
+
+=cut
+sub load_console_snapshots {
+    my ($self, $name) = @_;
+
+    for my $console (keys %{$testapi::distri->{consoles}}) {
+        my $console_info = $self->console($console);
+        if ($console_info->can('load_snapshot')) {
+            $console_info->load_snapshot($name);
+        }
+    }
 }
 
 sub request_screen_update {
@@ -778,24 +978,13 @@ sub similiarity_to_reference {
     return {sim => $self->reference_screenshot->similarity($self->last_image)};
 }
 
-sub wait_idle {
-    my ($self, $args) = @_;
-    my $timeout = $args->{timeout};
-
-    bmwqemu::diag("wait_idle sleeping for $timeout seconds");
-    $self->run_capture_loop($timeout);
-    return;
-}
-
 sub set_tags_to_assert {
     my ($self, $args) = @_;
     my $mustmatch = $args->{mustmatch};
     my $timeout   = $args->{timeout} // $bmwqemu::default_timeout;
 
-    # free all needle images (https://progress.opensuse.org/issues/15438)
-    for my $n (needle->all()) {
-        $n->{img} = undef;
-    }
+    # keep only the most recently used images (https://progress.opensuse.org/issues/15438)
+    needle::clean_image_cache();
 
     # get the array reference to all matching needles
     my $needles = [];
@@ -819,7 +1008,7 @@ sub set_tags_to_assert {
     }
     elsif ($mustmatch) {
         $needles = needle::tags($mustmatch) || [];
-        @tags = ($mustmatch);
+        @tags    = ($mustmatch);
     }
 
     {    # remove duplicates
@@ -832,7 +1021,7 @@ sub set_tags_to_assert {
         bmwqemu::diag("NO matching needles for $mustmatch");
     }
 
-    $self->assert_screen_deadline(time + $timeout);
+    $self->set_assert_screen_timeout($timeout);
     $self->assert_screen_fails([]);
     $self->assert_screen_needles($needles);
     $self->assert_screen_last_check(undef);
@@ -841,6 +1030,12 @@ sub set_tags_to_assert {
     $self->assert_screen_tags(\@tags);
     $self->assert_screen_check($args->{check});
     return {tags => \@tags};
+}
+
+sub set_assert_screen_timeout {
+    my ($self, $timeout) = @_;
+    return bmwqemu::diag('set_assert_screen_timeout called with non-numeric timeout') unless looks_like_number($timeout);
+    $self->assert_screen_deadline(time + $timeout);
 }
 
 sub _time_to_assert_screen_deadline {
@@ -922,7 +1117,7 @@ sub check_asserted_screen {
     }
 
     $watch->start();
-    $watch->{debug} = 1;
+    $watch->{debug} = 0;
 
     my @registered_needles = grep { !$_->{unregistered} } @{$self->assert_screen_needles};
     my ($foundneedle, $failed_candidates) = $img->search(\@registered_needles, 0, $search_ratio, ($watch->{debug} ? $watch : undef));
@@ -938,10 +1133,23 @@ sub check_asserted_screen {
     }
 
     $watch->stop();
-    if ($watch->as_data()->{total_time} > $self->screenshot_interval && !$bmwqemu::vars{NO_DEBUG_IO}) {
-        bmwqemu::diag sprintf("WARNING: check_asserted_screen took %.2f seconds - make your needles more specific", $watch->as_data()->{total_time});
-        bmwqemu::diag "DEBUG_IO: \n" . $watch->summary();
+    if ($watch->as_data()->{total_time} > $self->screenshot_interval) {
+        bmwqemu::diag sprintf(
+            "WARNING: check_asserted_screen took %.2f seconds for %d candidate needles - make your needles more specific",
+            $watch->as_data()->{total_time},
+            scalar(@registered_needles));
+        bmwqemu::diag "DEBUG_IO: \n" . $watch->summary() if (!$bmwqemu::vars{NO_DEBUG_IO} && $watch->{debug});
     }
+
+    my $no_match_diag = 'no match: ' . time_remaining_str($n);
+    if (my $best_candidate = $failed_candidates->[0]) {
+        $no_match_diag .= sprintf(
+            ", best candidate: %s (%.2f)",
+            $best_candidate->{needle}->{name},
+            1 - sqrt($best_candidate->{error})
+        );
+    }
+    bmwqemu::diag($no_match_diag);
 
     if ($n < 0) {
         # make sure we recheck later
@@ -986,7 +1194,6 @@ sub check_asserted_screen {
             _reduce_to_biggest_changes($failed_screens, 20);
         }
     }
-    bmwqemu::diag('no match: ' . time_remaining_str($n));
     $self->assert_screen_last_check([$img, $search_ratio]);
     return;
 }
@@ -1037,7 +1244,7 @@ sub verify_image {
     my $imgpath   = $args->{imgpath};
     my $mustmatch = $args->{mustmatch};
 
-    my $img = tinycv::read($imgpath);
+    my $img     = tinycv::read($imgpath);
     my $needles = needle::tags($mustmatch) || [];
 
     my ($foundneedle, $failed_candidates) = $img->search($needles, 0, 1);
@@ -1055,7 +1262,7 @@ sub retry_assert_screen {
     }
     # reset timeout otherwise continue wait_forneedle might just fail if stopped too long than timeout
     if ($args->{timeout}) {
-        $self->assert_screen_deadline(time + $args->{timeout});
+        $self->set_assert_screen_timeout($args->{timeout});
     }
     $self->cont_vm;
     # do not need to retry in 5 seconds but contining SUT if continue_waitforneedle
@@ -1069,12 +1276,25 @@ sub retry_assert_screen {
 # shared between svirt and s390 backend
 sub new_ssh_connection {
     my ($self, %args) = @_;
+    bmwqemu::log_call(%{$self->hide_password(%args)});
+    my %credentials = $self->get_ssh_credentials;
+    $args{$_} //= $credentials{$_} foreach (keys(%credentials));
     $args{username} ||= 'root';
+    $args{keep_open} //= 0;
+    my $connection_key;
+
+    # e.g. using hyperv_intermediate host which is running Windows need to keep the connection.
+    # Otherwise a mount point doesn't exists within the next command.
+    if ($args{keep_open}) {
+        $connection_key = join(',', map { $_ . "=" . $args{$_} } qw(hostname username));
+        my $con = $self->{ssh_connections}->{$connection_key};
+        return $con if (defined($con));
+    }
 
     my $ssh = Net::SSH2->new;
 
-    # Retry 5 times, in case of the guest is not running yet
-    my $counter = 5;
+    # Retry multiple times, in case of the guest is not running yet
+    my $counter = $bmwqemu::vars{SSH_CONNECT_RETRY} // 5;
     while ($counter > 0) {
         if ($ssh->connect($args{hostname})) {
 
@@ -1085,72 +1305,156 @@ sub new_ssh_connection {
                 # this relies on agent to be set up correctly
                 $ssh->auth_agent($args{username});
             }
-            bmwqemu::diag "Connection to $args{username}\@$args{hostname} established" if $ssh->auth_ok;
+            bmwqemu::diag "SSH connection to $args{username}\@$args{hostname} established" if $ssh->auth_ok;
             last;
         }
         else {
-            bmwqemu::diag "Could not connect to $args{username}\@$args{hostname}, Retry";
-            sleep(10);
+            bmwqemu::diag "Could not connect to $args{username}\@$args{hostname}, Retrying after some seconds...";
+            sleep($bmwqemu::vars{SSH_CONNECT_RETRY_INTERVAL} // 10);
             $counter--;
             next;
         }
     }
-    die "Failed to login to $args{username}\@$args{hostname}" unless $ssh->auth_ok;
+    OpenQA::Exception::SSHConnectionError->throw(error => "Error connecting to <$args{username}\@$args{hostname}>: $@") unless $ssh->auth_ok;
 
+    $self->{ssh_connections}->{$connection_key} = $ssh if ($args{keep_open});
     return $ssh;
+}
+
+=head2 get_ssh_credentials
+Should return a hash with the keys: C<host, username, password>
+=cut
+sub get_ssh_credentials {
+    return;
 }
 
 # open another ssh connection to grab the serial console
 sub start_ssh_serial {
     my ($self, %args) = @_;
-
+    bmwqemu::log_call(%{$self->hide_password(%args)});
     $self->stop_ssh_serial;
 
-    $self->{serial} = $self->new_ssh_connection(%args);
-    my $chan = $self->{serial}->channel();
-    die "No channel found" unless $chan;
-    $self->{serial_chan} = $chan;
+    my $ssh  = $self->{serial}      = $self->new_ssh_connection(%args);
+    my $chan = $self->{serial_chan} = $ssh->channel();
+    if (!$chan) {
+        $ssh->die_with_error("Unable to establish SSH channel for serial console");
+    }
     $chan->blocking(0);
     $chan->pty(1);
-    $self->{select}->add($self->{serial}->sock);
-    return $chan;
+    $chan->ext_data('merge');
+    $self->{select_read}->add($ssh->sock);
+    return ($ssh, $chan);
 }
 
 sub check_ssh_serial {
-    my ($self, $fh) = @_;
+    my ($self, $fh, $write) = @_;
 
-    if ($self->{serial} && $self->{serial}->sock == $fh) {
-        my $chan = $self->{serial_chan};
-        my $line = <$chan>;
-        if (defined $line) {
-            print $line;
-            open(my $serial, '>>', $self->{serialfile});
-            print $serial $line;
-            close($serial);
-        }
+    my $ssh = $self->{serial};
+    return 0 unless $ssh;
+    my $ssh_socket = $ssh->sock;
+    return 0 unless $ssh_socket == $fh;
+
+    if ($write) {
+        bmwqemu::diag('SSH serial: setup error: socket has been wrongly selected for writing');
         return 1;
     }
-    return;
+
+    # read from SSH channel (receiving extended data channel as well via `$chan->ext_data('merge')`)
+    my $chan = $self->{serial_chan};
+    my $buffer;
+    while (defined(my $bytes_read = $chan->read($buffer, 4096))) {
+        return 1 unless $bytes_read > 0;
+        print $buffer;
+        open(my $serial, '>>', $self->{serialfile});
+        print $serial $buffer;
+        close($serial);
+    }
+
+    my ($error_code, $error_name, $error_string) = $ssh->error;
+    return 1 if $error_code == LIBSSH2_ERROR_EAGAIN;
+
+    bmwqemu::diag("ssh serial: unable to read: $error_string (error code: $error_code) - closing connection");
+    $self->stop_ssh_serial();
+    return 1;
+}
+
+=head2 run_ssh_cmd
+
+   $ret = run_ssh_cmd($cmd [, username => ?][, password => ?][,host => ?]);
+   ($ret, $stdout, $stderr) = run_ssh_cmd($cmd [, username => ?][, password => ?][,host => ?], wantarray => 1);
+
+=cut
+sub run_ssh_cmd {
+    my ($self, $cmd, %args) = @_;
+    my ($stdout, $stderr) = ('', '');
+    $args{wantarray} //= 0;
+    $args{keep_open} //= 1;
+
+    bmwqemu::log_call(cmd => $cmd, %{$self->hide_password(%args)});
+    my ($ssh, $chan) = $self->run_ssh($cmd, %args);
+    $chan->send_eof;
+
+    while (!$chan->eof) {
+        if (my ($o, $e) = $chan->read2) {
+            $stdout .= $o;
+            $stderr .= $e;
+        }
+    }
+
+    bmwqemu::diag("[run_ssh_cmd($cmd)] stdout:$/$stdout") if length($stdout);
+    bmwqemu::diag("[run_ssh_cmd($cmd)] stderr:$/$stderr") if length($stderr);
+    my $ret = $chan->exit_status();
+    bmwqemu::diag("[run_ssh_cmd($cmd)] exit-code: $ret");
+    $ssh->disconnect() unless ($args{keep_open});
+
+    return $args{wantarray} ? ($ret, $stdout, $stderr) : $ret;
+}
+
+sub run_ssh {
+    my ($self, $cmd, %args) = @_;
+    bmwqemu::log_call(cmd => $cmd, %{$self->hide_password(%args)});
+    $args{blocking} //= 1;
+    my $ssh  = $self->new_ssh_connection(%args);
+    my $chan = $ssh->channel() || $ssh->die_with_error("Unable to create SSH channel for executing \"$cmd\"");
+    $chan->exec($cmd) || $ssh->die_with_error("Unable to execute \"$cmd\"");
+    $ssh->blocking($args{blocking});
+    return ($ssh, $chan);
+}
+
+sub close_ssh_connections {
+    my $self = shift;
+    my $cons = $self->{ssh_connections} // {};
+    for my $key (keys(%{$cons})) {
+        bmwqemu::diag("SSH disconnect $key");
+        $cons->{$key}->disconnect();
+        delete($cons->{$key});
+    }
 }
 
 sub stop_ssh_serial {
     my ($self) = @_;
 
-    if (!$self->{serial}) {
-        return;
-    }
-    $self->{select}->remove($self->{serial}->sock);
-    $self->{serial}->disconnect;
-    $self->{serial} = undef;
-    return;
+    my $ssh = $self->{serial};
+    return undef unless $ssh;
+    bmwqemu::diag('Closing SSH serial connection with ' . $ssh->hostname);
+    $self->{select_read}->remove($ssh->sock);
+    $ssh->disconnect;
+    $self->{serial_chan} = undef;
+    return $self->{serial} = undef;
+}
+
+sub hide_password {
+    my ($self, %args) = @_;
+    $args{password} = 'SECRET' if ($args{password});
+    return \%args;
 }
 
 # Send TERM signal to any child process
-sub _kill_children_processes {
+sub _stop_children_processes {
     my ($self) = @_;
     my $ret;
     for my $pid (@{$self->{children}}) {
-        bmwqemu::diag("killing child $pid");
+        bmwqemu::diag("terminating child $pid");
         kill('TERM', $pid);
         for my $i (1 .. 5) {
             $ret = waitpid($pid, WNOHANG);
@@ -1180,4 +1484,3 @@ sub _child_process {
 }
 
 1;
-# vim: set sw=4 et:

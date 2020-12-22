@@ -2,14 +2,17 @@
 
 use strict;
 use warnings;
+
 use Test::More;
+use Test::Output;
+use Test::Warnings ':report_warnings';
 use File::Which 'which';
 use File::Basename;
 
 BEGIN {
-    unshift @INC, '..';
-    $bmwqemu::vars{DISTRI}  = "unicorn";
-    $bmwqemu::vars{CASEDIR} = "/var/lib/empty";
+    $bmwqemu::vars{DISTRI}      = 'unicorn';
+    $bmwqemu::vars{CASEDIR}     = '/var/lib/empty';
+    $bmwqemu::vars{NEEDLES_DIR} = dirname(__FILE__) . '/data';
 }
 
 use needle;
@@ -24,22 +27,18 @@ unless (which('tesseract')) {
     exit(0);
 }
 
-my ($res, $needle, $img1);
-
-my $data_dir = dirname(__FILE__) . '/data/';
-$img1 = tinycv::read($data_dir . "bootmenu.test.png");
-
-$needle = needle->new($data_dir . "bootmenu-ocr.ref.json");
-$res    = $img1->search($needle);
-ok(defined $res, "ocr match 1");
+stderr_like { needle::init } qr/loaded.*needles/, 'log output for needle init';
+my $img1   = tinycv::read(needle::needles_dir() . '/bootmenu.test.png');
+my $needle = needle->new('bootmenu-ocr.ref.json');
+my $res;
+stderr_like { $res = $img1->search($needle) } qr/Tesseract.*OCR/, 'log output for OCR';
+ok(defined $res, 'ocr match 1');
 
 my $ocr;
-for my $a (@{$res->{needle}->{area}}) {
-    next unless $a->{type} eq 'ocr';
-    $ocr .= ocr::tesseract($img1, $a);
+for my $area (@{$res->{needle}->{area}}) {
+    next unless $area->{type} eq 'ocr';
+    stderr_like { $ocr .= ocr::tesseract($img1, $area) } qr/Tesseract.*OCR/, 'log output for tesseract call';
 }
 
-ok($ocr =~ /Memory Test.*Video Mode/s, "multiple OCR regions");
+ok($ocr =~ /Memory Test.*Video Mode/s, 'multiple OCR regions');
 done_testing;
-
-# vim: set sw=4 et:

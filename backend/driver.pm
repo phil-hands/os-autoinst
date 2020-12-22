@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2015 SUSE LLC
+# Copyright © 2012-2020 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -20,30 +20,34 @@
 # in that 2nd process runs the actual backend, derived from backend::baseclass
 
 package backend::driver;
+
 use strict;
-use Carp qw(cluck carp croak confess);
-use JSON 'to_json';
+use warnings;
+use autodie ':all';
+
+use Carp 'croak';
+use Mojo::JSON 'to_json';
 use File::Path 'remove_tree';
-use IO::Select;
 use POSIX '_exit';
 require IPC::System::Simple;
-use autodie ':all';
+use Mojo::IOLoop::ReadWriteProcess 'process';
+use Mojo::IOLoop::ReadWriteProcess::Session 'session';
 use myjsonrpc;
-
-# TODO: move the whole printing out of bmwqemu
-sub diag {
-    my ($text) = @_;
-
-    print "$text\n";
-}
+use signalblocker;
 
 sub new {
     my ($class, $name) = @_;
     my $self = bless({class => $class}, $class);
 
-    require "backend/$name.pm";    ## no critic
+    require "backend/$name.pm";
     $self->{backend}      = "backend::$name"->new();
     $self->{backend_name} = $name;
+
+    session->on(
+        collected_orphan => sub {
+            my ($session, $p) = @_;
+            bmwqemu::diag("Driver backend collected unknown process with pid " . $p->pid . " and exit status: " . $p->exit_status);
+        });
 
     $self->start();
 
@@ -53,41 +57,41 @@ sub new {
 sub start {
     my ($self) = @_;
 
-    my $p1, my $p2;
-    pipe($p1, $p2) or die "pipe: $!";
-    $self->{from_parent} = $p1;
-    $self->{to_child}    = $p2;
+    open(my $STDOUTPARENT, '>&', *STDOUT);
+    open(my $STDERRPARENT, '>&', *STDERR);
 
-    $p1 = undef;
-    $p2 = undef;
-    pipe($p1, $p2) or die "pipe: $!";
-    $self->{to_parent}  = $p2;
-    $self->{from_child} = $p1;
+    my $backend_process = process(
+        sleeptime_during_kill       => .1,
+        total_sleeptime_during_kill => 30,
+        max_kill_attempts           => 1,
+        kill_sleeptime              => 0,
+        blocking_stop               => 1,
+        separate_err                => 0,
+        subreaper                   => 1,
+        code                        => sub {
+            my $process = shift;
+            $0 = "$0: backend";
 
-    printf STDERR "$$: to_child %d, from_child %d\n", fileno($self->{to_child}), fileno($self->{from_child});
+            open STDOUT, ">&", $STDOUTPARENT;
+            open STDERR, ">&", $STDERRPARENT;
 
-    my $pid = fork();
-    die "fork failed" unless defined $pid;
+            # initialize OpenCV
+            my $signal_blocker = signalblocker->new;
+            require cv;
+            cv::init();
+            require tinycv;
+            tinycv::create_threads();
+            undef $signal_blocker;
 
-    if ($pid == 0) {
-        $SIG{TERM} = 'DEFAULT';
-        $SIG{INT}  = 'DEFAULT';
-        $SIG{HUP}  = 'DEFAULT';
-        $SIG{CHLD} = 'DEFAULT';
-        $0         = "$0: backend";
+            $self->{backend}->run(fileno($process->channel_in), fileno($process->channel_out));
+            _exit(0);
+        })->start;
 
-        # now initialize opencv
-        require cv;
+    $backend_process->on(collected => sub { bmwqemu::diag("backend process exited: " . shift->exit_status) });
 
-        cv::init();
-        require tinycv;
-
-        $self->{backend}->run(fileno($self->{from_parent}), fileno($self->{to_parent}));
-        _exit(0);
-    }
-    else {
-        $self->{backend_pid} = $pid;
-    }
+    printf STDERR "$$: channel_out %d, channel_in %d\n", fileno($backend_process->channel_out), fileno($backend_process->channel_in);
+    $self->{backend_pid}     = $backend_process->pid;
+    $self->{backend_process} = $backend_process;
 }
 
 sub extract_assets {
@@ -97,18 +101,14 @@ sub extract_assets {
 
 sub stop {
     my ($self, $cmd) = @_;
+    return unless $self->{backend_process}->is_running;
 
-    return unless ($self->{backend_pid});
-
-    $self->stop_backend() if $self->{from_child};
-    close($self->{from_child}) if $self->{from_child};
-    $self->{from_child} = undef;
-
-    close($self->{to_child}) if ($self->{to_child});
-    $self->{to_child} = undef;
-
-    waitpid($self->{backend_pid}, 0) if $self->{backend_pid};
-    $self->{backend_pid} = undef;
+    $self->stop_backend()                        if $self->{backend_process}->channel_out;
+    close($self->{backend_process}->channel_out) if $self->{backend_process}->channel_out;
+    close($self->{backend_process}->channel_in)  if $self->{backend_process}->channel_in;
+    $self->{backend_process}->channel_in(undef);
+    $self->{backend_process}->channel_out(undef);
+    $self->{backend_process}->stop;
 }
 
 # new api
@@ -150,20 +150,17 @@ sub mouse_hide {
 
 sub _send_json {
     my ($self, $cmd) = @_;
+    croak "no backend running" unless $self->{backend_process}->channel_in;
+    my $token = myjsonrpc::send_json($self->{backend_process}->channel_in, $cmd);
+    my $rsp   = myjsonrpc::read_json($self->{backend_process}->channel_out, $token);
 
-    croak "no backend running" unless $self->{to_child};
-    my $token = myjsonrpc::send_json($self->{to_child}, $cmd);
-    my $rsp = myjsonrpc::read_json($self->{from_child}, $token);
-    unless (defined $rsp) {
-        # this might have been closed by signal handler
-        no autodie 'close';
-        close($self->{from_child});
-        $self->{from_child} = undef;
-        $self->stop();
-        return;
-    }
-    return $rsp->{rsp};
+    return $rsp->{rsp} if defined $rsp;
+    # this might have been closed by signal handler
+    no autodie 'close';
+    close($self->{backend_process}->channel_out);
+    $self->{backend_process}->channel_out(undef);
+    $self->{backend_process}->stop;
+    return;
 }
 
 1;
-# vim: set sw=4 et:

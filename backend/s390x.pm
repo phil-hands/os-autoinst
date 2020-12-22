@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2015 SUSE LLC
+# Copyright © 2012-2020 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -18,11 +18,12 @@ package backend::s390x;
 
 use strict;
 use warnings;
-use English;
-require IPC::System::Simple;
 use autodie ':all';
 
 use base 'backend::baseclass';
+
+use English;
+require IPC::System::Simple;
 use Carp qw(confess cluck carp croak);
 use testapi 'get_required_var';
 
@@ -36,11 +37,7 @@ sub new {
 ###################################################################
 sub do_start_vm {
     my ($self) = @_;
-
-    # truncate the serial file
-    open(my $sf, '>', $self->{serialfile});
-    close($sf);
-
+    $self->truncate_serial_file;
     my $console = $testapi::distri->add_console('x3270', 's3270');
     $console->backend($self);
     $self->select_console({testapi_console => 'x3270'});
@@ -65,11 +62,7 @@ sub do_stop_vm {
 sub check_socket {
     my ($self, $fh, $write) = @_;
 
-    if ($self->check_ssh_serial($fh)) {
-        return 1;
-    }
-
-    return $self->SUPER::check_socket($fh, $write);
+    return $self->check_ssh_serial($fh) || $self->SUPER::check_socket($fh, $write);
 }
 
 1;

@@ -4,7 +4,7 @@
 use strict;
 use warnings;
 use Test::More;
-use Test::Warnings;
+use Test::Warnings ':report_warnings';
 
 use Try::Tiny;
 use File::Basename;
@@ -12,16 +12,12 @@ use File::Path qw(make_path remove_tree);
 use Cwd;
 
 
-BEGIN {
-    unshift @INC, '..';
-}
-
 use OpenQA::Benchmark::Stopwatch;
 
 
 # optional but very useful
-eval 'use Test::More::Color';                 ## no critic
-eval 'use Test::More::Color "foreground"';    ## no critic
+eval 'use Test::More::Color';
+eval 'use Test::More::Color "foreground"';
 
 use cv;
 
@@ -41,5 +37,3 @@ my $img2 = tinycv::from_ppm($ppm);
 is(1000000, $img1->similarity($img2));
 
 done_testing();
-
-# vim: set sw=4 et:

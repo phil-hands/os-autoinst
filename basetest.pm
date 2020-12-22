@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2015 SUSE LLC
+# Copyright © 2012-2020 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -15,17 +15,21 @@
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 
 package basetest;
+
 use strict;
 use warnings;
 use autodie ':all';
+
 use bmwqemu ();
 use ocr;
-use Time::HiRes;
-use JSON;
 use POSIX;
 use testapi  ();
 use autotest ();
 use MIME::Base64 'decode_base64';
+use Mojo::File 'path';
+
+my $serial_file_pos  = 0;
+my $autoinst_log_pos = 0;
 
 # enable strictures and warnings in all tests globaly
 sub import {
@@ -50,7 +54,10 @@ sub new {
     $self->{timeoutcounter}         = 0;
     $self->{activated_consoles}     = [];
     $self->{name}                   = $class;
-    $self->{serial_failures}        = {};
+    $self->{serial_failures}        = [];
+    $self->{autoinst_failures}      = [];
+    $self->{fatal_failure}          = 0;
+    $self->{execution_time}         = 0;
     return bless $self, $class;
 }
 
@@ -65,8 +72,15 @@ This code is run during test.
 
 Return false if the test should be skipped.
 
-By default it check the test name and fullname against comma-separated
-blacklist in EXCLUDE_MODULES variable and returns false if it is found there.
+By default it checks the test name and fullname against a comma-separated
+blocklist in C<EXCLUDE_MODULES> variable and returns false if it is found there.
+
+If C<INCLUDE_MODULES> is set it will only return true for modules matching the
+passlist specified in a comma-separated list in C<EXCLUDE_MODULES> matching
+either test name or fullname.
+
+C<EXCLUDE_MODULES> has precedence over C<INCLUDE_MODULES> and can be combined
+to blocklist test modules from the passlist specified in C<INCLUDE_MODULES>.
 
 Can eg. check vars{BIGTEST}, vars{LIVETEST}
 
@@ -80,7 +94,11 @@ sub is_applicable {
         return 0 if $excluded{$self->{class}};
         return 0 if $excluded{$self->{fullname}};
     }
+    if ($bmwqemu::vars{INCLUDE_MODULES}) {
+        my %included = map { $_ => 1 } split(/\s*,\s*/, $bmwqemu::vars{INCLUDE_MODULES});
 
+        return 0 unless ($included{$self->{class}} || $included{$self->{fullname}});
+    }
     return 1;
 }
 
@@ -91,7 +109,8 @@ Return a hash of flags that are either there or not
   'fatal'          - abort whole test suite if this fails (and set overall state 'failed')
   'ignore_failure' - if this module fails, it will not affect the overall result at all
   'milestone'      - after this test succeeds, update 'lastgood'
-  'norollback'     - don't roll back to 'lastgood' snapshot if this fails
+  'no_rollback'     - don't roll back to 'lastgood' snapshot if this fails
+  'always_rollback' - roll back to 'lastgood' snapshot even if this does not fail
 
 =cut
 
@@ -125,17 +144,18 @@ sub record_screenmatch {
     $tags           ||= [];
     $failed_needles ||= [];
 
-    my $h          = $self->_serialize_match($match);
-    my $properties = $match->{needle}->{properties} || [];
-    my $result     = {
-        needle     => $h->{name},
-        area       => $h->{area},
+    my $serialized_match = $self->_serialize_match($match);
+    my $properties       = $match->{needle}->{properties} || [];
+    my $result           = {
+        needle     => $serialized_match->{name},
+        area       => $serialized_match->{area},
+        error      => $serialized_match->{error},
+        json       => $serialized_match->{json},
         tags       => [@$tags],                            # make a copy
+        properties => [@$properties],                      # make a copy
+        frametime  => _framenumber_to_timerange($frame),
         screenshot => $self->next_resultname('png'),
         result     => 'ok',
-        properties => [@$properties],
-        json       => $h->{json},
-        frametime  => _framenumber_to_timerange($frame),
     };
 
     # make sure needle is blessed
@@ -143,10 +163,15 @@ sub record_screenmatch {
 
     # When the needle has the workaround property,
     # mark the result as dent and increase the dents
-    if ($foundneedle->has_property('workaround')) {
-        $result->{dent} = 1;
-        $self->{dents}++;
-        bmwqemu::diag("needle '$h->{name}' is a workaround");
+    if (my $workaround = $foundneedle->has_property('workaround')) {
+        $result->{dent}   = 1;
+        $result->{result} = "softfail";
+
+        # write a test result file
+        my $reason = $foundneedle->get_property_value('workaround');
+        $self->record_soft_failure_result($reason);
+
+        bmwqemu::diag("needle '$serialized_match->{name}' is a workaround. The reason is $reason");
     }
 
     # also include the not matched needles
@@ -172,31 +197,31 @@ serialize a match result from needle::search
 =cut
 
 sub _serialize_match {
-    my ($self, $cand) = @_;
+    my ($self, $candidate) = @_;
 
-    my $testname = $self->{name};
-    my $count    = $self->{test_count};
+    my $name     = $candidate->{needle}->{name};
+    my $jsonfile = $candidate->{needle}->{file};
+    my %match    = (
+        name  => $name,
+        error => $candidate->{error},
+        area  => [],
+        json  => $jsonfile
+    );
 
-    my $candidates;
-    my $diffcount = 0;
-
-    my $name     = $cand->{needle}->{name};
-    my $jsonfile = $cand->{needle}->{file};
-
-    my $h = {name => $name, error => $cand->{error}, area => [], json => $jsonfile};
-    if (my $unregistered = $cand->{needle}->{unregistered}) {
-        $h->{unregistered} = $unregistered;
+    if (my $unregistered = $candidate->{needle}->{unregistered}) {
+        $match{unregistered} = $unregistered;
     }
-    for my $a (@{$cand->{area}}) {
+    for my $area (@{$candidate->{area}}) {
         my $na = {};
         for my $i (qw(x y w h result)) {
-            $na->{$i} = $a->{$i};
+            $na->{$i} = $area->{$i};
         }
-        $na->{similarity} = int($a->{similarity} * 100);
-        push @{$h->{area}}, $na;
+        $na->{similarity}  = int($area->{similarity} * 100);
+        $na->{click_point} = $area->{click_point} if exists $area->{click_point};
+        push @{$match{area}}, $na;
     }
 
-    return $h;
+    return \%match;
 }
 
 sub record_screenfail {
@@ -204,9 +229,9 @@ sub record_screenfail {
     my %args    = @_;
     my $img     = $args{img};
     my $needles = $args{needles} || [];
-    my $tags    = $args{tags} || [];
-    my $status  = $args{result} || 'fail';
-    my $overall = $args{overall};            # whether and how to set global test result
+    my $tags    = $args{tags}    || [];
+    my $status  = $args{result}  || 'fail';
+    my $overall = $args{overall};    # whether and how to set global test result
     my $frame   = $args{frame};
 
     my $candidates;
@@ -232,7 +257,6 @@ sub record_screenfail {
     return $result;
 }
 
-# for interactive mode
 sub remove_last_result {
     my $self = shift;
     --$self->{test_count};
@@ -303,21 +327,26 @@ sub post_run_hook {
 
 sub run_post_fail {
     my ($self, $msg) = @_;
-    return if $bmwqemu::vars{_SKIP_POST_FAIL_HOOKS};
-    $self->{post_fail_hook_running} = 1;
-    eval { $self->post_fail_hook; };
-    bmwqemu::diag("post_fail_hook failed: $@") if $@;
-    $self->{post_fail_hook_running} = 0;
+    unless ($bmwqemu::vars{_SKIP_POST_FAIL_HOOKS}) {
+        $self->{post_fail_hook_running} = 1;
+        eval { $self->post_fail_hook; };
+        bmwqemu::diag("post_fail_hook failed: $@") if $@;
+        $self->{post_fail_hook_running} = 0;
+    }
     $self->fail_if_running();
     die $msg . "\n";
 }
+
+sub execution_time { time - shift }
 
 sub runtest {
     my ($self) = @_;
     my $starttime = time;
 
-    my $ret;
+    my $died;
     my $name = $self->{name};
+    # Set flags to the field value
+    $self->{flags} = $self->test_flags();
     eval {
         $self->pre_run_hook();
         if (defined $self->{run_args}) {
@@ -335,40 +364,46 @@ sub runtest {
         $self->{result} = 'fail';
         # add a fail screenshot in case there is none
         if (!@{$self->{details}} || ($self->{details}->[-1]->{result} || '') ne 'fail') {
-            my $result = $self->record_testresult('unk');
-            $self->_result_add_screenshot($result);
+            $self->take_screenshot();
         }
         # show a text result with the die message unless the die was internally generated
         if (!$internal) {
             my $msg = "# Test died: $@";
-            bmwqemu::diag($msg);
-            my $details = {result => 'fail'};
-            my $text_fn = $self->next_resultname('txt');
-            open my $fd, ">", bmwqemu::result_dir() . "/$text_fn";
-            print $fd $msg;
-            close $fd;
-            $details->{text}  = $text_fn;
-            $details->{title} = 'Failed';
-            push @{$self->{details}}, $details;
-            $self->run_post_fail("test $name died");
+            bmwqemu::fctinfo($msg);
+            $self->record_resultfile('Failed', $msg, result => 'fail');
+            $died = 1;
         }
     }
+
+    eval { $self->search_for_expected_serial_failures(); };
+    # Process serial detection failure
+    if ($@) {
+        bmwqemu::diag($@);
+        $self->record_resultfile('Failed', $@, result => 'fail');
+        $died = 1;
+    }
+
+    $self->run_post_fail("test $name died") if ($died);
+
     if (($self->{result} || '') eq 'fail') {
         # fatal
         $self->run_post_fail("test $name failed");
     }
+
     $self->done();
-    bmwqemu::diag(sprintf("||| finished %s %s at %s (%d s)", $name, $self->{category}, POSIX::strftime('%F %T', gmtime), time - $starttime));
-    return $ret;
+    $self->{execution_time} = execution_time($starttime);
+    bmwqemu::diag(sprintf("||| finished %s %s at %s (%d s)", $name, $self->{category}, POSIX::strftime('%F %T', gmtime), $self->{execution_time}));
+    return;
 }
 
 sub save_test_result {
     my ($self) = @_;
 
     my $result = {
-        details => $self->details(),
-        result  => $self->result(),
-        dents   => $self->{dents},
+        details        => $self->details(),
+        result         => $self->result(),
+        dents          => $self->{dents},
+        execution_time => $self->{execution_time},
     };
     $result->{extra_test_results} = $self->{extra_test_results} if $self->{extra_test_results};
 
@@ -390,6 +425,12 @@ sub next_resultname {
     }
 }
 
+sub write_resultfile {
+    my ($self, $filename, $output) = @_;
+
+    path(bmwqemu::result_dir(), $filename)->spurt($output);
+}
+
 =head2 record_resultfile
 
     $self->record_resultfile($title, $output [, result => $result] [, resultname => $name]);
@@ -400,15 +441,13 @@ within the openQA web interface.
 sub record_resultfile {
     my ($self, $title, $output, %nargs) = @_;
     my $filename = $self->next_resultname('txt', $nargs{resultname});
-    my $detail = {
+    my $detail   = {
         title  => $title,
         result => $nargs{result},
         text   => $filename,
     };
     push @{$self->{details}}, $detail;
-    open my $fh, '>', bmwqemu::result_dir() . "/$filename";
-    print $fh $output;
-    close $fh;
+    $self->write_resultfile($filename, $output);
 }
 
 sub record_serialresult {
@@ -416,63 +455,74 @@ sub record_serialresult {
 
     $string //= '';
 
-    unless (testapi::is_serial_terminal) {
-        # the screenshot is not the fail, it's just for documentation
-        my $result = $self->record_testresult('unk');
-        $self->_result_add_screenshot($result);
-    }
-    my $output = "# wait_serial expected: $ref\n\n";
+    # take screenshot for documentation (screenshot does not represent fail itself)
+    $self->take_screenshot() unless (testapi::is_serial_terminal);
+
+    my $output = "# wait_serial expected: $ref\n";
     $output .= "# Result:\n";
     $output .= "$string\n";
     $self->record_resultfile('wait_serial', $output, result => $res);
-    return;
+    return undef;
 }
 
 sub record_soft_failure_result {
-    my ($self, $reason) = @_;
+    my ($self, $reason, %args) = @_;
     $reason //= '(no reason specified)';
 
-    my $result = $self->record_testresult('unk');
-    $self->_result_add_screenshot($result);
-    my $output = "# Soft Failure:\n$reason\n";
-    $self->record_resultfile('Soft Failed', $output, result => $result);
-    return;
+    my $result   = $self->record_testresult('softfail', %args);
+    my $filename = $self->next_resultname('txt');
+    $result->{title} = 'Soft Failed';
+    $result->{text}  = $filename;
+    $self->write_resultfile($filename, "# Soft Failure:\n$reason\n");
+    $self->{dents}++;
+    return undef;
 }
 
 sub register_extra_test_results {
     my ($self, $tests) = @_;
 
     $self->{extra_test_results} //= [];
-    push @{$self->{extra_test_results}}, @$tests;
-    return;
+    foreach my $t (@{$tests}) {
+        $t->{script} = $self->{script} if (!defined($t->{script}) || $t->{script} eq 'unk');
+        push @{$self->{extra_test_results}}, $t;
+    }
+    return undef;
 }
 
 =head2 record_testresult
 
-generic function that adds a test result to results and re-computes overall state
+Makes a new test detail with the specified $result, adds it to the
+test details and returns it.
 
 =cut
 
 sub record_testresult {
-    my ($self, $res) = @_;
+    my ($self, $result, %args) = @_;
+    $result //= 'unk';
 
-    unless ($res && $res =~ /(ok|unk|fail)/) {
-        $res = 'unk';
+    # assign result as overall result unless it is already worse
+    my $current_result = \$self->{result};
+    if ($result eq 'fail') {
+        $$current_result = 'fail';
+    }
+    elsif ($result eq 'softfail') {
+        if (!$$current_result || $$current_result ne 'fail' || $args{force_status}) {
+            $$current_result = 'softfail';
+        }
+    }
+    elsif ($result && $result eq 'ok') {
+        $$current_result //= 'ok';
+    }
+    else {
+        # set $result to 'unk' if an invalid value has been specified
+        $result = 'unk';
     }
 
-    if ($res eq 'fail') {
-        $self->{result} = $res;
-    }
-    elsif ($res eq 'ok') {
-        $self->{result} ||= $res;
-    }
-
-    my $result = {result => $res,};
-
-    push @{$self->{details}}, $result;
+    # add detail
+    my $detail = {result => $result};
+    push(@{$self->{details}}, $detail);
     ++$self->{test_count};
-
-    return $result;
+    return $detail;
 }
 
 =head2 _result_add_screenshot
@@ -502,7 +552,7 @@ sub _result_add_screenshot {
 
 =head2 take_screenshot
 
-add screenshot with 'unk' result
+add screenshot with 'unk' result if an image is available
 
 =cut
 
@@ -512,6 +562,9 @@ sub take_screenshot {
 
     my $result = $self->record_testresult($res);
     $self->_result_add_screenshot($result);
+
+    # prevent adding incomplete result to details in case not image was available
+    $self->remove_last_result() unless ($result->{screenshot});
 
     return $result;
 }
@@ -610,52 +663,68 @@ sub rollback_activated_consoles {
         # able to activate a 2nd time, but that's up to the console class
         autotest::query_isotovideo('backend_reset_console', {testapi_console => $console});
     }
+    $self->{activated_consoles} = [];
+
+    if (defined($autotest::last_milestone_console)) {
+        my $ret = autotest::query_isotovideo('backend_select_console',
+            {testapi_console => $autotest::last_milestone_console});
+        die $ret->{error} if $ret->{error};
+    }
+
     return;
 }
 
 sub search_for_expected_serial_failures {
-    my ($self, $from_position) = @_;
-    if ($bmwqemu::vars{BACKEND} eq 'qemu') {
-        $self->parse_serial_output_qemu($from_position);
+    my ($self) = @_;
+    if (defined $bmwqemu::vars{BACKEND} && $bmwqemu::vars{BACKEND} eq 'qemu') {
+        $self->parse_serial_output_qemu();
     }
+}
+
+sub get_serial_output_json {
+    my ($self) = @_;
+
+    myjsonrpc::send_json($autotest::isotovideo, {cmd => 'read_serial', position => $serial_file_pos});
+    return myjsonrpc::read_json($autotest::isotovideo);
 }
 
 sub parse_serial_output_qemu {
-    my ($self, $from_position) = @_;
+    my ($self) = @_;
     # serial failures defined in distri (test can override them)
     my $failures = $self->{serial_failures};
 
-    myjsonrpc::send_json($autotest::isotovideo, {cmd => 'read_serial', position => $from_position});
-    my $json = myjsonrpc::read_json($autotest::isotovideo);
-
-    my $die = 0;
+    my $json = $self->get_serial_output_json($serial_file_pos);
+    my $die  = 0;
+    my %regexp_matched;
     # loop line by line
     for my $line (split(/^/, $json->{serial})) {
         chomp $line;
-        # only two keys allowed
-        for my $type (qw(soft hard)) {
-            for my $regexp (@{$failures->{$type}}) {
-                # If you want to match a simple string please be sure that you create it with quotemeta
-                if ($line =~ /$regexp/) {
-                    my $fail_type = 'softfail';
-                    if ($type eq 'hard') {
-                        $die       = 1;
-                        $fail_type = 'fail';
-                    }
+        for my $regexp_table (@{$failures}) {
+            my $regexp  = $regexp_table->{pattern};
+            my $message = $regexp_table->{message};
+            my $type    = $regexp_table->{type};
 
-                    $self->record_testresult($fail_type);
-                    $self->record_resultfile('Serial Failure', "Serial error: $line", result => $fail_type);
-                    $self->{result} = $fail_type;
+            # Input parameters validation
+            die "Wrong type defined for serial failure. Only 'soft' or 'hard' allowed. Got: $type" if $type !~ /^soft|hard|fatal$/;
+            die "Message not defined for serial failure for the pattern: '$regexp', type: $type"   if !defined $message;
 
+            # If you want to match a simple string please be sure that you create it with quotemeta
+            if (!exists $regexp_matched{$regexp} and $line =~ /$regexp/) {
+                $regexp_matched{$regexp} = 1;
+                my $fail_type = 'softfail';
+                if ($type =~ 'hard|fatal') {
+                    $die                   = 1;
+                    $fail_type             = 'fail';
+                    $self->{fatal_failure} = $type eq 'fatal';
                 }
+                $self->record_resultfile($message, $message . " - Serial error: $line", result => $fail_type);
+                $self->{result} = $fail_type;
             }
         }
     }
-
+    $serial_file_pos = $json->{position};
     die "Got serial hard failure" if $die;
-    return $json->{position};
+    return;
 }
 
 1;
-
-# vim: set sw=4 et:

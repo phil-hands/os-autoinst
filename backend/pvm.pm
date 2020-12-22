@@ -14,15 +14,25 @@
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 
 package backend::pvm;
+
 use strict;
+use warnings;
+use autodie ':all';
+
 use base 'backend::baseclass';
+
 use bmwqemu qw(fileContent diag save_vars);
 use File::Path 'mkpath';
 require IPC::System::Simple;
-use autodie ':all';
 use File::Basename;
 use Digest::MD5 'md5_hex';
 use osutils qw(dd_gen_params gen_params runcmd);
+
+# this backend relies on NovaLink tools being around on the worker
+# host. It supports HDD_1 and publishing assets
+
+# the spvm backend will only support the basics, but generally through
+# ssh to a novalink installation (so you only need ssh and terminal on worker)
 
 sub new {
     my $class      = shift;
@@ -101,9 +111,9 @@ sub pvmctl {
             dd_gen_params @cmd, "proc-type",    "shared";
             dd_gen_params @cmd, "sharing-mode", "uncapped";
             dd_gen_params @cmd, "type",         "AIX/Linux";
-            dd_gen_params @cmd, "proc",         $cpu if $cpu;
-            dd_gen_params @cmd, "mem",          $memory if $memory;
-            dd_gen_params @cmd, "name",         $lpar if $lpar;
+            dd_gen_params @cmd, "proc",         $cpu        if $cpu;
+            dd_gen_params @cmd, "mem",          $memory     if $memory;
+            dd_gen_params @cmd, "name",         $lpar       if $lpar;
             dd_gen_params @cmd, "proc-unit",    $cpu * 0.05 if $cpu;
         }
     }
@@ -116,7 +126,7 @@ sub pvmctl {
         $lpar = $target if $target;
         dd_gen_params @cmd, "type",    $kind;
         dd_gen_params @cmd, "stor-id", $file;
-        dd_gen_params @cmd, "lpar",    "name=$lpar" if $lpar;
+        dd_gen_params @cmd, "lpar",    "name=$lpar"  if $lpar;
         dd_gen_params @cmd, "vg",      "name=rootvg" if ($type =~ /lv/);
     }
     elsif ($type =~ /lv/) {
@@ -167,7 +177,7 @@ sub start_lpar {
     $vars->{CPUS} ||= 1;
     $vars->{MEM}  ||= "2048";
     #disk settings
-    $vars->{NUMDISKS}  ||= 1;
+    $vars->{NUMDISKS} //= 1;
     $vars->{HDDSIZEGB} ||= 15;
     #network settings
     $vars->{NIC}     ||= "sea";
@@ -208,8 +218,8 @@ sub start_lpar {
         my $name = $vars->{LPAR} . "_" . $i;
         $vars->{"HDD_$i"} = $name;
         my $size = $vars->{HDDSIZEGB};
-        $self->pvmctl("lv", "create", $name, $size) if !image_exists($name, $size);
-        $self->pvmctl("scsi", "create", "lv", $name);
+        $self->pvmctl("lv",   "create", $name, $size) if !image_exists($name, $size);
+        $self->pvmctl("scsi", "create", "lv",  $name);
     }
 
     $self->pvmctl("eth", "create", $vars->{NICVLAN}, $vars->{VSWITCH});

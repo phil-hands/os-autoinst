@@ -1,4 +1,4 @@
-# Copyright © 2016 SUSE LLC
+# Copyright © 2016-2020 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -13,19 +13,24 @@
 # You should have received a copy of the GNU General Public License along
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 package consoles::virtio_terminal;
+
 use 5.018;
+use strict;
 use warnings;
 use autodie;
+
+use base 'consoles::console';
+
+use Mojo::File 'path';
 use Socket qw(SOCK_NONBLOCK PF_UNIX SOCK_STREAM sockaddr_un);
 use Errno qw(EAGAIN EWOULDBLOCK);
 use English -no_match_vars;
 use Carp 'croak';
 use Scalar::Util 'blessed';
 use Cwd;
-use consoles::virtio_screen ();
-use testapi 'get_var';
-
-use base 'consoles::console';
+use consoles::serial_screen ();
+use testapi qw(check_var get_var);
+use Fcntl;
 
 our $VERSION;
 
@@ -45,8 +50,8 @@ where it can start a tty on the virtual console. By default openSUSE and SLE
 automatically start agetty when the kernel finds the virtio console device, but
 another OS may require some additional configuration.
 
-It may also be possible to use a transport other than virtio. This code just
-requires a UNIX socket which inputs and outputs terminal ASCII/ANSI codes.
+It may also be possible to use a transport other than virtio. This code
+uses two pipes to communicate with virtio_consoles from qemu.
 
 =head1 SUBROUTINES/METHODS
 
@@ -55,8 +60,11 @@ requires a UNIX socket which inputs and outputs terminal ASCII/ANSI codes.
 sub new {
     my ($class, $testapi_console, $args) = @_;
     my $self = $class->SUPER::new($testapi_console, $args);
-    $self->{socket_fd}   = 0;
-    $self->{socket_path} = cwd() . '/virtio_console';
+    $self->{fd_read}        = 0;
+    $self->{fd_write}       = 0;
+    $self->{pipe_prefix}    = $self->{args}->{socked_path} // cwd() . '/virtio_console';
+    $self->{snapshots}      = {};
+    $self->{preload_buffer} = '';
     return $self;
 }
 
@@ -65,64 +73,119 @@ sub screen {
     return $self->{screen};
 }
 
-sub reset {
+sub disable {
     my ($self) = @_;
-    if ($self->{socket_fd} > 0) {
-        close $self->{socket_fd};
-        $self->{socket_fd} = 0;
-        $self->{screen}    = undef;
+    if ($self->{fd_read} > 0) {
+        close $self->{fd_read};
+        close $self->{fd_write};
+        $self->{fd_read}  = 0;
+        $self->{fd_write} = 0;
+        $self->{screen}   = undef;
     }
-    return $self->SUPER::reset;
 }
 
-=head2 socket_path
+sub save_snapshot {
+    my ($self, $name) = @_;
 
-The file system path bound to a UNIX socket which will be used to transfer
-terminal data between the host and guest.
-
-=cut
-sub socket_path {
-    my ($self) = @_;
-    return $self->{socket_path};
+    if (defined($self->{screen})) {
+        $self->{snapshots}->{$name} = $self->{screen}->peak();
+    } else {
+        $self->{snapshots}->{$name} = '';
+    }
 }
 
-=head2 open_socket
+sub load_snapshot {
+    my ($self, $name) = @_;
 
-  open_socket();
+    if (defined($self->{screen})) {
+        $self->{screen}->{carry_buffer} = $self->{snapshots}->{$name};
+    } else {
+        $self->{preload_buffer} = $self->{snapshots}->{$name};
+    }
+}
 
-Opens a unix socket to the character device located at $socket_path.
+=head2 F_GETPIPE_SZ
+This is a helper method for system which do not have F_GETPIPE_SZ in
+there Fcntl bindings. See https://perldoc.perl.org/Fcntl.html
+=cut
+sub F_GETPIPE_SZ
+{
+    return eval 'no warnings "all"; Fcntl::F_GETPIPE_SZ;' || 1032;
+}
 
-Returns the file descriptor for the open socket, otherwise it dies.
+=head2 F_SETPIPE_SZ
+This is a helper method for system which do not have F_SETPIPE_SZ in
+there Fcntl bindings. See: https://perldoc.perl.org/Fcntl.html
+=cut
+sub F_SETPIPE_SZ
+{
+    return eval 'no warnings "all"; Fcntl::F_SETPIPE_SZ;' || 1031;
+}
+
+sub set_pipe_sz
+{
+    no autodie;
+    my ($self, $fd, $newsize) = @_;
+    return fcntl($fd, F_SETPIPE_SZ(), int($newsize));
+}
+
+sub get_pipe_sz
+{
+    my ($self, $fd) = @_;
+    return fcntl($fd, F_GETPIPE_SZ(), 0);
+}
+
+=head2 open_pipe
+
+  open_pipe();
+
+Opens a the read and write pipe based on C<$pipe_prefix>.
+
+Returns the read and write file descriptors for the open sockets,
+otherwise it dies.
 
 =cut
-sub open_socket {
+sub open_pipe {
     my ($self) = @_;
-    my $fd;
-    bmwqemu::log_call(socket_path => $self->socket_path);
+    bmwqemu::log_call(pipe_prefix => $self->{pipe_prefix});
 
-    (-S $self->socket_path) || croak 'Could not find ' . $self->socket_path;
-    socket($fd, PF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0)
-      || croak 'Could not create Unix socket: ' . $ERRNO;
-    connect($fd, sockaddr_un($self->socket_path))
-      || croak 'Could not connect to virtio-console chardev socket: ' . $ERRNO;
+    sysopen(my $fd_w, $self->{pipe_prefix} . '.in', O_WRONLY)
+      or die "Can't open in pipe for writing $!";
+    sysopen(my $fd_r, $self->{pipe_prefix} . '.out', O_NONBLOCK | O_RDONLY)
+      or die "Can't open out pipe for reading $!";
 
-    return $fd;
+    my $newsize = get_var('VIRTIO_CONSOLE_PIPE_SZ', path('/proc/sys/fs/pipe-max-size')->slurp());
+    for my $fd (($fd_w, $fd_r)) {
+        my $old = $self->get_pipe_sz($fd) or die("Unable to read PIPE_SZ");
+        {
+            my $new;
+            while ($newsize > $old) {
+                $new = $self->set_pipe_sz($fd, $newsize);
+                last if ($new);
+                $newsize /= 2;
+            }
+            $new //= $old;
+            bmwqemu::fctinfo("Set PIPE_SZ from $old to $new");
+        }
+    }
+
+    return ($fd_r, $fd_w);
 }
 
 sub activate {
     my ($self) = @_;
-    if (get_var('VIRTIO_CONSOLE')) {
-        $self->{socket_fd} = $self->open_socket;
-        $self->{screen}    = consoles::virtio_screen::->new($self->{socket_fd});
+    if (!check_var('VIRTIO_CONSOLE', 0)) {
+        ($self->{fd_read}, $self->{fd_write}) = $self->open_pipe() unless ($self->{fd_read});
+        $self->{screen}                 = consoles::serial_screen::->new($self->{fd_read}, $self->{fd_write});
+        $self->{screen}->{carry_buffer} = $self->{preload_buffer};
+        $self->{preload_buffer}         = '';
     }
     else {
-        croak 'VIRTIO_CONSOLE is not set, so no virtio-serial and virtconsole devices will be available to use with this console.';
+        croak 'VIRTIO_CONSOLE is set 0, so no virtio-serial and virtconsole devices will be available to use with this console.';
     }
     return;
 }
 
-sub is_serial_terminal {
-    return 1;
-}
+sub is_serial_terminal { 1 }
 
 1;

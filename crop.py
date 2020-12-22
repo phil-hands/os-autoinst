@@ -19,7 +19,12 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-from Tkinter import Tk, Canvas, NW
+try:
+    # Python 2
+    from Tkinter import Tk, Canvas, NW
+except ImportError:
+    # Python 3
+    from tkinter import Tk, Canvas, NW
 from PIL import Image, ImageTk
 import json
 import optparse
@@ -38,7 +43,7 @@ if filename.endswith('.png'):
     png = filename
     filename = filename[0:len(filename) - len(".png")] + '.json'
     needle = json.loads("""{
-        "tags": [ "FIXME" ],
+        "tags": [ "none" ],
         "area": [ { "height": 100, "width": 100,
         "xpos": 0, "ypos": 0, "type": "match" } ]
     }""")
@@ -283,8 +288,12 @@ master.bind('t', changetype)
 
 print("""Use cursor keys to move
 Use shift + cursor keys to resize
++/-: Change increment for move/resize
+
 t = change type
 ins = add area, del = remove area
+<TAB>: select next area
+
 s = save, q = quit
 """)
 master.mainloop()

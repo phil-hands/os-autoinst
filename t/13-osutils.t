@@ -18,10 +18,9 @@
 use 5.018;
 use warnings;
 use Test::More;
-
-BEGIN {
-    unshift @INC, '..';
-}
+use Test::MockModule;
+use Test::Warnings qw(:all :report_warnings);
+use Test::Output;
 
 subtest qv => sub {
     use osutils 'qv';
@@ -61,14 +60,14 @@ subtest gen_params => sub {
 
     @params = qw(-foo bar);
     gen_params @params, "test", [qw(1 2 3)];
-    is_deeply(\@params, [qw(-foo bar -test 1,2,3)], "Added parameter if parameter is an arrayref");
+    is_deeply(\@params, [qw(-foo bar -test), '1,2,3'], "Added parameter if parameter is an arrayref");
 
     @params = qw(-foo bar);
     my $apple = 1;
     my $tree  = 2;
     my $bar   = 3;
     gen_params @params, "test", [qv "$apple $tree $bar"];
-    is_deeply(\@params, [qw(-foo bar -test 1,2,3)], "Added parameter if parameter is an arrayref supplied with qv()");
+    is_deeply(\@params, [qw(-foo bar -test), '1,2,3'], "Added parameter if parameter is an arrayref supplied with qv()");
 
     my $nothing_is_there;
     @params = qw(-foo bar);
@@ -78,7 +77,7 @@ subtest gen_params => sub {
 
     @params = qw(!!foo bar);
     gen_params @params, "test", [qv "$apple $tree $bar"], prefix => "!!";
-    is_deeply(\@params, [qw(!!foo bar !!test 1,2,3)], "Added parameter if parameter is an arrayref and with custom prefix");
+    is_deeply(\@params, [qw(!!foo bar !!test), '1,2,3'], "Added parameter if parameter is an arrayref and with custom prefix");
 
     @params = qw(-kernel vmlinuz -initrd initrd);
     gen_params @params, "append", "ro root=/dev/sda1";
@@ -109,14 +108,14 @@ subtest dd_gen_params => sub {
 
     @params = qw(--foo bar);
     dd_gen_params @params, "test", [qw(1 2 3)];
-    is_deeply(\@params, [qw(--foo bar --test 1,2,3)], "Added parameter if parameter is an arrayref");
+    is_deeply(\@params, [qw(--foo bar --test), '1,2,3'], "Added parameter if parameter is an arrayref");
 
     @params = qw(--foo bar);
     my $apple = 1;
     my $tree  = 2;
     my $bar   = 3;
     dd_gen_params @params, "test", [qv "$apple $tree $bar"];
-    is_deeply(\@params, [qw(--foo bar --test 1,2,3)], "Added parameter if parameter is an arrayref supplied with qv()");
+    is_deeply(\@params, [qw(--foo bar --test), '1,2,3'], "Added parameter if parameter is an arrayref supplied with qv()");
 
     my $nothing_is_there;
     @params = qw(--foo bar);
@@ -163,8 +162,36 @@ subtest runcmd => sub {
     is runcmd(@cmd), 0, "qemu-image creation and get its return code";
     is runcmd('rm', 'image.qcow2'), 0, "delete image and get its return code";
     local $@;
-    eval { runcmd('ls', 'image.qcow2') };
-    like $@, qr/runcmd failed with exit code \d+/, "command failed and calls die";
+    stderr_like { eval { runcmd('ls', 'image.qcow2') } } qr/No such file or directory/, 'no image found as expected';
+    like $@, qr/runcmd 'ls image.qcow2' failed with exit code \d+/, "command failed and calls die";
+};
+
+subtest attempt => sub {
+    use osutils 'attempt';
+    my $module = Test::MockModule->new('osutils');
+    # just save ourselves some time during testing
+    $module->redefine(wait_attempt => sub { sleep 0; });
+
+    my $var = 0;
+    attempt(5, sub { $var == 5 }, sub { $var++ });
+    is $var, 5;
+    $var = 0;
+    attempt {
+        attempts  => 6,
+        condition => sub { $var == 6 },
+        cb        => sub { $var++ }
+    };
+    is $var, 6;
+
+    $var = 0;
+    attempt {
+        attempts  => 6,
+        condition => sub { $var == 7 },
+        cb        => sub { $var++ },
+        or        => sub { $var = 42 }
+    };
+
+    is $var, 42;
 };
 
 done_testing();

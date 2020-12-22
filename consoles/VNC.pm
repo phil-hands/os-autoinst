@@ -1,23 +1,23 @@
 package consoles::VNC;
+
 use strict;
 use warnings;
-use base 'Class::Accessor::Fast';
-use IO::Socket::INET;
 use bytes;
+use feature 'say';
+
+use base 'Class::Accessor::Fast';
+
+use IO::Socket::INET;
 use bmwqemu 'diag';
-use Time::HiRes qw( usleep gettimeofday time );
+use Time::HiRes qw( sleep gettimeofday time );
 use List::Util 'min';
 use testapi 'get_var';
-
 use Crypt::DES;
 use Compress::Raw::Zlib;
-
 use Carp qw(confess cluck carp croak);
 use Data::Dumper 'Dumper';
-use feature 'say';
 use Try::Tiny;
 use Scalar::Util 'blessed';
-
 use OpenQA::Exceptions;
 
 __PACKAGE__->mk_accessors(
@@ -26,6 +26,7 @@ __PACKAGE__->mk_accessors(
       _bpp _true_colour _do_endian_conversion absolute ikvm keymap _last_update_received
       _last_update_requested check_vnc_stalls _vnc_stalled vncinfo old_ikvm dell
       ));
+
 our $VERSION = '0.40';
 
 my $MAX_PROTOCOL_VERSION = 'RFB 003.008' . chr(0x0a);    # Max version supported
@@ -115,6 +116,11 @@ my @encodings = (
         name      => 'VNC_ENCODING_LED_STATE',
         supported => 1,
     },
+    {
+        num       => -224,
+        name      => 'VNC_ENCODING_LAST_RECT',
+        supported => 1,
+    },
 );
 
 sub login {
@@ -148,13 +154,14 @@ sub login {
         );
         if (!$socket) {
             $err_cnt++;
+            my $error_message = "Error connecting to VNC server <$hostname:$port>: $@";
             if (time > $endtime) {
-                OpenQA::Exception::VNCSetupError->throw(error => "Error connecting to host <$hostname>: $@");
+                OpenQA::Exception::VNCSetupError->throw(error => $error_message);
             }
             # we might be too fast trying to connect to the VNC host (e.g.
             # qemu) so ignore the first occurences of a failed
             # connection attempt.
-            bmwqemu::diag "Error connecting to host <$hostname>: $@" if $err_cnt > $connect_failure_limit;
+            bmwqemu::diag($error_message) if $err_cnt > $connect_failure_limit;
             sleep 1;
             next;
         }
@@ -182,9 +189,6 @@ sub _handshake_protocol_version {
 
     my $socket = $self->socket;
     $socket->read(my $protocol_version, 12) || die 'unexpected end of data';
-
-    #bmwqemu::diag "prot: $protocol_version";
-
     my $protocol_pattern = qr/\A RFB [ ] (\d{3}\.\d{3}) \s* \z/xms;
     if ($protocol_version !~ m/$protocol_pattern/xms) {
         die 'Malformed RFB protocol: ' . $protocol_version;
@@ -218,7 +222,7 @@ sub _handshake_security {
     my $security_type;
     if ($self->_rfb_version ge '003.007') {
         my $number_of_security_types = 0;
-        my $r = $socket->read($number_of_security_types, 1);
+        my $r                        = $socket->read($number_of_security_types, 1);
         if ($r) {
             $number_of_security_types = unpack('C', $number_of_security_types);
         }
@@ -328,8 +332,8 @@ sub _handshake_security {
         $socket->read(my $ikvm_session, 20) || die 'unexpected end of data';
         my @bytes = unpack("C20", $ikvm_session);
         print "Session info: ";
-        for my $b (@bytes) {
-            printf "%02x ", $b;
+        for my $byte (@bytes) {
+            printf "%02x ", $byte;
         }
         print "\n";
         # examples
@@ -458,8 +462,8 @@ sub _server_initialization {
     }
 
     my $info = tinycv::new_vncinfo(
-        $self->_do_endian_conversion, $self->_true_colour,   $self->_bpp / 8,    $pixinfo{red_max}, $pixinfo{red_shift},
-        $pixinfo{green_max},          $pixinfo{green_shift}, $pixinfo{blue_max}, $pixinfo{blue_shift});
+        $self->_do_endian_conversion, $self->_true_colour, $self->_bpp / 8, $pixinfo{red_max}, $pixinfo{red_shift},
+        $pixinfo{green_max}, $pixinfo{green_shift}, $pixinfo{blue_max}, $pixinfo{blue_shift});
     $self->vncinfo($info);
 
     # setpixelformat
@@ -546,15 +550,6 @@ sub send_key_event_up {
     my ($self, $key) = @_;
     $self->_send_key_event(0, $key);
 }
-
-sub send_key_event {
-    my ($self, $key) = @_;
-    $self->send_key_event_down($key);
-    usleep(2_000);    # just a brief moment
-    $self->send_key_event_up($key);
-    usleep(2_000);
-}
-
 
 ## no critic (HashKeyQuotes)
 
@@ -719,7 +714,9 @@ sub init_ikvm_keymap {
 
 
 sub map_and_send_key {
-    my ($self, $keys, $down_flag) = @_;
+    my ($self, $keys, $down_flag, $press_release_delay) = @_;
+
+    die "need delay" unless $press_release_delay;
 
     if ($self->ikvm) {
         $self->init_ikvm_keymap;
@@ -753,15 +750,15 @@ sub map_and_send_key {
     if (!defined $down_flag || $down_flag == 1) {
         for my $key (@events) {
             $self->send_key_event_down($key);
+            sleep($press_release_delay);
         }
     }
-    usleep(2_000);
     if (!defined $down_flag || $down_flag == 0) {
-        for my $key (@events) {
+        for my $key (reverse @events) {
             $self->send_key_event_up($key);
+            sleep($press_release_delay);
         }
     }
-    usleep(2_000);
 }
 
 sub send_pointer_event {
@@ -928,24 +925,18 @@ sub _receive_update {
     my $socket               = $self->socket;
     my $hlen                 = $socket->read(my $header, 3) || die 'unexpected end of data';
     my $number_of_rectangles = unpack('xn', $header);
-
-    #bmwqemu::diag "NOR $number_of_rectangles";
-
-    my $depth = $self->depth;
-
+    my $depth                = $self->depth;
     my $do_endian_conversion = $self->_do_endian_conversion;
 
-    foreach (1 .. $number_of_rectangles) {
+    foreach (my $i = 0; $i < $number_of_rectangles; ++$i) {
         $socket->read(my $data, 12) || die 'unexpected end of data';
         my ($x, $y, $w, $h, $encoding_type) = unpack 'nnnnN', $data;
 
         # unsigned -> signed conversion
         $encoding_type = unpack 'l', pack 'L', $encoding_type;
 
-        #bmwqemu::diag "UP $x,$y $w x $h $encoding_type";
-
         # work around buggy addrlink VNC
-        next if ($w * $h == 0);
+        next if $encoding_type > 0 && $w * $h == 0;
 
         my $bytes_per_pixel = $self->_bpp / 8;
 
@@ -980,6 +971,9 @@ sub _receive_update {
             # 010     NumLock is on, CapsLock and ScrollLock are off
             # 111     CapsLock, NumLock and ScrollLock are on
             bmwqemu::diag("led state $bytes[0] $w $h $encoding_type");
+        }
+        elsif ($encoding_type == -224) {
+            last;
         }
         elsif ($self->ikvm) {
             $self->_receive_ikvm_encoding($encoding_type, $x, $y, $w, $h);
@@ -1030,14 +1024,12 @@ sub _receive_zrle_encoding {
         }
         $read_len += $len;
     }
-    if (time - $stime > 0.1) {
-        diag sprintf("read $data_len in %fs\n", time - $stime);
-    }
+    diag sprintf("read $data_len in %fs\n", time - $stime) if (time - $stime > 0.1);
     # the zlib header is only sent once per session
-    $self->{_inflater} ||= new Compress::Raw::Zlib::Inflate();
+    $self->{_inflater} ||= Compress::Raw::Zlib::Inflate->new;
     my $out;
     my $old_total_out = $self->{_inflater}->total_out;
-    my $status = $self->{_inflater}->inflate($data, $out, 1);
+    my $status        = $self->{_inflater}->inflate($data, $out, 1);
     if ($status != Z_OK) {
         OpenQA::Exception::VNCProtocolError->throw(error => "inflation failed $status");
     }
@@ -1169,13 +1161,8 @@ sub _receive_colour_map {
     return 1;
 }
 
-sub _receive_bell {
-    my $self = shift;
-
-    # And discard it...
-
-    return 1;
-}
+# Discard the bell signal
+sub _receive_bell { 1 }
 
 sub _receive_ikvm_session {
     my $self = shift;
@@ -1245,3 +1232,5 @@ under the same terms as Perl itself.
 
 Copyright (C) 2014-2017 Stephan Kulow (coolo@suse.de)
 adapted to be purely useful for qemu/openqa
+
+Copyright © 2017-2020 SUSE LLC

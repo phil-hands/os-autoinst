@@ -14,7 +14,10 @@
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 
 package testdistribution;
+
 use strict;
+use warnings;
+
 use base 'distribution';
 
 sub init {
@@ -35,6 +38,14 @@ sub init_consoles {
             port     => 5901,
             password => $testapi::password
         });
+    $self->add_console(
+        'brokeniucv',
+        'ssh-iucvconn',
+        {
+            hostname => 'noIucvconn.nowhere',
+            password => $testapi::password
+        });
+
 }
 
 1;

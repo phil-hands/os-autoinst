@@ -1,4 +1,4 @@
-# Copyright © 2012-2016 SUSE LLC
+# Copyright © 2012-2019 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -20,6 +20,11 @@ use warnings;
 use Carp qw(cluck confess);
 use bmwqemu ();
 use Errno;
+use Mojo::JSON;    # booleans
+use Cpanel::JSON::XS ();
+
+use constant DEBUG_JSON  => $ENV{PERL_MYJSONRPC_DEBUG} || 0;
+use constant READ_BUFFER => $ENV{PERL_MYJSONRPC_BYTES} || 8000000;
 
 sub send_json {
     my ($to_fd, $cmd) = @_;
@@ -27,15 +32,32 @@ sub send_json {
     # allow regular expressions to be automatically converted into
     # strings, using the Regex::TO_JSON function as defined at the end
     # of this file.
-    my $JSON = JSON->new()->convert_blessed();
+    # The resulting JSON should be in a single line, otherwise
+    # read_json won't work
+    my $cjx = Cpanel::JSON::XS->new->canonical->utf8->convert_blessed();
+
     # deep copy to add a random string
     my %cmdcopy = %$cmd;
-    $cmdcopy{json_cmd_token} = bmwqemu::random_string(8);
-    my $json = $JSON->encode(\%cmdcopy);
+    # The hash might already contain a json_cmd_token
+    $cmdcopy{json_cmd_token} ||= bmwqemu::random_string(8);
 
-    #bmwqemu::diag("send_json $json");
+    my $json = $cjx->encode(\%cmdcopy);
+    if (DEBUG_JSON) {
+        my $copy = $json;
+        # shorten long content
+        $copy =~ s/"([^"]{30})[^"]+"/"$1"/g;
+        my $fd = fileno($to_fd);
+        bmwqemu::diag("($$) send_json($fd) JSON=$copy");
+    }
+    $json .= "\n";
+
     my $wb = syswrite($to_fd, "$json");
-    confess "syswrite failed $!" unless ($wb && $wb == length($json));
+    if (!$wb || $wb != length($json)) {
+        if (!DEBUG_JSON && $! =~ qr/Broken pipe/) {
+            die('myjsonrpc: remote end terminated connection, stopping');
+        }
+        confess "syswrite failed: $!";
+    }
     return $cmdcopy{json_cmd_token};
 }
 
@@ -44,62 +66,81 @@ our $sockets;
 
 # utility function
 sub read_json {
-    my ($socket, $cmd_token) = @_;
+    my ($socket, $cmd_token, $multi) = @_;
 
-    my $JSON = JSON->new();
+    my $cjx = Cpanel::JSON::XS->new;
 
     my $fd = fileno($socket);
+    if (DEBUG_JSON) {
+        bmwqemu::diag("($$) read_json($fd)");
+    }
     if (exists $sockets->{$fd}) {
         # start with the trailing text from previous call
-        $JSON->incr_parse($sockets->{$fd});
-        delete $sockets->{$fd};
+        my $buffer = delete $sockets->{$fd};
+        $cjx->incr_parse($buffer);
     }
 
     my $s = IO::Select->new();
     $s->add($socket);
 
-    my $hash;
+    my @results;
 
     # the goal here is to find the end of the next valid JSON - and don't
     # add more data to it. As the backend sends things unasked, we might
     # run into the next message otherwise
     while (1) {
-        $hash = $JSON->incr_parse();
+        my $hash = $cjx->incr_parse();
+        # remember the trailing text
         if ($hash) {
-            # remember the trailing text
-            $sockets->{$fd} = $JSON->incr_text();
+            $sockets->{$fd} = $cjx->incr_text();
+            if (DEBUG_JSON) {
+                my $token = $hash->{json_cmd_token} // 'no-token';
+                bmwqemu::diag("($$) read_json($fd) json_cmd_token=$token");
+            }
             if ($hash->{QUIT}) {
                 bmwqemu::diag("received magic close");
-                return;
+                push @results, undef;
+                last;
             }
             if ($cmd_token && ($hash->{json_cmd_token} || '') ne $cmd_token) {
                 confess "ERROR: the token does not match - questions and answers not in the right order";
             }
-            return $hash;
+            push @results, $hash;
+            # parse all lines from buffer
+            next if $multi;
+            last;
+        }
+        elsif ($multi and @results) {
+            # read at least one item in list context
+            last;
         }
 
         # wait for next read
-        my @res = $s->can_read;
-        unless (@res) {
-            my $E = $!;    # save the error
-            unless ($!{EINTR}) {    # EINTR if killed
-                confess "ERROR: timeout reading JSON reply: $E\n";
-            }
-            else {
-                die("can_read received kill signal");
-            }
-            close($socket);
-            return;
+        my @res                = $s->can_read;
+        my $remaining_attempts = 5;
+        while (!@res) {
+            # throw an error except can_read has been interrupted
+            my $error = $!;
+            confess "ERROR: unable to wait for JSON reply: $error\n"                                 unless $!{EINTR};
+            confess "ERROR: can_read's underlying system call has been interrupted too many times\n" unless $remaining_attempts;
+
+            # try again if can_read's underlying system call has been interrupted as suggested by the perlipc documentation
+            bmwqemu::diag("($$) read_json($fd): can_read's underlying system call has been interrupted, trying again\n") if DEBUG_JSON;
+            @res = $s->can_read;
+            $remaining_attempts -= 1;
+            next;
         }
 
         my $qbuffer;
-        my $bytes = sysread($socket, $qbuffer, 8000);
-        #bmwqemu::diag("sysread $qbuffer");
-        if (!$bytes) { bmwqemu::diag("sysread failed: $!"); return; }
-        $JSON->incr_parse($qbuffer);
+        my $bytes = sysread($socket, $qbuffer, READ_BUFFER);
+        if (!$bytes) {
+            bmwqemu::diag("sysread failed: $!") if DEBUG_JSON;
+            return;
+        }
+        $cjx->incr_parse($qbuffer);
     }
 
-    return $hash;
+    return $multi ? @results : $results[0];
 }
 
 ###################################################################

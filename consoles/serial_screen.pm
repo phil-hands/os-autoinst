@@ -1,4 +1,4 @@
-# Copyright © 2016 SUSE LLC
+# Copyright © 2016-2020 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -12,28 +12,39 @@
 #
 # You should have received a copy of the GNU General Public License along
 # with this program; if not, see <http://www.gnu.org/licenses/>.
-package consoles::virtio_screen;
+package consoles::serial_screen;
+
 use 5.018;
+use strict;
 use warnings;
+use integer;
+
 use English -no_match_vars;
 use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
-use integer;
 use Carp 'croak';
 
 our $VERSION;
 
 sub new {
-    my ($class, $socket_fd) = @_;
-    my $self = bless {class => $class}, $class;
-    $self->{socket_fd}    = $socket_fd;
+    my ($class, $fd_read, $fd_write) = @_;
+    my $self;
+    if (ref($class) ne '' && $class->isa('consoles::serial_screen')) {
+        $self = $class;
+    } else {
+        $self = bless {class => $class}, $class;
+    }
+
+    $self->{fd_read}      = $fd_read;
+    $self->{fd_write}     = $fd_write // $fd_read;
     $self->{carry_buffer} = '';
+
     return $self;
 }
 
 my $trying_to_use_keys = <<'FIN.';
-Virtio terminal does not support send_key. Use type_string (possibly with an
-ANSI/XTERM escape sequence), or switch to a console which sends key presses, not
-terminal codes.
+Virtio terminal and svirt serial terminal do not support send_key. Use
+type_string (possibly with an ANSI/XTERM escape sequence), or switch to a
+console which sends key presses, not terminal codes.
 FIN.
 
 =head2 send_key
@@ -86,7 +97,7 @@ and ETX is the same as pressing Ctrl-C on a terminal.
 =cut
 sub type_string {
     my ($self, $nargs) = @_;
-    my $fd = $self->{socket_fd};
+    my $fd = $self->{fd_write};
 
     bmwqemu::log_call(%$nargs);
 
@@ -100,10 +111,10 @@ sub type_string {
     $text .= $term if defined $term;
     my $written = syswrite $fd, $text;
     unless (defined $written) {
-        croak "Error writing to virtio terminal: $ERRNO";
+        croak "Error writing to virtio/svirt serial terminal: $ERRNO";
     }
     if ($written < length($text)) {
-        croak "Was not able to write entire message to virtio terminal. Only $written of $nargs->{text}";
+        croak "Was not able to write entire message to virtio/svirt serial terminal. Only $written of $nargs->{text}";
     }
 }
 
@@ -148,6 +159,45 @@ sub normalise_pattern {
     return $pattern;
 }
 
+=head2 do_read
+
+  my $num_read = do_read($buffer [, max_size => 2048][,timeout => undef]);
+
+Attempts to read up to max_size bytes from the C<<$self->{fd_read}>> into buffer.
+The method returns as soon as some data is available, even if the given size has not been reached.
+Returns number of bytes read or undef on timeout. Note that 0 is a valid return code.
+If an failure occur the method croak.
+
+A undefined timeout will wait infinitive. A timeout of 0 just try to read once.
+=cut
+sub do_read
+{
+    my ($self, undef, %args) = @_;
+    my $buffer = '';
+    $args{timeout}  //= undef;    # wait till data is available
+    $args{max_size} //= 2048;
+    my $fd = $self->{fd_read};
+
+    my $rin = '';
+    vec($rin, fileno($fd), 1) = 1;
+    my $nfound = select(my $rout = $rin, undef, my $eout = $rin, $args{timeout});
+    if ($nfound < 0) {
+        croak "Failed to select socket for reading: $ERRNO";
+    } elsif ($nfound == 0) {
+        return undef;
+    }
+
+    my $read;
+    while (!defined($read)) {
+        $read = sysread($fd, $buffer, $args{max_size});
+        if (!defined($read) && !($ERRNO{EAGAIN} || $ERRNO{EWOULDBLOCK})) {
+            croak "Failed to read from virtio/svirt serial console char device: $ERRNO";
+        }
+    }
+    $_[1] = $buffer;
+    return $read;
+}
+
 =head2 read_until
 
   read_until($self, $pattern, $timeout, [
@@ -155,7 +205,7 @@ sub normalise_pattern {
                      no_regex => 0
   ]);
 
-Monitor the virtio console socket $file_descriptor for a character sequence
+Monitor the virtio/svirt serial console socket $file_descriptor for a character sequence
 which matches $pattern. Bytes are read from the socket in up to $buffer_size/2
 chunks and each chunk is added to a ring buffer which is $buffer_size
 long. The regular expression is tested against the ring buffer after each read
@@ -181,7 +231,7 @@ and { matched => 0, string => 'text from the terminal' } on failure.
 =cut
 sub read_until {
     my ($self, $pattern, $timeout) = @_[0 .. 2];
-    my $fd       = $self->{socket_fd};
+    my $fd       = $self->{fd_read};
     my %nargs    = @_[3 .. $#_];
     my $buflen   = $nargs{buffer_size} || 4096;
     my $overflow = $nargs{record_output} ? '' : undef;
@@ -196,9 +246,6 @@ sub read_until {
     $nargs{timeout} = $timeout;
     bmwqemu::log_call(%nargs);
 
-    my $rin = '';
-    vec($rin, fileno($fd), 1) = 1;
-
   READ: while (1) {
         $loops++;
 
@@ -207,8 +254,8 @@ sub read_until {
             for my $p (@$re) {
                 my $i = index($rbuf, $p);
                 if ($i >= 0) {
-                    $match = substr $rbuf, $i, length($p);
-                    $prematch = substr $rbuf, 0, $i;
+                    $match                = substr $rbuf, $i, length($p);
+                    $prematch             = substr $rbuf, 0, $i;
                     $self->{carry_buffer} = substr $rbuf, $i + length($p);
                     last READ;
                 }
@@ -216,8 +263,8 @@ sub read_until {
         }
         elsif ($rbuf =~ m/$re/) {
             # See match variable perf issues: http://bit.ly/2dbGrzo
-            $prematch = substr $rbuf, 0, $LAST_MATCH_START[0];
-            $match = substr $rbuf, $LAST_MATCH_START[0], $LAST_MATCH_END[0] - $LAST_MATCH_START[0];
+            $prematch             = substr $rbuf, 0, $LAST_MATCH_START[0];
+            $match                = substr $rbuf, $LAST_MATCH_START[0], $LAST_MATCH_END[0] - $LAST_MATCH_START[0];
             $self->{carry_buffer} = substr $rbuf, $LAST_MATCH_END[0];
             last READ;
         }
@@ -227,18 +274,8 @@ sub read_until {
             return {matched => 0, string => ($overflow || '') . $rbuf};
         }
 
-        my $nfound = select(my $rout = $rin, undef, my $eout = $rin, remaining($sttime, $timeout));
-        if ($nfound < 0) {
-            croak "Failed to select socket for reading: $ERRNO";
-        }
-
-        my $read = sysread($fd, $buf, $buflen / 2);
-        unless (defined $read) {
-            if ($ERRNO{EAGAIN} || $ERRNO{EWOULDBLOCK}) {
-                next READ;
-            }
-            croak "Failed to read from virtio console char device: $ERRNO";
-        }
+        my $read = $self->do_read($buf, max_size => $buflen / 2, timeout => remaining($sttime, $timeout));
+        next READ unless (defined($read));
 
         # If there is not enough free space in the ring buffer; remove an amount
         # equal to the bytes just read minus the free space in $rbuf from the
@@ -264,12 +301,39 @@ sub read_until {
     return {matched => 1, string => $overflow . $prematch . $match};
 }
 
-sub current_screen {
-    return 0;
+=head2 peak
+
+Read and return pending data without consuming it. This is useful if you are
+about to destroy the serial_screen instance, but want to keep any pending
+data. However this does not wait for any data in particular so this races with
+the backend and data transport. Therefor it should only be used when there is
+no information available about what data is expected to be available.
+
+=cut
+sub peak {
+    my ($self, %nargs) = @_;
+    my $buflen     = $nargs{buffer_size} || 4096;
+    my $total_read = 0;
+    my $buf        = '';
+    my $read;
+
+    bmwqemu::log_call(%nargs);
+  LOOP: {
+        $read = sysread($self->{fd_read}, $buf, $buflen);
+        last LOOP unless defined $read;
+
+        $self->{carry_buffer} .= $buf;
+        $total_read += $read;
+
+        next LOOP if $read > 0 && $total_read < $buflen;
+    }
+
+    bmwqemu::fctinfo('Peaked ' . ($total_read + length($self->{carry_buffer})) . ' bytes');
+    return $self->{carry_buffer};
 }
 
-sub request_screen_update {
-    return;
-}
+sub current_screen { 0 }
+
+sub request_screen_update { }
 
 1;

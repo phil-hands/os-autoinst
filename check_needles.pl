@@ -1,6 +1,7 @@
 #!/usr/bin/perl -w
 
 use strict;
+use warnings;
 
 use File::Basename;
 
@@ -36,4 +37,3 @@ foreach my $json (@jsons) {
         }
     }
 }
-# vim: set sw=4 et:

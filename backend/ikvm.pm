@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2015 SUSE LLC
+# Copyright © 2012-2020 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -15,24 +15,12 @@
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 
 package backend::ikvm;
+
 use strict;
-use base 'backend::ipmi';
-require File::Temp;
-use File::Temp ();
-use Time::HiRes qw(sleep gettimeofday);
-use IO::Select;
-use IO::Socket::UNIX 'SOCK_STREAM';
-use IO::Handle;
-use Data::Dumper;
-use POSIX qw(strftime :sys_wait_h);
-use JSON;
-require Carp;
-use Fcntl;
-use bmwqemu qw(fileContent diag save_vars diag);
-use testapi 'get_required_var';
-use IPC::Run ();
-require IPC::System::Simple;
+use warnings;
 use autodie ':all';
+
+use base 'backend::ipmi';
 
 sub new {
     my $class = shift;
@@ -67,11 +55,7 @@ sub do_start_vm {
     $self->get_mc_status;
     $self->restart_host;
     $self->relogin_vnc;
-
-    # truncate the serial file
-    open(my $sf, '>', $self->{serialfile});
-    close($sf);
-
+    $self->truncate_serial_file;
     my $sol = $testapi::distri->add_console('sol', 'ipmi-sol', {serialfile => $self->{serialfile}});
     $sol->activate;
     return {};
@@ -86,5 +70,3 @@ sub do_stop_vm {
 }
 
 1;
-
-# vim: set sw=4 et:

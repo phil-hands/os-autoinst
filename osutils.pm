@@ -1,4 +1,4 @@
-# Copyright (C) 2017 SUSE LLC
+# Copyright (C) 2017-2020 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -21,11 +21,8 @@ use warnings;
 use Carp;
 use base 'Exporter';
 use Mojo::File 'path';
-use bmwqemu 'diag';
-use POSIX ':sys_wait_h';
-use Symbol 'gensym';
-use IPC::Open3;
-use IO::Select;
+use bmwqemu;
+use Mojo::IOLoop::ReadWriteProcess 'process';
 
 our @EXPORT_OK = qw(
   dd_gen_params
@@ -34,6 +31,9 @@ our @EXPORT_OK = qw(
   qv
   quote
   runcmd
+  run
+  run_diag
+  attempt
 );
 
 # An helper to lookup into a folder and find an executable file between given candidates
@@ -47,7 +47,6 @@ sub find_bin {
     return;
 }
 
-## no critic
 # An helper to full a parameter list, typically used to build option arguments for executing external programs.
 # mimics perl's push, this why it's a prototype: first argument is the array, second is the argument option and the third is the parameter.
 # the (optional) hash argument which can include the prefix argument for the array, if not specified '-' (dash) is assumed by default
@@ -57,7 +56,7 @@ sub find_bin {
 sub gen_params(\@$$;%) {
     my ($array, $argument, $parameter, %args) = @_;
 
-    return unless ($parameter);
+    return              unless ($parameter);
     $args{prefix} = "-" unless $args{prefix};
 
     if (ref($parameter) eq "") {
@@ -90,45 +89,56 @@ sub quote {
     "\'" . $_[0] . "\'";
 }
 
+sub run {
+    bmwqemu::diag "running " . join(' ', @_);
+    my @args = @_;
+    my $out;
+    my $buffer;
+    open my $handle, '>', \$buffer;
+    my $p = process(sub { local *STDERR = $handle; exec(@args) });
+    $p->channels(0)->quirkiness(1)->internal_pipes(0)->separate_err(0)->start;
+    $p->on(stop => sub {
+            while (defined(my $line = $p->getline)) {
+                $out .= $line;
+            }
+            bmwqemu::diag $buffer if defined $buffer && length($buffer) > 0;
+    });
+    $p->wait_stop;
+    close($p->$_ ? $p->$_ : ()) for qw(read_stream write_stream error_stream);
+
+    chomp($out) if $out;
+    return $p->exit_status, $out;
+}
+
+# Do not check for anything - just execute and print
+sub run_diag { my $o = (run(@_))[1]; bmwqemu::diag($o) if $o; $o }
+
 # Open a process to run external program and check its return status
 sub runcmd {
-    diag "running " . join(' ', @_);
-    my ($pid, $status);
-
-    local $SIG{CHLD} = sub {
-        local ($!, $?);
-        while ((my $child = waitpid(-1, WNOHANG)) > 0) {
-            diag "runcmd pid $pid returned $child";
-            $status = $?;
-        }
-    };
-
-    my ($wtr, $rdr, $err);
-    $err = gensym;
-    $pid = open3($wtr, $rdr, $err, @_);
-    die "couldn't open: $!" unless defined $pid;
-    close($wtr) or die "couldn't close fh: $!";
-
-    my $s = IO::Select->new();
-    $s->add($rdr, $err);
-    while (my @ready = $s->can_read()) {
-        for my $fh (@ready) {
-            if (sysread($fh, my $buf, 4096)) {
-                diag $buf if ($fh == $rdr);
-                diag $buf if ($fh == $err);
-            }
-            else {
-                $s->remove($fh);
-            }
-        }
-    }
-    close($rdr) or die "couldn't close fh: $!";
-    close($err) or die "couldn't close fh: $!";
-
-    my $exit_code = $status >> 8;
-    die "runcmd failed with exit code $exit_code" unless ($exit_code == 0);
-    return $exit_code;
+    my (@cmd) = @_;
+    my ($e, $out) = run(@cmd);
+    bmwqemu::diag $out if $out && length($out) > 0;
+    die "runcmd '" . join(' ', @cmd) . "' failed with exit code $e" . ($out ? ": '$out'" : '') unless $e == 0;
+    return $e;
 }
+
 ## use critic
+
+sub wait_attempt {
+    sleep($ENV{OSUTILS_WAIT_ATTEMPT_INTERVAL} // 1);
+}
+
+sub attempt {
+    my $attempts = 0;
+    my ($total_attempts, $condition, $cb, $or) = ref $_[0] eq 'HASH' ? (@{$_[0]}{qw(attempts condition cb or)}) : @_;
+    until ($condition->() || $attempts >= $total_attempts) {
+        bmwqemu::diag "Waiting for $attempts attempts";
+        $cb->();
+        wait_attempt;
+        $attempts++;
+    }
+    $or->() if $or && !$condition->();
+    bmwqemu::diag "Finished after $attempts attempts";
+}
 
 1;

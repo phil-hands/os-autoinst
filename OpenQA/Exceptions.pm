@@ -13,10 +13,10 @@
 # You should have received a copy of the GNU General Public License along
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 
+package OpenQA::Exceptions;
+
 use strict;
 use warnings;
-
-package OpenQA::Exceptions;
 
 use Exception::Class (
     'OpenQA::Exception::InternalException' => {
@@ -31,6 +31,12 @@ use Exception::Class (
     },
     'OpenQA::Exception::VNCSetupError' => {
         description => 'Failed to connect to VNC Server'
+    },
+    'OpenQA::Exception::SSHConnectionError' => {
+        description => 'Failed to connect to SSH Server'
+    },
+    'OpenQA::Exception::ConsoleReadError' => {
+        description => 'Failed to receive data from console'
     },
 );
 

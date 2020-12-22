@@ -1,4 +1,4 @@
-# Copyright (c) 2015 SUSE LINUX GmbH, Nuernberg, Germany.
+# Copyright (c) 2015 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -29,7 +29,6 @@ require bmwqemu;
 
 use Mojo::UserAgent;
 use Mojo::URL;
-use JSON 'decode_json';
 
 # private ua
 my $ua;
@@ -65,7 +64,7 @@ sub _init {
 
 sub api_call {
     my ($method, $action, $params, $expected_codes) = @_;
-    _init unless $ua;
+    _init                                       unless $ua;
     bmwqemu::mydie('Missing mandatory options') unless $method && $action && $ua;
 
     my $ua_url = $url->clone;

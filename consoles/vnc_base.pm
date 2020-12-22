@@ -15,35 +15,26 @@
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 
 package consoles::vnc_base;
+
 use strict;
 use warnings;
-use base 'consoles::console';
+use feature 'say';
+
+use base 'consoles::network_console';
 
 use consoles::VNC;
-use Time::HiRes qw(usleep gettimeofday);
+use List::Util 'max';
+use Time::HiRes qw(usleep);
 
-use feature 'say';
-use Data::Dumper 'Dumper';
-use Carp qw(confess cluck carp croak);
 use Try::Tiny;
 use testapi 'get_var';
+
+# speed limit: 30 keys per second
+use constant VNC_TYPING_LIMIT_DEFAULT => 30;
 
 sub screen {
     my ($self) = @_;
     return $self;
-}
-
-sub activate {
-    my ($self) = @_;
-    try {
-        local $SIG{__DIE__} = undef;
-        $self->connect_vnc($self->{args});
-        return $self->SUPER::activate;
-    }
-    catch {
-        die $_ unless blessed $_ && $_->can('rethrow');
-        return {error => $_->error};
-    };
 }
 
 sub disable {
@@ -63,7 +54,7 @@ sub disable_vnc_stalls {
     $self->{vnc}->check_vnc_stalls(0);
 }
 
-sub connect_vnc {
+sub connect_remote {
     my ($self, $args) = @_;
 
     $self->{mouse} = {x => -1, y => -1};
@@ -94,8 +85,8 @@ sub current_screen {
         # wait long enough, new Xvnc on tumbleweed choked on shorter
         # waits after first login
 
-        # FIXME: should instead loop update_framebuffer until
-        # _framebuffer in connect_vnc?  works for now.
+        # As an alternative to sleeping we could potentially try to instead
+        # loop update_framebuffer until _framebuffer in connect_remote
         usleep(50_000);
     }
 
@@ -107,23 +98,18 @@ sub current_screen {
 sub type_string {
     my ($self, $args) = @_;
 
-    # speed limit: 50bps.  VNC has key up and key down over the wire,
-    # not whole key press events and after each event we wait 2ms, so
-    # that makes 250 keys a second - so 50 is still a factor 5 for
-    # buffer
-    my $seconds_per_keypress = 1 / (get_var('VNC_TYPING_LIMIT', 50) || 1);
+    my $seconds_per_keypress = 1 / (get_var('VNC_TYPING_LIMIT', VNC_TYPING_LIMIT_DEFAULT) || 1);
 
     # further slow down if being asked for.
-    # 250 = magic default from testapi.pm (FIXME: wouldn't undef just do?)
+    # 250 = magic default from testapi.pm
 
-    # FIXME: the intended use of max_interval is the bootloader.  The
-    # bootloader prompt drops characters when typing quickly.  This
-    # problem mostly occurs in the bootloader.  Humans notice because
-    # they look at the screen while typing.  So this loop should be
-    # replaced by some true 'looking at the screen while typing',
-    # e.g. waiting for no more screen updates 'in the right area'.
-    # For now, just waiting is good enough: The slow-down only affects
-    # the bootloader sequence.
+    # Note: the intended use of max_interval is the bootloader. The bootloader
+    # prompt drops characters when typing quickly. This problem mostly occurs
+    # in the bootloader. Humans notice because they look at the screen while
+    # typing. So this loop should be replaced by some true 'looking at the
+    # screen while typing', e.g. waiting for no more screen updates 'in the
+    # right area'.  For now, just waiting is good enough: The slow-down only
+    # affects the bootloader sequence.
     if (($args->{max_interval} // 250) < 250) {
         # according to 	  git grep "type_string.*, *[0-9]"  on
         #   https://github.com/os-autoinst/os-autoinst-distri-opensuse,
@@ -143,8 +129,9 @@ sub type_string {
             "\e" => 'esc'
         };
         $letter = $charmap->{$letter} || $letter;
-        $self->{vnc}->map_and_send_key($letter);
-        $self->{backend}->run_capture_loop($seconds_per_keypress);
+        # 25% is spent hitting the key, 25% releasing it, 50% searching the next key
+        $self->{vnc}->map_and_send_key($letter, undef, $seconds_per_keypress * 0.25);
+        $self->{backend}->run_capture_loop($seconds_per_keypress * 0.5);
     }
     return {};
 }
@@ -152,23 +139,25 @@ sub type_string {
 sub send_key {
     my ($self, $args) = @_;
 
-    # FIXME the max_interval logic from type_string should go here, no?
-    # and really, the screen should be checked for settling after key press...
-    $self->{vnc}->map_and_send_key($args->{key});
+    # send_key rate must be limited to take into account VNC_TYPING_LIMIT- poo#55703
+    # map_and_send_key: do not be faster than default
+    my $press_release_delay = 1 / (get_var('VNC_TYPING_LIMIT', VNC_TYPING_LIMIT_DEFAULT) || 1);
+
+    $self->{vnc}->map_and_send_key($args->{key}, undef, $press_release_delay);
     $self->backend->run_capture_loop(.2);
     return {};
 }
 
 sub hold_key {
     my ($self, $args) = @_;
-    $self->{vnc}->map_and_send_key($args->{key}, 1);
+    $self->{vnc}->map_and_send_key($args->{key}, 1, 1 / VNC_TYPING_LIMIT_DEFAULT);
     $self->backend->run_capture_loop(.2);
     return {};
 }
 
 sub release_key {
     my ($self, $args) = @_;
-    $self->{vnc}->map_and_send_key($args->{key}, 0);
+    $self->{vnc}->map_and_send_key($args->{key}, 0, 1 / VNC_TYPING_LIMIT_DEFAULT);
     $self->backend->run_capture_loop(.2);
     return {};
 }
