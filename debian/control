@@ -78,7 +78,7 @@ Vcs-Browser: https://salsa.debian.org/debian/os-autoinst
 
 Package: os-autoinst
 Architecture: i386 amd64 ppc64el
-Depends: ${shlibs:Depends}, ${misc:Depends},
+Depends: ${shlibs:Depends}, ${misc:Depends}, ${perl:Depends},
          qemu-system-x86 (>= 2.0.0), qemu-utils,
          optipng, git, tesseract-ocr-all,
          python3,
