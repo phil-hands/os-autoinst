@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2020 SUSE LLC
+# Copyright © 2012-2021 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -21,8 +21,7 @@
 
 package backend::driver;
 
-use strict;
-use warnings;
+use Mojo::Base -strict;
 use autodie ':all';
 
 use Carp 'croak';
@@ -46,7 +45,7 @@ sub new {
     session->on(
         collected_orphan => sub {
             my ($session, $p) = @_;
-            bmwqemu::diag("Driver backend collected unknown process with pid " . $p->pid . " and exit status: " . $p->exit_status);
+            bmwqemu::fctinfo("Driver backend collected unknown process with pid " . $p->pid . " and exit status: " . $p->exit_status);
         });
 
     $self->start();
@@ -84,12 +83,11 @@ sub start {
             undef $signal_blocker;
 
             $self->{backend}->run(fileno($process->channel_in), fileno($process->channel_out));
-            _exit(0);
         })->start;
 
     $backend_process->on(collected => sub { bmwqemu::diag("backend process exited: " . shift->exit_status) });
 
-    printf STDERR "$$: channel_out %d, channel_in %d\n", fileno($backend_process->channel_out), fileno($backend_process->channel_in);
+    bmwqemu::diag("$$: channel_out " . fileno($backend_process->channel_out) . ', channel_in ' . fileno($backend_process->channel_in));
     $self->{backend_pid}     = $backend_process->pid;
     $self->{backend_process} = $backend_process;
 }
@@ -121,7 +119,6 @@ sub start_vm {
     close $runf;
 
     # remove old screenshots
-    print "remove_tree $bmwqemu::screenshotpath\n";
     remove_tree($bmwqemu::screenshotpath);
     mkdir $bmwqemu::screenshotpath;
 
@@ -132,7 +129,7 @@ sub start_vm {
 sub stop_backend {
     my ($self) = @_;
     $self->_send_json({cmd => 'stop_vm'});
-    # remove if still existant
+    # remove if still existent
     unlink('backend.run') if -e 'backend.run';
     return;
 }

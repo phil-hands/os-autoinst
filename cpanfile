@@ -24,10 +24,10 @@ requires 'Fcntl';
 requires 'File::Basename';
 requires 'File::Find';
 requires 'File::Path';
-requires 'File::Spec';
 requires 'File::Temp';
 requires 'File::Touch';
 requires 'File::Which';
+requires 'File::chdir';
 requires 'IO::Handle';
 requires 'IO::Scalar';
 requires 'IO::Select';
@@ -57,6 +57,7 @@ requires 'Socket::MsgHdr';
 requires 'Term::ANSIColor';
 requires 'Thread::Queue';
 requires 'Time::HiRes';
+requires 'Time::Seconds';
 requires 'Try::Tiny';
 requires 'XML::LibXML';
 requires 'XML::SemanticDiff';
@@ -72,17 +73,18 @@ on 'test' => sub {
     requires 'Benchmark';
     requires 'Devel::Cover';
     requires 'FindBin';
+    requires 'Inline::Python';
     requires 'Mojo::IOLoop::ReadWriteProcess', '>= 0.28';
     requires 'Perl::Critic';
     requires 'Perl::Critic::Freenode';
     requires 'Perl::Critic::Policy';
     requires 'Perl::Critic::Utils';
     requires 'Pod::Coverage';
-    requires 'Test::Exception';
     requires 'Test::Fatal';
     requires 'Test::Mock::Time';
     requires 'Test::MockModule';
     requires 'Test::MockObject';
+    requires 'Test::MockRandom';
     requires 'Test::Mojo';
     requires 'Test::Most';
     requires 'Test::Output';
@@ -96,7 +98,7 @@ on 'test' => sub {
 on 'devel' => sub {
     requires 'Devel::Cover';
     requires 'Devel::Cover::Report::Codecov';
-    requires 'Perl::Tidy', '== 20201001';
+    requires 'Perl::Tidy', '== 20210717';
 
 };
 

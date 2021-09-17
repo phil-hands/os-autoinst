@@ -1,4 +1,4 @@
-# Copyright © 2018 SUSE LLC
+# Copyright © 2018-2021 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -33,19 +33,17 @@ weakened.
 =cut
 
 package OpenQA::Qemu::BlockDev;
-use Mojo::Base 'OpenQA::Qemu::MutParams';
+use Mojo::Base 'OpenQA::Qemu::MutParams', -signatures;
 
 use Scalar::Util 'weaken';
 use OpenQA::Qemu::SnapshotConf;
-use File::Spec;
-use bmwqemu 'diag';
 
 use constant FILE_POSTFIX => '-file';
 
 =head3 driver
 
 The file format and software layer used to power the block device.  Usually we
-use qcow2; infact only the backing files for ISOs and firmwares should be in
+use qcow2; in fact only the backing files for ISOs and firmwares should be in
 any other format.
 
 =cut
@@ -80,7 +78,7 @@ has 'size';
 
 =head3 overlay
 
-A link to another OpenQA::Qemu::BlockDev object which represnts the overlay on
+A link to another OpenQA::Qemu::BlockDev object which represents the overlay on
 top of this block device. This can be undefined in which case this is the
 'active layer', that is, the block device which QEMU is writing to (reads may
 still be taken from the backing files in the chain).
@@ -91,14 +89,7 @@ To avoid memory leaks we weaken this reference.
 sub overlay {
     my ($self, $ol) = @_;
 
-    unless (defined $ol) {
-        if (defined $self->{overlay}) {
-            return $self->{overlay};
-        } else {
-            return;
-        }
-    }
-
+    return $self->{overlay} unless defined $ol;
     $self->{overlay} = $ol;
     weaken($self->{overlay});
 
@@ -133,7 +124,7 @@ If this is set to an empty snapshot then this blockdevice does not belong to
 any snapshot.
 
 =cut
-has snapshot => sub { return OpenQA::Qemu::Snapshot->new(); };
+has snapshot => sub { return OpenQA::Qemu::Snapshot->new() };
 
 # See MutParams.pm
 sub gen_cmdline {
@@ -168,19 +159,14 @@ creating.
 =cut
 sub gen_qemu_img_cmdlines {
     my $self = shift;
-    my @cmdlns;
 
-    if (defined $self->backing_file) {
-        @cmdlns = $self->backing_file->gen_qemu_img_cmdlines;
-    } else {
-        @cmdlns = ();
-    }
-
+    my $backing_file = $self->backing_file;
+    my @cmdlns       = defined $backing_file ? $backing_file->gen_qemu_img_cmdlines : ();
     return @cmdlns unless $self->needs_creating;
 
     my @params = ('create', '-f', $self->driver);
-    push(@params, ('-b', $self->backing_file->file))
-      if defined $self->backing_file;
+    push(@params, '-F', $backing_file->driver, '-b', $backing_file->file)
+      if defined $backing_file;
     push(@params, $self->file);
     push(@params, $self->size);
 
@@ -197,10 +183,8 @@ sub gen_unlink_list {
     my $self = shift;
 
     return () unless $self->needs_creating;
-
-    if (defined $self->backing_file) {
-        return ($self->file, $self->backing_file->gen_unlink_list());
-    }
+    return ($self->file, $self->backing_file->gen_unlink_list())
+      if defined $self->backing_file;
     return ($self->file);
 }
 
@@ -220,9 +204,8 @@ sub _from_map {
     my ($self, $drives, $snap_conf) = @_;
     my ($this, @rest) = @$drives;
 
-    if (@rest > 0) {
-        $self->backing_file(OpenQA::Qemu::BlockDev->new()->_from_map(\@rest, $snap_conf));
-    }
+    $self->backing_file(OpenQA::Qemu::BlockDev->new()->_from_map(\@rest, $snap_conf))
+      if @rest > 0;
 
     return $self->driver($this->{driver})
       ->file($this->{file})
@@ -233,8 +216,8 @@ sub _from_map {
       ->snapshot($snap_conf->get_snapshot(sequence => $this->{snapshot}));
 }
 
-sub CARP_TRACE {
-    return 'OpenQA::Qemu::BlockDev(' . (shift->node_name || '') . ')';
-}
+sub deduce_driver ($self) { $self->driver($self->file =~ qr/\.qcow2$/ ? 'qcow2' : 'raw') }
+
+sub CARP_TRACE { 'OpenQA::Qemu::BlockDev(' . (shift->node_name || '') . ')' }
 
 1;

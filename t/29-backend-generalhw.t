@@ -15,20 +15,18 @@
 # You should have received a copy of the GNU General Public License along
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 
-use strict;
-use warnings;
+use Test::Most;
 
 # mock sleeps
 my @invoked_cmds;
 BEGIN { *CORE::GLOBAL::sleep = sub { push @invoked_cmds, [sleep => shift] } }
 
-use Test::Exception;
-use Test::More;
+use FindBin '$Bin';
+use lib "$Bin/../external/os-autoinst-common/lib";
 use OpenQA::Test::TimeLimit '5';
 use Test::MockModule;
 use Test::Warnings qw(:all :report_warnings);
 use Test::Fatal;
-use FindBin qw($Bin);
 use Mojo::File qw(tempdir);
 
 use bmwqemu;
@@ -72,13 +70,16 @@ my $vnc_mock = Test::MockModule->new('consoles::VNC');
 my @vnc_logins;
 $vnc_mock->redefine(login => sub { push @vnc_logins, [shift->hostname] });
 $vnc_mock->redefine($_    => sub { }) for (qw(_receive_message _send_frame_buffer send_update_request));
+my $bmwqemu_mock = Test::MockModule->new('bmwqemu');
+# silence some log output for cleaner tests
+$bmwqemu_mock->noop('diag');
 
 subtest 'start VM' => sub {
     # start the "VM" which should actually just run a few commands via IPC::Run and start the VNC and serial consoles
     is_deeply($backend->do_start_vm, {}, 'return value');
     is_deeply(\@invoked_cmds, [
             [$cmd_ctl, 'poweroff'], [$cmd_ctl, 'flash', 'light', '/hdd', '5G'], [$cmd_ctl, 'poweroff'],
-            ['sleep', 3], [$cmd_ctl, 'poweron'], 'start_serial_grab'
+            ['sleep',  3],          [$cmd_ctl, 'poweron'], 'start_serial_grab'
     ], 'poweroff/on commands invoked') or diag explain \@invoked_cmds;
     is_deeply(\@vnc_logins, [['vnc.server']], 'tried to connect to VNC server') or diag explain \@vnc_logins;
 };

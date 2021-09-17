@@ -1,14 +1,14 @@
 #!/usr/bin/perl
 
 use 5.018;
-use strict;
-use warnings;
+use Test::Most;
 
-use Test::More;
+use FindBin '$Bin';
+use lib "$Bin/../external/os-autoinst-common/lib";
+use OpenQA::Test::TimeLimit '5';
 use Test::MockModule;
 use backend::spvm;
 use testapi qw(set_var power);
-use Test::Exception;
 
 subtest 'SSH credentials in spvm' => sub {
     my $expected_credentials = {username => 'root', password => 'foo', hostname => 'my_foo_hostname'};

@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2019 SUSE LLC
+# Copyright © 2012-2021 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -20,7 +20,7 @@ use base Exporter;
 use Carp;
 use Exporter;
 use 5.018;
-use warnings;
+use Mojo::Base -strict;
 use File::Basename qw(basename dirname);
 use File::Path 'make_path';
 use Time::HiRes qw(sleep gettimeofday tv_interval);
@@ -35,6 +35,7 @@ use Carp qw(cluck croak);
 use MIME::Base64 'decode_base64';
 use Scalar::Util qw(looks_like_number reftype);
 use B::Deparse;
+use Time::Seconds;
 
 require bmwqemu;
 use constant OPENQA_LIBPATH => '/usr/share/openqa/lib';
@@ -44,14 +45,15 @@ our @EXPORT = qw($realname $username $password $serialdev %cmd %vars
   get_var get_required_var check_var set_var get_var_array check_var_array autoinst_url
 
   send_key send_key_until_needlematch type_string type_password
+  enter_cmd
   hold_key release_key
 
   assert_screen check_screen assert_and_dclick save_screenshot
   assert_and_click mouse_hide mouse_set mouse_click
   mouse_dclick mouse_tclick match_has_tag click_lastmatch mouse_drag
 
-  assert_script_run script_run assert_script_sudo script_sudo
-  script_output validate_script_output
+  assert_script_run script_run background_script_run
+  assert_script_sudo script_sudo script_output validate_script_output
 
   start_audiocapture assert_recorded_sound check_recorded_sound
 
@@ -87,6 +89,7 @@ sub send_key;
 sub check_screen;
 sub type_string;
 sub type_password;
+sub enter_cmd;
 
 
 =head1 introduction
@@ -927,6 +930,8 @@ sub wait_serial {
     # record_serialresult()
     $matched = $matched ? 'ok' : 'fail';
     # convert dos2unix (poo#20542)
+    # hyperv and vmware (backend/svirt.pm) connect serial line over TCP/IP (socat)
+    # convert CRLF to LF only
     $ret->{string} =~ s,\r\n,\n,g;
     $autotest::current_test->record_serialresult(bmwqemu::pp($regexp), $matched, $ret->{string}) unless ($args{quiet});
     bmwqemu::fctres("$regexp: $matched");
@@ -1035,6 +1040,33 @@ sub script_run {
 
     bmwqemu::log_call(cmd => $cmd, %args);
     return $distri->script_run($cmd, %args);
+}
+
+=head2 background_script_run
+
+  background_script_run($cmd [, output => ''] [, quiet => $quiet]);
+
+Run C<$cmd> in background without waiting for it to finish. Remember to redirect output,
+otherwise the PID marker may get corrupted.
+
+C<$output> can be used as an explanatory text that will be displayed with the execution of
+the command.
+
+<Returns> PID of the I<$cmd> process running in the background.
+
+I<The implementation is distribution specific and not always available.>
+
+The default implementation should work on *nix operating systems with a configured
+serial device so long as the user has permissions to write to the supplied serial
+device C<$serialdev>.
+
+=cut
+
+sub background_script_run {
+    my ($cmd, %args) = @_;
+
+    bmwqemu::log_call(cmd => $cmd, %args);
+    return $distri->background_script_run($cmd, %args);
 }
 
 =head2 assert_script_sudo
@@ -1381,7 +1413,7 @@ sub send_key_until_needlematch {
 =head2 type_string
 
   type_string($string [, max_interval => <num> ] [, wait_screen_changes => <num> ] [, wait_still_screen => <num> ] [, secret => 1 ]
-  [, timeout => <num>] [, similarity_level => <num>] );
+  [, timeout => <num>] [, similarity_level => <num>] [, lf => 1 ]);
 
 send a string of characters, mapping them to appropriate key names as necessary
 
@@ -1402,6 +1434,9 @@ C<similarity_level> can be passed as argument for wrapped C<wait_still_screen> c
 
 C<secret (bool)> suppresses logging of the actual string typed.
 
+C<lf (bool)> finishes the string with an additional line feed, for example to
+enter a command line.
+
 =cut
 
 sub type_string {
@@ -1415,6 +1450,7 @@ sub type_string {
         %args = @_;
     }
     my $log = $args{secret} ? 'SECRET STRING' : $string;
+    $string .= "\n" if $args{lf};
 
     if (is_serial_terminal) {
         bmwqemu::log_call(text => $log, %args);
@@ -1461,7 +1497,7 @@ A convenience wrapper around C<type_string>, which doesn't log the string.
 
 Uses C<$testapi::password> if no string is given.
 
-You can pass same optional parameters as for C<type_string> function.
+You can pass the same optional parameters as for C<type_string> function.
 
 =cut
 
@@ -1469,6 +1505,22 @@ sub type_password {
     my ($string, %args) = @_;
     $string //= $password;
     type_string $string, secret => 1, max_interval => ($args{max_interval} // 100), %args;
+}
+
+=head2 enter_cmd
+
+  enter_cmd($string [, max_interval => <num> ] [, wait_screen_changes => <num> ] [, wait_still_screen => <num> ] [, secret => 1 ]
+  [, timeout => <num>] [, similarity_level => <num>] );
+
+A convenience wrapper around C<type_string>, that adds a linefeed to execute a
+command within a command line prompt.
+
+You can pass the same optional parameters as for C<type_string> function.
+
+=cut
+
+sub enter_cmd {
+    type_string shift, lf => 1, @_;
 }
 
 =head1 mouse support
@@ -1862,7 +1914,7 @@ Returns true on success and false if C<$timeout> timeout is hit. Default timeout
 
 sub check_shutdown {
     my ($timeout) = @_;
-    $timeout //= 60;
+    $timeout //= ONE_MINUTE;
     bmwqemu::log_call(timeout => $timeout);
     $timeout = bmwqemu::scale_timeout($timeout);
     while ($timeout >= 0) {
@@ -1894,7 +1946,7 @@ if C<$timeout> timeout is hit. Default timeout is 60s.
 
 sub assert_shutdown {
     my ($timeout) = @_;
-    $timeout //= 60;
+    $timeout //= ONE_MINUTE;
     if (check_shutdown($timeout)) {
         $autotest::current_test->take_screenshot('ok');
         return;
@@ -1914,8 +1966,9 @@ if backend supports it, eject the CD
 =cut
 
 sub eject_cd {
-    bmwqemu::log_call();
-    query_isotovideo('backend_eject_cd');
+    my (%nargs) = @_;
+    bmwqemu::log_call(%nargs);
+    query_isotovideo(backend_eject_cd => \%nargs);
 }
 
 =head2 save_memory_dump
@@ -2088,12 +2141,12 @@ sub diag {
 
 =for stopwords kvm VM
 
-    Return VM's host IP
-    in a kvm instance you reach the VM's host under default 10.0.2.2
+Return VM's host IP.
+In a kvm instance you reach the VM's host under default 10.0.2.2
+
 =cut
-sub host_ip {
-    return check_var('BACKEND', 'qemu') ? get_var('QEMU_HOST_IP', '10.0.2.2') : get_required_var('WORKER_HOSTNAME');
-}
+
+sub host_ip { check_var('BACKEND', 'qemu') ? get_var('QEMU_HOST_IP', '10.0.2.2') : get_required_var('WORKER_HOSTNAME') }
 
 =head2 autoinst_url
 
@@ -2140,15 +2193,8 @@ in the corresponding variable
 
 sub data_url($) {
     my ($name) = @_;
-    if ($name =~ /^REPO_\d$/) {
-        return autoinst_url("/assets/repo/" . get_var($name));
-    }
-    if ($name =~ /^ASSET_\d$/) {
-        return autoinst_url("/assets/other/" . get_var($name));
-    }
-    else {
-        return autoinst_url("/data/$name");
-    }
+    autoinst_url($name =~ /^REPO_\d$/ ? "/assets/repo/" . get_var($name) :
+          $name =~ /^ASSET_\d$/ ? "/assets/other/" . get_var($name) : "/data/$name");
 }
 
 
@@ -2179,8 +2225,9 @@ sub upload_logs {
     }
     bmwqemu::log_call(file => $file, failok => $failok, timeout => $timeout, %args);
     my $basename = basename($file);
-    my $upname   = ($args{log_name} || $autotest::current_test->{name}) . '-' . $basename;
+    my $upname   = $args{log_name} || ($autotest::current_test->{name} . '-' . $basename);
     my $cmd      = "curl --form upload=\@$file --form upname=$upname ";
+    $cmd .= show_curl_progress_meter();
     $cmd .= autoinst_url("/uploadlog/$basename");
     if ($failok) {
         # just use script_run so we don't care if the upload fails
@@ -2228,6 +2275,7 @@ sub upload_asset {
     bmwqemu::log_call(file => $file, public => $public, nocheck => $nocheck);
     my $cmd = "curl --form upload=\@$file ";
     $cmd .= "--form target=assets_public " if $public;
+    $cmd .= show_curl_progress_meter();
     my $basename = basename($file);
     $cmd .= autoinst_url("/upload_asset/$basename");
     if ($nocheck) {
@@ -2248,17 +2296,35 @@ from positional arguments to named one.
 A typical call would look like:
 
     my %args = compat_args({timeout => 60, .. }, ['timeout'], @_);
+
 =cut
+
 sub compat_args {
     my ($def_args, $fix_keys) = splice(@_, 0, 2);
     my %ret;
     for my $key (@{$fix_keys}) {
-        $ret{$key} = shift if (scalar(@_) >= 1 && (!defined($_[0]) || !grep(/^$_[0]$/, keys(%{$def_args}))));
+        $ret{$key} = shift if (scalar(@_) >= 1 && (!defined($_[0]) || !grep { $_ eq $_[0] } keys(%{$def_args})));
     }
     carp("Odd number of arguments") unless ((@_ % 2) == 0);
     %ret = (%{$def_args}, %ret, @_);
     map { $ret{$_} //= $def_args->{$_} } keys(%{$def_args});
     return %ret;
 }
+
+=head2 show_curl_progress_meter
+
+Helper function to alter the curl command to show progress meter.
+Progress meter is shown only when the server output is redirected.
+This works only when uploading where the output is not lately used.
+
+    show_curl_progress_meter( $cmd )
+
+A typical call would look like:
+
+    $cmd .= show_curl_progress_meter($cmd);
+
+=cut
+
+sub show_curl_progress_meter { get_var('UPLOAD_METER') ? "-o /dev/$serialdev " : '' }
 
 1;

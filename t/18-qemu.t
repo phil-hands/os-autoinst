@@ -1,17 +1,19 @@
 #!/usr/bin/perl
 
 use 5.018;
-use strict;
-use warnings;
+use Test::Most;
 
+use FindBin '$Bin';
+use lib "$Bin/../external/os-autoinst-common/lib";
 use OpenQA::Test::TimeLimit '5';
-use Test::More;
 use Test::Fatal;
 use Test::Warnings qw(warnings :report_warnings);
 use Mojo::File qw(tempfile tempdir path);
 use Carp 'cluck';
-use FindBin '$Bin';
 use Mojo::Util qw(scope_guard);
+use Mojo::JSON 'decode_json';
+use Test::MockModule;
+use bmwqemu;
 
 use OpenQA::Qemu::BlockDevConf;
 use OpenQA::Qemu::Proc;
@@ -39,13 +41,19 @@ $bdc->add_new_drive('hd1', 'virtio-blk', '10G');
 @gcmdl = $bdc->gen_cmdline();
 is_deeply(\@gcmdl, \@cmdl, 'Generate qemu command line for single new drive');
 
-@cmdl  = ([qw(create -f qcow2 raid/hd1 10G)]);
+@cmdl  = [qw(create -f qcow2 raid/hd1 10G)];
 @gcmdl = $bdc->gen_qemu_img_cmdlines();
 is_deeply(\@gcmdl, \@cmdl, 'Generate qemu-img command line for single new drive');
 
+my $compress = 1;
 @cmdl  = (['convert', '-c', '-O', 'qcow2', 'raid/hd1', 'images/hd1.qcow2']);
-@gcmdl = $bdc->gen_qemu_img_convert(qr/^hd/, 'images', 'hd1.qcow2');
+@gcmdl = $bdc->gen_qemu_img_convert(qr/^hd/, 'images', 'hd1.qcow2', $compress);
 is_deeply(\@gcmdl, \@cmdl, 'Generate qemu-img convert for single new drive');
+
+$compress = 0;
+@cmdl     = (['convert', '-O', 'qcow2', 'raid/hd1', 'images/hd1.qcow2']);
+@gcmdl    = $bdc->gen_qemu_img_convert(qr/^hd/, 'images', 'hd1.qcow2', $compress);
+is_deeply(\@gcmdl, \@cmdl, 'Generate qemu-img convert for single new drive, without compression');
 
 @cmdl = ('-blockdev', 'driver=file,node-name=hd1-file,filename=raid/hd1,cache.no-flush=on',
     '-blockdev', 'driver=qcow2,node-name=hd1,file=hd1-file,cache.no-flush=on',
@@ -76,7 +84,7 @@ $bdc->add_existing_drive('hd1', '/abs/path/sle15-minimal.qcow2', 'virtio-blk', 2
 @gcmdl = $bdc->gen_cmdline();
 is_deeply(\@gcmdl, \@cmdl, 'Generate qemu command line for single existing drive');
 
-@cmdl  = ([qw(create -f qcow2 -b /abs/path/sle15-minimal.qcow2 raid/hd1-overlay0 22548578304)]);
+@cmdl  = ([qw(create -f qcow2 -F qcow2 -b /abs/path/sle15-minimal.qcow2 raid/hd1-overlay0 22548578304)]);
 @gcmdl = $bdc->gen_qemu_img_cmdlines();
 is_deeply(\@gcmdl, \@cmdl, 'Generate qemu-img command line for single existing drive');
 
@@ -84,8 +92,9 @@ is_deeply(\@gcmdl, \@cmdl, 'Generate qemu-img command line for single existing d
 @gcmdl = $bdc->gen_unlink_list();
 is_deeply(\@cmdl, \@gcmdl, 'Generate unlink list for single existing drive');
 
-@cmdl  = (['convert', '-c', '-O', 'qcow2', 'raid/hd1-overlay0', 'images/hd1.qcow2']);
-@gcmdl = $bdc->gen_qemu_img_convert(qr/^hd1/, 'images', 'hd1.qcow2');
+$compress = 1;
+@cmdl     = (['convert', '-c', '-O', 'qcow2', 'raid/hd1-overlay0', 'images/hd1.qcow2']);
+@gcmdl    = $bdc->gen_qemu_img_convert(qr/^hd1/, 'images', 'hd1.qcow2', $compress);
 is_deeply(\@gcmdl, \@cmdl, 'Generate qemu-img convert for single existing drive');
 
 my %vars;
@@ -101,15 +110,11 @@ my $proc;
     HDDSIZEGB => 69,
     HDD_1     => "$Bin/data/Core-7.2.iso",
     UEFI      => 1);
-$proc = OpenQA::Qemu::Proc->new()
-  ->_static_params(['-foo'])
-  ->qemu_bin('qemu-kvm')
-  ->qemu_img_bin('qemu-img')
-  ->configure_blockdevs('disk', 'raid', \%vars);
+$proc  = qemu_proc('-foo', \%vars);
 @gcmdl = $proc->gen_cmdline();
 is_deeply(\@gcmdl, \@cmdl, 'Generate qemu command line for single existing UEFI disk using vars');
 
-@cmdl  = ([qw(create -f qcow2 -b), "$Bin/data/Core-7.2.iso", qw(raid/hd0-overlay0 11116544)]);
+@cmdl  = ([qw(create -f qcow2 -F raw -b), "$Bin/data/Core-7.2.iso", qw(raid/hd0-overlay0 11116544)]);
 @gcmdl = $proc->blockdev_conf->gen_qemu_img_cmdlines();
 is_deeply(\@gcmdl, \@cmdl, 'Generate qemu-img command line for single existing UEFI disk');
 
@@ -133,12 +138,7 @@ is_deeply(\@gcmdl, \@cmdl, 'Generate qemu-img command line for single existing U
     SCSICONTROLLER => 'virtio-scsi-device',
     MULTIPATH      => 1,
     PATHCNT        => 2);
-$proc = OpenQA::Qemu::Proc->new()
-  ->_static_params(['-foo'])
-  ->qemu_bin('qemu-kvm')
-  ->qemu_img_bin('qemu-img')
-  ->configure_controllers(\%vars)
-  ->configure_blockdevs('disk', 'raid', \%vars);
+$proc = qemu_proc('-foo', \%vars);
 
 @gcmdl = $proc->gen_cmdline();
 is_deeply(\@gcmdl, \@cmdl, 'Generate qemu command line for new drives on multipath');
@@ -178,12 +178,7 @@ ok $proc->init_blockdev_images(), 'init_blockdev_images passes';
     ISO            => "$Bin/data/Core-7.2.iso",
     HDDSIZEGB      => 10,
     SCSICONTROLLER => 'virtio-scsi-device');
-$proc = OpenQA::Qemu::Proc->new()
-  ->_static_params(['-static-args'])
-  ->qemu_bin('qemu-kvm')
-  ->qemu_img_bin('qemu-img')
-  ->configure_controllers(\%vars)
-  ->configure_blockdevs('disk', 'raid', \%vars);
+$proc  = qemu_proc('-static-args', \%vars);
 @gcmdl = $proc->gen_cmdline();
 is_deeply(\@gcmdl, \@cmdl, 'Generate qemu command line for new drive and cdrom using vars');
 
@@ -234,8 +229,8 @@ $proc->deserialise_state(path($path)->slurp());
 is_deeply(\@gcmdl, \@cmdl, 'Command line after snapshot and serialisation')
   || diag(explain(\@gcmdl));
 
-@cmdl = ([qw(create -f qcow2 -b raid/hd0 raid/hd0-overlay1 10G)],
-    [qw(create -f qcow2 -b raid/cd0-overlay0 raid/cd0-overlay1 11116544)]);
+@cmdl = ([qw(create -f qcow2 -F qcow2 -b raid/hd0 raid/hd0-overlay1 10G)],
+    [qw(create -f qcow2 -F qcow2 -b raid/cd0-overlay0 raid/cd0-overlay1 11116544)]);
 @gcmdl = $bdc->gen_qemu_img_cmdlines();
 is_deeply(\@gcmdl, \@cmdl, 'Generate reverted snapshot images');
 
@@ -244,7 +239,7 @@ is_deeply(\@gcmdl, \@cmdl, 'Generate reverted snapshot images');
 is_deeply(\@gcmdl, \@cmdl, 'Generate unlink list of reverted snapshot images');
 
 @cmdl  = (['convert', '-c', '-O', 'qcow2', 'raid/hd0-overlay1', 'images/hd0.qcow2']);
-@gcmdl = $bdc->gen_qemu_img_convert(qr/^hd0$/, 'images', 'hd0.qcow2');
+@gcmdl = $bdc->gen_qemu_img_convert(qr/^hd0$/, 'images', 'hd0.qcow2', $compress);
 is_deeply(\@gcmdl, \@cmdl, 'Generate qemu-img convert with snapshots');
 
 @cmdl = ('qemu-kvm', '-static-args',
@@ -258,14 +253,9 @@ is_deeply(\@gcmdl, \@cmdl, 'Generate qemu-img convert with snapshots');
     '-blockdev', 'driver=qcow2,node-name=cd0-overlay1,file=cd0-overlay1-file,cache.no-flush=on',
     '-device',   'scsi-cd,id=cd0-device,drive=cd0-overlay1,serial=cd0',
     '-incoming', 'defer');
-$proc = OpenQA::Qemu::Proc->new()
-  ->_static_params(['-static-args'])
-  ->qemu_bin('qemu-kvm')
-  ->qemu_img_bin('qemu-img')
-  ->configure_controllers(\%vars)
-  ->configure_blockdevs('disk', 'raid', \%vars);
-$ssc = $proc->snapshot_conf;
-$bdc = $proc->blockdev_conf;
+$proc = qemu_proc('-static-args', \%vars);
+$ssc  = $proc->snapshot_conf;
+$bdc  = $proc->blockdev_conf;
 
 for my $i (1 .. 10) {
     $ss = $ssc->add_snapshot("snapshot $i");
@@ -319,15 +309,9 @@ is_deeply(\@gcmdl, \@cmdl, 'Generate qemu command line after deserialising and r
     '-drive', 'id=pflash-vars-overlay1,if=pflash,file=raid/pflash-vars-overlay1',
 
     '-incoming', 'defer');
-$proc = OpenQA::Qemu::Proc->new()
-  ->_static_params(['-static-args'])
-  ->qemu_bin('qemu-kvm')
-  ->qemu_img_bin('qemu-img')
-  ->configure_controllers(\%vars)
-  ->configure_blockdevs('disk', 'raid', \%vars)
-  ->configure_pflash(\%vars);
-$ssc = $proc->snapshot_conf;
-$bdc = $proc->blockdev_conf;
+$proc = qemu_proc('-static-args', \%vars);
+$ssc  = $proc->snapshot_conf;
+$bdc  = $proc->blockdev_conf;
 
 for my $i (1 .. 11) {
     $ss = $ssc->add_snapshot("snapshot $i");
@@ -357,18 +341,24 @@ $bdc->for_each_drive(sub {
 is_deeply(\@gcmdl, \@cmdl, 'Generate qemu command line after deserialising and reverting a snapshot')
   || diag(explain(\@gcmdl));
 
+
+sub qemu_proc {
+    my ($static_params, $vars) = @_;
+    return OpenQA::Qemu::Proc->new()
+      ->_static_params([$static_params])
+      ->qemu_bin('qemu-kvm')
+      ->qemu_img_bin('qemu-img')
+      ->configure_controllers($vars)
+      ->configure_blockdevs('disk', 'raid', $vars)
+      ->configure_pflash(\%vars);
+}
+
 subtest 'non-existing-iso' => sub {
     $vars{ISO} .= 'XXX';
     my $err;
     my @warnings = warnings {
         eval {
-            $proc = OpenQA::Qemu::Proc->new()
-              ->_static_params(['-static-args'])
-              ->qemu_bin('qemu-kvm')
-              ->qemu_img_bin('qemu-img')
-              ->configure_controllers(\%vars)
-              ->configure_blockdevs('disk', 'raid', \%vars)
-              ->configure_pflash(\%vars);
+            $proc = qemu_proc('-static-args', \%vars);
         };
         $err = $@;
     };
@@ -387,6 +377,50 @@ subtest DriveDevice => sub {
     is($drive->_gen_node_name(3, 2), 'test-device-2', 'Expected generated node name matches');
     is($drive->_gen_node_name(1, 2), 'test-device',   'Expected generated node name matches');
 
+};
+
+subtest 'relative assets' => sub {
+    $vars{$_} = "Core-7.2.iso" for qw(ISO ISO_1 UEFI_PFLASH_VARS);
+    $vars{$_} = "some.qcow2"   for qw(HDD_1 UEFI_PFLASH_VARS);
+    symlink("$Bin/data/Core-7.2.iso", "./Core-7.2.iso");
+    path('./some.qcow2')->spurt('123');
+    $proc = qemu_proc('-foo', \%vars);
+    my @gcmdl = $proc->blockdev_conf->gen_qemu_img_cmdlines();
+    @cmdl = (
+        [qw(create -f qcow2 -F qcow2 -b), "$dir/some.qcow2",         "raid/hd0-overlay0",         512],
+        [qw(create -f qcow2 -F raw -b),   "$dir/Core-7.2.iso",       "raid/cd0-overlay0",         11116544],
+        [qw(create -f qcow2 -F raw -b),   "$dir/Core-7.2.iso",       "raid/cd1-overlay0",         11116544],
+        [qw(create -f qcow2 -F raw -b),   "$Bin/data/uefi-code.bin", "raid/pflash-code-overlay0", 1966080],
+        [qw(create -f qcow2 -F qcow2 -b), "$dir/some.qcow2",         "raid/pflash-vars-overlay0", 512],
+    );
+    is_deeply(\@gcmdl, \@cmdl, 'find the asset real path') or diag explain \@gcmdl;
+};
+
+subtest 'qemu was killed due to the system being out of memory' => sub {
+    my $mock_proc = Test::MockModule->new('OpenQA::Qemu::Proc');
+    $mock_proc->redefine(check_qemu_oom => sub { return 0; });
+    $proc = qemu_proc('-foo', \%vars);
+    $proc->exec_qemu;
+    $proc->_process->stop;
+    my $base_state = path(bmwqemu::STATE_FILE);
+    my $state      = decode_json($base_state->slurp);
+    is($state->{msg}, 'QEMU was killed due to the system being out of memory', 'qemu was killed and the reason was shown correctly');
+    unlink("./Core-7.2.iso");
+};
+
+subtest 'qemu is not called on an empty file when ISO_1 is an empty string' => sub {
+    my $mock_proc  = Test::MockModule->new('OpenQA::Qemu::Proc');
+    my $call_count = 0;
+    $mock_proc->redefine(get_img_size => sub {
+            my ($iso) = @_;
+            $call_count++;
+            die 'get_img_size called on an empty string' unless $iso;
+    });
+
+    my %empty_iso_vars = (ISO_1 => '', NUMDISKS => 0);
+
+    OpenQA::Qemu::Proc->new()->configure_blockdevs('disk', 'raid', \%empty_iso_vars);
+    is($call_count, 0, 'get_img_size call count check');
 };
 
 done_testing();

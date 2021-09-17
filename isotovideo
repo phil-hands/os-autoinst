@@ -20,7 +20,7 @@
 
 isotovideo [OPTIONS] [TEST PARAMETER]
 
-Parses vars.json and tests the given assets/ISOs.
+Parses command line parameters, vars.json and tests the given assets/ISOs.
 
 =head1 OPTIONS
 
@@ -47,22 +47,16 @@ automatically for convenience.
 
 =cut
 
-use strict;
-use warnings;
+use Mojo::Base -strict;
 use autodie ':all';
 no autodie 'kill';
 
 my $installprefix;    # $bmwqemu::scriptdir
-my $fatal_error;      # the last error message catched by the die handler
+my $fatal_error;      # the last error message caught by the die handler
 
 BEGIN {
     # the following line is modified during make install
     $installprefix = undef;
-
-    # record the last die message
-    # note: It might *not* be a fatal error so we don't call bmwqemu::serialize_state here
-    #       immediately but only in the END block.
-    $SIG{__DIE__} = sub { $fatal_error = shift };
 
     my ($wd) = $0 =~ m-(.*)/-;
     $wd            ||= '.';
@@ -72,7 +66,7 @@ BEGIN {
 
 use bmwqemu;
 use needle;
-use autotest;
+use autotest ();
 use commands;
 use distribution;
 use testapi 'diag';
@@ -82,7 +76,6 @@ require IPC::System::Simple;
 use POSIX qw(:sys_wait_h _exit);
 use Time::HiRes qw(gettimeofday tv_interval sleep time);
 use Try::Tiny;
-use File::Spec;
 use File::Path;
 use Mojo::UserAgent;
 use Mojo::IOLoop::ReadWriteProcess 'process';
@@ -118,6 +111,7 @@ sub _get_version_string {
 }
 
 sub version {
+    $return_code = 0;
     print _get_version_string() . "\n";
     exit 0;
 }
@@ -125,6 +119,12 @@ sub version {
 GetOptions(\%options, 'debug|d', 'help|h|?', 'version|v') or usage(1);
 usage(0)  if $options{help};
 version() if $options{version};
+
+
+# record the last die message
+# note: It might *not* be a fatal error so we don't call bmwqemu::serialize_state here
+#       immediately but only in the END block.
+$SIG{__DIE__} = sub { $fatal_error = shift };
 
 diag(_get_version_string());
 

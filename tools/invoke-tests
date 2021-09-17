@@ -1,5 +1,7 @@
 #!/bin/bash -e
 
+PROVE_ARGS="${PROVE_ARGS:-"--timer"}"
+
 source_directory=$(dirname "$0")/..
 source_directory=$(realpath "$source_directory")
 
@@ -32,7 +34,7 @@ while [[ $# -gt 0 ]]; do
     *                         ) break ;;
   esac
 done
-[[ "$@" ]] && TESTS="$@"
+[[ "$*" ]] && TESTS="$*"
 
 db="$build_directory/cover_db"
 [[ $SKIP_IF_COVER_DB_EXISTS ]] && [[ -d $db ]] && exit 0
@@ -49,5 +51,12 @@ fi
 export OS_AUTOINST_BUILD_DIRECTORY=$build_directory
 export OS_AUTOINST_MAKE_TOOL=$make_path
 
-# invoke tests within the t directory
-cd t && "$prove_path" $PROVE_ARGS ${TESTS:-'-r'}
+# invoke tests within the t and xt directory
+if [[ $TESTS = *[!\ ]* ]]; then
+    # split TESTS on white-spaces to allow specifying multiple tests as documented
+    # shellcheck disable=SC2086
+    "$prove_path" "$PROVE_ARGS" $TESTS
+else
+    cd t && "$prove_path" "$PROVE_ARGS" -r
+    cd ../xt && "$prove_path" "$PROVE_ARGS" -r
+fi

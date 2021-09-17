@@ -1,4 +1,4 @@
-# Copyright © 2016 SUSE LLC
+# Copyright © 2016-2021 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -15,13 +15,12 @@
 
 package backend::pvm;
 
-use strict;
-use warnings;
+use Mojo::Base -strict;
 use autodie ':all';
 
 use base 'backend::baseclass';
 
-use bmwqemu qw(fileContent diag save_vars);
+use bmwqemu qw(diag);
 use File::Path 'mkpath';
 require IPC::System::Simple;
 use File::Basename;
@@ -122,7 +121,7 @@ sub pvmctl {
         die "pvmctl: scsi type needs at least both kind and file" unless ($kind && $file);
 
         #so far only disks are reatachable to the master LPAR
-        #set it back to default if argument is omited
+        #set it back to default if argument is omitted
         $lpar = $target if $target;
         dd_gen_params @cmd, "type",    $kind;
         dd_gen_params @cmd, "stor-id", $file;

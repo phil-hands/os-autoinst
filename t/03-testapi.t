@@ -1,15 +1,15 @@
 #!/usr/bin/perl
 
-use strict;
-use warnings;
+use Test::Most;
 
+use FindBin '$Bin';
+use lib "$Bin/../external/os-autoinst-common/lib";
+use OpenQA::Test::TimeLimit '5';
 use Test::Mock::Time;
 use File::Temp;
-use Test::More;
-use Test::Output;
+use Test::Output qw(combined_like stderr_like);
 use Test::Fatal;
 use Test::Warnings qw(:all :report_warnings);
-use Test::Exception;
 use Scalar::Util 'looks_like_number';
 
 use OpenQA::Isotovideo::Interface;
@@ -86,7 +86,7 @@ sub fake_read_json {
         return {ret => {x => 100, y => 100}};
     }
     else {
-        print "mock method not implemented \$cmd: $cmd\n";
+        note "mock method not implemented \$cmd: $cmd\n";
     }
     return {};
 }
@@ -104,6 +104,8 @@ $autotest::current_test = basetest->new();
 # that use it, as it doesn't work with the fake send_json and read_json
 my $mod2 = Test::MockModule->new('testapi');
 
+my $mock_bmwqemu = Test::MockModule->new('bmwqemu');
+
 subtest 'type_string' => sub {
     ## no critic (ProhibitSubroutinePrototypes)
     sub fake_wait_screen_change(&@) {
@@ -113,13 +115,17 @@ subtest 'type_string' => sub {
 
     $mod2->redefine(wait_screen_change => \&fake_wait_screen_change);
 
-    type_string 'hallo';
-    is_deeply($cmds, [{cmd => 'backend_type_string', max_interval => 250, text => 'hallo'}]);
+    stderr_like { type_string 'hallo' } qr/<<< testapi::type_string/, 'type_string log output';
+    is_deeply $cmds, [{cmd => 'backend_type_string', max_interval => 250, text => 'hallo'}], 'type_string called';
     $cmds = [];
 
-    type_string 'hallo', 4;
+    stderr_like { type_string 'hallo', 4 } qr/<<< testapi::type_string.*interval=4/, 'type_string log output';
     is_deeply($cmds, [{cmd => 'backend_type_string', max_interval => 4, text => 'hallo'}]);
     $cmds = [];
+
+    # after we tested the log output in some calls we can switch it off for the
+    # rest to reduce the noise
+    $mock_bmwqemu->noop('log_call', 'diag', 'fctres');
 
     type_string 'hallo', secret => 1;
     is_deeply($cmds, [{cmd => 'backend_type_string', max_interval => 250, text => 'hallo'}]);
@@ -147,6 +153,10 @@ subtest 'type_string' => sub {
     is_deeply($cmds, [{cmd => 'backend_type_string', max_interval => 10, text => 'hal'}, {cmd => 'backend_type_string', max_interval => 10, text => 'lo'},]);
     $cmds = [];
 
+    type_string 'true', lf => 1;
+    is_deeply($cmds, [{cmd => 'backend_type_string', max_interval => 250, text => "true\n"}]);
+    $cmds = [];
+
     $testapi::password = 'stupid';
     type_password;
     is_deeply($cmds, [{cmd => 'backend_type_string', max_interval => 100, text => 'stupid'}]);
@@ -158,6 +168,19 @@ subtest 'type_string' => sub {
 
     type_password 'hallo', max_interval => 5;
     is_deeply($cmds, [{cmd => 'backend_type_string', max_interval => 5, text => 'hallo'}]);
+    $cmds = [];
+};
+
+subtest 'enter_cmd' => sub {
+    enter_cmd 'true';
+    is_deeply($cmds, [{cmd => 'backend_type_string', max_interval => 250, text => "true\n"}]);
+    $cmds = [];
+};
+
+subtest 'eject_cd' => sub {
+    eject_cd;
+    eject_cd device => 'foo';
+    is_deeply $cmds, [{cmd => 'backend_eject_cd'}, {cmd => 'backend_eject_cd', device => 'foo'}];
     $cmds = [];
 };
 
@@ -189,7 +212,6 @@ send_key 'ret';
 is_deeply($cmds, [{cmd => 'backend_send_key', key => 'ret'}], 'send_key with no default arguments') || diag explain $cmds;
 $cmds = [];
 
-my $mock_bmwqemu = Test::MockModule->new('bmwqemu');
 $mock_bmwqemu->redefine(result_dir => File::Temp->newdir());
 
 subtest 'send_key with wait_screen_change' => sub {
@@ -203,6 +225,7 @@ subtest 'send_key with wait_screen_change' => sub {
 };
 
 is($autotest::current_test->{dents}, 0, 'no soft failures so far');
+$mock_bmwqemu->unmock('log_call');
 stderr_like(\&record_soft_failure, qr/record_soft_failure\(reason=undef\)/, 'soft failure recorded in log');
 is($autotest::current_test->{dents},             1, 'one dent recorded');
 is(scalar @{$autotest::current_test->{details}}, 1, 'exactly one detail added recorded');
@@ -215,6 +238,7 @@ my $details_ok = is($details->{title}, 'Soft Failed', 'title for soft failure ad
 $details_ok &= is($details->{result}, 'softfail', 'result correct');
 $details_ok &= like($details->{text}, qr/basetest-[0-9]+.*txt/, 'file for soft failure added');
 diag explain $details unless $details_ok;
+$mock_bmwqemu->noop('log_call');
 
 require distribution;
 testapi::set_distribution(distribution->new());
@@ -223,13 +247,14 @@ is(is_serial_terminal, 0,           'Not a serial terminal');
 is(current_console,    'a-console', 'Current console is the a-console');
 
 subtest 'script_run' => sub {
-    my $module = Test::MockModule->new('bmwqemu');
     # just save ourselves some time during testing
-    $module->redefine(wait_for_one_more_screenshot => sub { sleep 0; });
+    $mock_bmwqemu->redefine(wait_for_one_more_screenshot => sub { sleep 0; });
 
     $testapi::serialdev = 'null';
 
-    is(assert_script_run('true'), undef, 'nothing happens on success');
+    $mock_bmwqemu->unmock('fctres');
+    stderr_like { is(assert_script_run('true'), undef, 'nothing happens on success') } qr/wait_serial/, 'log';
+    $mock_bmwqemu->noop('fctres');
     $fake_exit = 1;
     like(exception { assert_script_run 'false', 42; }, qr/command.*false.*failed at/, 'with timeout option (deprecated mode)');
     like(exception { assert_script_run 'false', 0; },  qr/command.*false.*timed out/, 'exception message distinguishes failed/timed out');
@@ -259,6 +284,10 @@ subtest 'script_run' => sub {
     is(script_run('false'), '1', 'script_run with no check of success, returns exit code');
     is(script_run('false', output => 'foo'), '1',   'script_run with no check of success and output, returns exit code');
     is(script_run('false', 0),               undef, 'script_run with no check of success, returns undef when not waiting');
+
+    $fake_exit = 1234;
+    is(background_script_run('sleep 10'),                  '1234', 'background_script_run returns a PID');
+    is(background_script_run('sleep 10', output => 'foo'), '1234', 'background_script_run with output returns valid PID');
 };
 
 subtest 'check_assert_screen' => sub {
@@ -266,7 +295,7 @@ subtest 'check_assert_screen' => sub {
     $mock_testapi->redefine(_handle_found_needle => sub { return $_[0] });
 
     my $mock_tinycv = Test::MockModule->new('tinycv');
-    $mock_tinycv->redefine(from_ppm => sub { return bless({} => __PACKAGE__); });
+    $mock_tinycv->redefine(from_ppm => sub($) { return bless({} => __PACKAGE__); });
 
     throws_ok(sub { assert_screen(''); }, qr/no tags specified/, 'error if tag(s) is falsy scalar');
     throws_ok(sub { assert_screen([]); }, qr/no tags specified/, 'error if tag(s) is empty array');
@@ -276,6 +305,7 @@ subtest 'check_assert_screen' => sub {
     throws_ok(sub { assert_screen('foo', 1); }, qr/current_test undefined/, 'error if current test undefined');
     $autotest::current_test = $current_test;
 
+    $mock_bmwqemu->unmock('log_call');
     stderr_like {
         is_deeply(assert_screen('foo', 1), {needle => 1}, 'expected and found MATCH reported')
     }
@@ -286,6 +316,7 @@ subtest 'check_assert_screen' => sub {
     stderr_like { check_screen('foo') } qr/timeout=0/, 'check_screen with timeout of 0';
     stderr_like { check_screen('foo', 42) } qr/timeout=42/, 'check_screen with timeout variable';
     stderr_like { check_screen([qw(foo bar)], 42) } qr/timeout=42/, 'check_screen with multiple tags';
+    $mock_bmwqemu->noop('log_call');
 
     $fake_needle_found = 0;
     is($report_timeout_called, 0, 'report_timeout not called yet');
@@ -316,7 +347,7 @@ subtest 'check_assert_screen' => sub {
         is_deeply($autotest::current_test->{details}, [
                 {
                     result     => 'unk',
-                    screenshot => 'basetest-13.png',
+                    screenshot => 'basetest-15.png',
                     frametime  => [qw(1.75 1.79)],
                     tags       => [qw(fake tags)],
                 }
@@ -377,7 +408,7 @@ is(match_has_tag,        undef, 'match_has_tag on no value -> undef');
 is(match_has_tag('foo'), undef, 'match_has_tag on not matched tag -> undef');
 subtest 'assert_and_click' => sub {
     my $mock_testapi = Test::MockModule->new('testapi');
-    my @areas = ({x => 1, y => 2, w => 10, h => 20});
+    my @areas        = ({x => 1, y => 2, w => 10, h => 20});
     $mock_testapi->redefine(assert_screen => {area => \@areas});
 
     $cmds = [];
@@ -432,8 +463,8 @@ subtest 'assert_and_click' => sub {
     is_deeply($cmds->[-1], {cmd => 'backend_mouse_hide', offset => 0}, 'assert_and_click succeeds and hides mouse with mousehide => 1');
 
     ok(assert_and_click('foo', button => 'right'));
-    is_deeply($cmds->[-2], {bstate => 0, button => 'right', cmd => 'backend_mouse_button'}, 'assert_and_click succeeds with right click');
-    is_deeply($cmds->[-1], {cmd => 'backend_mouse_set', x => 100, y => 100}, 'assert_and_click succeeds and move to old mouse set');
+    is_deeply($cmds->[-2], {bstate => 0,                   button => 'right', cmd => 'backend_mouse_button'}, 'assert_and_click succeeds with right click');
+    is_deeply($cmds->[-1], {cmd    => 'backend_mouse_set', x      => 100,     y   => 100}, 'assert_and_click succeeds and move to old mouse set');
 };
 
 subtest 'assert_and_dclick' => sub {
@@ -535,44 +566,24 @@ subtest 'wait_still_screen & assert_still_screen' => sub {
         read_json => sub {
             return {ret => {sim => 999}};
         });
+    $mock_bmwqemu->noop('log_call');
     ok(wait_still_screen,                                                                     'default arguments');
     ok(wait_still_screen(3),                                                                  'still time specified');
     ok(wait_still_screen(2, 4),                                                               'still time and timeout');
     ok(wait_still_screen(stilltime => 2, no_wait => 1),                                       'no_wait option can be specified');
     ok(wait_still_screen(stilltime => 2, timeout => 5, no_wait => 1, similarity_level => 30), 'Add similarity_level & timeout');
-    ok(!wait_still_screen(timeout => 4, no_wait => 1), 'two named args, with timeout below stilltime - which will always return false');
-    ok(wait_still_screen(1, 2, timeout => 3),          'named over positional');
-    ok(assert_still_screen,                            'default arguments to assert_still_screen');
+    my $ret;
+    stderr_like { wait_still_screen(timeout => 4, no_wait => 1) } qr/[warn].*wait_still_screen.*timeout.*below stilltime/, 'log';
+    ok(!$ret,                                 'two named args, with timeout below stilltime - which will always return false');
+    ok(wait_still_screen(1, 2, timeout => 3), 'named over positional');
+    ok(assert_still_screen,                   'default arguments to assert_still_screen');
     my $testapi = Test::MockModule->new('testapi');
     $testapi->redefine(wait_still_screen => sub { die "wait_still_screen(@_)" });
     like(exception { assert_still_screen similarity_level => 9999; }, qr/wait_still_screen\(similarity_level 9999\)/,
         'assert_still_screen forwards arguments to wait_still_screen');
 };
 
-subtest 'set console tty and other args' => sub {
-    # ensure previously emitted commands are cleared
-    $cmds = ();
-
-    console->set_tty(4);
-    console->set_args(tty => 5, foo => 'bar');
-
-    is_deeply(
-        $cmds,
-        [
-            {
-                cmd      => 'backend_proxy_console_call',
-                console  => 'a-console',
-                function => 'set_tty',
-                args     => [4],
-            },
-            {
-                cmd      => 'backend_proxy_console_call',
-                console  => 'a-console',
-                function => 'set_args',
-                args     => ['tty', 5, 'foo', 'bar'],
-            },
-        ]);
-
+subtest 'test console::console argument settings' => sub {
     # test console's methods manually since promoting the commands is mocked in this test
     my $console = consoles::console->new('dummy-console', {tty => 3});
     is($console->{args}->{tty}, 3);
@@ -643,6 +654,8 @@ subtest 'compat_args' => sub {
 
     like(warning { testapi::compat_args(\%def_args, [], a => 'Z', 'outch') }->[0], qr/^Odd number of arguments/, 'Warned on Odd number 1');
     like(warning { testapi::compat_args(\%def_args, [], 'outch') }->[0],           qr/^Odd number of arguments/, 'Warned on Odd number 2');
+
+    is_deeply({testapi::compat_args(\%def_args, ['a'], '^[invalid regex string')}, {%def_args, a => '^[invalid regex string'}, 'Check invalid regex string');
 };
 
 subtest 'check quiet option on script runs' => sub {
@@ -670,17 +683,25 @@ subtest 'check quiet option on script runs' => sub {
     delete $bmwqemu::vars{_QUIET_SCRIPT_CALLS};
 };
 
-subtest 'autoinst_url' => sub {
+subtest 'host_ip, autoinst_url' => sub {
     $bmwqemu::vars{QEMUPORT}        = 0;
     $bmwqemu::vars{JOBTOKEN}        = '';
     $bmwqemu::vars{WORKER_HOSTNAME} = 'my_worker_host';
     is(autoinst_url('foo'), 'http://my_worker_host:1/foo', 'autoinst_url returns reasonable URL based on WORKER_HOSTNAME');
+    is testapi::host_ip, 'my_worker_host', 'host_ip has sane default';
     $bmwqemu::vars{BACKEND} = 'qemu';
     is(autoinst_url('foo'), 'http://10.0.2.2:1/foo', 'autoinst_url returns static IP for qemu');
+    is testapi::host_ip, '10.0.2.2', 'host_ip has sane default for qemu';
     $bmwqemu::vars{QEMU_HOST_IP} = '192.168.42.1';
     is(autoinst_url('foo'), 'http://192.168.42.1:1/foo', 'autoinst_url returns configured static IP');
     $bmwqemu::vars{AUTOINST_URL_HOSTNAME} = 'localhost';
     is(autoinst_url('foo'), 'http://localhost:1/foo', 'we can configure the hostname that autoinst_url returns');
+};
+
+subtest 'data_url' => sub {
+    like data_url 'foo', qr{localhost.*data/foo}, 'data_url returns local data reference by default';
+    $bmwqemu::vars{ASSET_3} = 'foo.xml';
+    like data_url 'ASSET_3', qr{other/foo.xml}, 'data_url returns local data reference by default';
 };
 
 subtest '_calculate_clickpoint' => sub {
@@ -692,28 +713,28 @@ subtest '_calculate_clickpoint' => sub {
 
     # Everything is provided.
     my ($x, $y) = testapi::_calculate_clickpoint(\%fake_needle, \%fake_needle_area, \%fake_click_point);
-    is($x, 120);
-    is($y, 110);
+    is $x, 120, 'clickpoint x';
+    is $y, 110, 'clickpoint y';
 
     # Everything is provided but the click point is 'center'
     ($x, $y) = testapi::_calculate_clickpoint(\%fake_needle, \%fake_needle_area, "center");
-    is($x, 125);
-    is($y, 120);
+    is $x, 125, 'clickpoint x centered';
+    is $y, 120, 'clickpoint y centered';
 
     # Just the area is provided and no click point.
     ($x, $y) = testapi::_calculate_clickpoint(\%fake_needle, \%fake_needle_area);
-    is($x, 125);
-    is($y, 120);
+    is $x, 125, 'clickpoint x from area';
+    is $y, 120, 'clickpoint y from area';
 
     # Just the needle is provided and no area and click point.
     ($x, $y) = testapi::_calculate_clickpoint(\%fake_needle);
-    is($x, 20);
-    is($y, 25);
+    is $x, 20, 'clickpoint x from needle';
+    is $y, 25, 'clickpoint y from needle';
 };
 
 subtest 'mouse_drag' => sub {
     my $mock_testapi = Test::MockModule->new('testapi');
-    my @area = ({x => 100, y => 100, w => 20, h => 20});
+    my @area         = ({x => 100, y => 100, w => 20, h => 20});
     $mock_testapi->redefine(assert_screen => {area => \@area});
 
     my ($startx, $starty) = (0,   0);
@@ -821,7 +842,15 @@ subtest 'mouse_drag' => sub {
                 button => 'left',
                 cmd    => 'backend_mouse_button'
             },
-    ], 'mouse drag (redundant definiton by a needle)') or diag explain $cmds;
+    ], 'mouse drag (redundant definition by a needle)') or diag explain $cmds;
+};
+
+subtest 'show_curl_progress_meter' => sub {
+    $testapi::serialdev = 'ttyS0';
+    $bmwqemu::vars{UPLOAD_METER} = 1;
+    is(testapi::show_curl_progress_meter(), '-o /dev/ttyS0 ', 'show_curl_progress_meter returns curl output parameter pointing to /dev/ttyS0');
+    $bmwqemu::vars{UPLOAD_METER} = 0;
+    is(testapi::show_curl_progress_meter(), '', 'show_curl_progress_meter returns "0" when UPLOAD_METER is not set');
 };
 
 done_testing;

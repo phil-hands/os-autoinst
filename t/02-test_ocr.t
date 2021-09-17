@@ -1,10 +1,11 @@
 #!/usr/bin/perl
 
-use strict;
-use warnings;
+use Test::Most;
 
-use Test::More;
 use Test::Output;
+use FindBin '$Bin';
+use lib "$Bin/../external/os-autoinst-common/lib";
+use OpenQA::Test::TimeLimit '5';
 use Test::Warnings ':report_warnings';
 use File::Which 'which';
 use File::Basename;
@@ -40,5 +41,6 @@ for my $area (@{$res->{needle}->{area}}) {
     stderr_like { $ocr .= ocr::tesseract($img1, $area) } qr/Tesseract.*OCR/, 'log output for tesseract call';
 }
 
-ok($ocr =~ /Memory Test.*Video Mode/s, 'multiple OCR regions');
+ok defined $ocr, 'OCR area found' and
+  ok($ocr =~ /Memory Test.*Video Mode/s, 'multiple OCR regions');
 done_testing;

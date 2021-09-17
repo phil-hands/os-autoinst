@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2020 SUSE LLC
+# Copyright © 2012-2021 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -16,14 +16,12 @@
 
 package needle;
 
-use strict;
-use warnings;
+use Mojo::Base -strict;
 use autodie ':all';
 
 use Cwd 'cwd';
 use File::Find;
-use File::Spec;
-use Mojo::File;
+use Mojo::File qw(path);
 use Mojo::JSON 'decode_json';
 use Cpanel::JSON::XS ();
 use File::Basename;
@@ -54,7 +52,7 @@ sub new {
     my $json;
     if (ref $jsonfile eq 'HASH') {
         $json     = $jsonfile;
-        $jsonfile = $json->{file} || File::Spec->catfile($needles_dir, $json->{name} . '.json');
+        $jsonfile = $json->{file} || path($needles_dir, $json->{name} . '.json');
     }
 
     my $self = {};
@@ -66,10 +64,10 @@ sub new {
     if (index($jsonfile, $needles_dir) == 0) {
         $self->{file} = substr($jsonfile, length($needles_dir) + 1);
     }
-    elsif (-f File::Spec->catfile($needles_dir, $jsonfile)) {
+    elsif (-f path($needles_dir, $jsonfile)) {
         # json file path already relative
         $self->{file} = $jsonfile;
-        $jsonfile = File::Spec->catfile($needles_dir, $jsonfile);
+        $jsonfile = path($needles_dir, $jsonfile);
     }
     else {
         die "Needle $jsonfile is not under needle directory $needles_dir";
@@ -77,7 +75,7 @@ sub new {
 
     if (!$json) {
         try {
-            $json = decode_json(Mojo::File->new($jsonfile)->slurp);
+            $json = decode_json(path($jsonfile)->slurp);
         }
         catch {
             warn "broken json $jsonfile: $_";
@@ -121,21 +119,13 @@ sub new {
     }
 
     # one match is mandatory
-    unless ($gotmatch) {
-        warn "$jsonfile missing match area\n";
-        return;
-    }
+    warn "$jsonfile missing match area\n" && return unless $gotmatch;
 
     $self->{name} = basename($jsonfile, '.json');
     my $png = $self->{png} || $self->{name} . ".png";
 
-    $self->{png} = File::Spec->catdir(dirname($jsonfile), $png);
-
-    if (!-s $self->{png}) {
-        warn "Can't find $self->{png}";
-        return;
-    }
-
+    $self->{png} = path(dirname($jsonfile), $png)->to_string;
+    warn "Can't find $self->{png}" && return unless -s $self->{png};
     $self = bless $self, $classname;
     $self->register();
     return $self;
@@ -262,9 +252,7 @@ sub clean_image_cache {
     }
 }
 
-sub image_cache_size {
-    return scalar keys %image_cache;
-}
+sub image_cache_size { scalar keys %image_cache }
 
 sub get_image {
     my ($self, $area) = @_;
@@ -315,19 +303,19 @@ sub TO_JSON {
 sub wanted_ {
     return unless (m/.json$/);
     my $needle = needle->new($File::Find::name);
-    if ($needle) {
-        $needles{$needle->{name}} = $needle;
-    }
+    $needles{$needle->{name}} = $needle if $needle;
 }
 
-sub default_needles_dir {
-    return "$bmwqemu::vars{PRODUCTDIR}/needles";
-}
+sub default_needles_dir { "$bmwqemu::vars{PRODUCTDIR}/needles" }
 
 sub init {
-    $needles_dir = ($bmwqemu::vars{NEEDLES_DIR} // default_needles_dir);
-    $needles_dir = File::Spec->catdir($bmwqemu::vars{CASEDIR}, $needles_dir) unless -d $needles_dir;
-    die "needles_dir not found: $needles_dir (check vars.json?)" unless -d $needles_dir;
+    my $init_needles_dir = ($bmwqemu::vars{NEEDLES_DIR} // default_needles_dir);
+    $needles_dir = $init_needles_dir;
+    unless (-d $needles_dir) {
+        die "Can't init needles from $needles_dir" if (path($needles_dir)->is_abs);
+        $needles_dir = path($bmwqemu::vars{CASEDIR}, $needles_dir)->to_string;
+        die "Can't init needles from $init_needles_dir; If one doesn't specify NEEDLES_DIR, the needles will be loaded from \$PRODUCTDIR/needles firstly or $needles_dir (\$CASEDIR + $init_needles_dir), check vars.json" unless -d $needles_dir;
+    }
     $bmwqemu::vars{NEEDLES_GIT_HASH} = checkout_git_refspec($needles_dir => 'NEEDLES_GIT_REFSPEC');
 
     %needles = ();
@@ -336,10 +324,7 @@ sub init {
     find({no_chdir => 1, wanted => \&wanted_, follow => 1}, $needles_dir);
     bmwqemu::diag(sprintf("loaded %d needles", scalar keys %needles));
 
-    if ($cleanuphandler) {
-        &$cleanuphandler();
-    }
-
+    $cleanuphandler->() if $cleanuphandler;
     return $needles_dir;
 }
 
@@ -354,15 +339,13 @@ sub tags {
     my $goods     = $tags{$first_tag};
 
     # go out early if there is nothing to do
-    if (!$goods || !@wanted) {
-        return $goods || [];
-    }
+    return $goods || [] unless $goods && @wanted;
     my @results;
 
     # now check that it contains all the other tags too
   NEEDLE: for my $n (@$goods) {
-        for my $t (@wanted) {
-            next NEEDLE if (!$n->has_tag($t));
+        for (@wanted) {
+            next NEEDLE if !$n->has_tag($_);
         }
         print "adding ", $n->{name}, "\n";
         push(@results, $n);
@@ -370,8 +353,6 @@ sub tags {
     return \@results;
 }
 
-sub all {
-    return values %needles;
-}
+sub all { values %needles }
 
 1;

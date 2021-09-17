@@ -17,8 +17,7 @@
 # this is an abstract class
 package backend::baseclass;
 
-use strict;
-use warnings;
+use Mojo::Base -strict;
 use feature 'say';
 use autodie ':all';
 
@@ -40,6 +39,7 @@ use List::Util 'min';
 use List::MoreUtils 'uniq';
 use Scalar::Util 'looks_like_number';
 use Mojo::File 'path';
+use OpenQA::Exceptions;
 
 # should be a singleton - and only useful in backend process
 our $backend;
@@ -52,7 +52,7 @@ __PACKAGE__->mk_accessors(
       reference_screenshot assert_screen_tags assert_screen_needles
       assert_screen_deadline assert_screen_fails assert_screen_last_check
       stall_detected
-      ));
+    ));
 
 sub new {
     my $class = shift;
@@ -83,15 +83,14 @@ sub handle_command {
     my ($self, $cmd) = @_;
 
     my $func = $cmd->{cmd};
-    unless ($self->can($func)) {
-        die "not supported command: $func";
-    }
+    die "not supported command: $func" unless $self->can($func);
     return $self->$func($cmd->{arguments});
 }
 
 sub die_handler {
     my $msg = shift;
-    bmwqemu::diag "Backend process died, backend errors are reported below in the following lines:\n$msg";
+    chomp($msg);
+    bmwqemu::fctinfo "Backend process died, backend errors are reported below in the following lines:\n$msg";
     bmwqemu::serialize_state(component => 'backend', msg => $msg);
     $backend->stop_vm();
     $backend->close_pipes();
@@ -122,7 +121,7 @@ sub run {
     $io->autoflush(1);
     $self->{rsppipe} = $io;
 
-    printf STDERR "$$: cmdpipe %d, rsppipe %d\n", fileno($self->{cmdpipe}), fileno($self->{rsppipe});
+    bmwqemu::diag "$$: cmdpipe " . fileno($self->{cmdpipe}) . ', rsppipe ' . fileno($self->{rsppipe});
 
     bmwqemu::diag "started mgmt loop with pid $$";
 
@@ -166,6 +165,100 @@ sub _write_buffered_data_to_file_handle {
     }
 }
 
+sub do_capture {
+    my ($self, $timeout, $starttime) = @_;
+    # Time slot buckets
+    my $buckets         = {};
+    my $wait_time_limit = $bmwqemu::vars{_CHKSEL_RATE_WAIT_TIME} // 30;
+    my $hits_limit      = $bmwqemu::vars{_CHKSEL_RATE_HITS}      // 15_000;
+
+    while (1) {
+        last unless $self->{cmdpipe};
+        my $now             = gettimeofday;
+        my $time_to_timeout = "Inf" + 0;
+        if (defined $timeout) {
+            $time_to_timeout = $timeout - ($now - $starttime);
+            last if $time_to_timeout <= 0;
+        }
+
+        my $time_to_update_request = $self->update_request_interval - ($now - $self->last_update_request);
+        if ($time_to_update_request <= 0) {
+            $self->request_screen_update();
+            $self->last_update_request($now);
+            # no need to interrupt loop if VNC does not talk to us first
+            $time_to_update_request = $time_to_timeout;
+        }
+
+        # if we got stalled for a long time, we assume bad hardware and report it
+        if ($self->assert_screen_last_check && $now - $self->last_screenshot > $self->screenshot_interval * 20) {
+            $self->stall_detected(1);
+            my $diff = $now - $self->last_screenshot;
+            bmwqemu::fctwarn "There is some problem with your environment, we detected a stall for $diff seconds";
+        }
+
+        my $time_to_screenshot = $self->screenshot_interval - ($now - $self->last_screenshot);
+        if ($time_to_screenshot <= 0) {
+            $self->capture_screenshot();
+            $self->last_screenshot($now);
+            $time_to_screenshot = $self->screenshot_interval;
+        }
+
+        my $time_to_next = min($time_to_screenshot, $time_to_update_request, $time_to_timeout);
+        my ($read_set, $write_set) = IO::Select->select($self->{select_read}, $self->{select_write}, undef, $time_to_next);
+
+        # We need to check the video encoder and the serial socket
+        my ($video_encoder, $external_video_encoder, $other) = (0, 0, 0);
+        for my $fh (@$write_set) {
+            if ($fh == $self->{encoder_pipe}) {
+                $self->_write_buffered_data_to_file_handle('Encoder', $self->{video_frame_data}, $fh);
+                $video_encoder = 1;
+            }
+            elsif ($fh == $self->{external_video_encoder_cmd_pipe}) {
+                $self->_write_buffered_data_to_file_handle('External encoder', $self->{external_video_encoder_image_data}, $fh);
+                $external_video_encoder = 1;
+            }
+            else {
+                next if $other;
+                $other = 1;
+                if (!$self->check_socket($fh, 1) && !$other) {
+                    die "huh! $fh\n";
+                }
+            }
+            last if $video_encoder == 1 && $external_video_encoder == 1 && $other;
+        }
+
+        for my $fh (@$read_set) {
+            # This tries to solve the problem of half-open sockets (when reading, as writing will throw an exception)
+            # There are three ways to solve this problem:
+            # + Send a message either to the application protocol (null message) or to the application protocol framing (an empty message)
+            #   Disadvantages: Requires changes on both ends of the communication. (for example: on SSH connection i realized that after a
+            #   while I start getting "bad packet length" errors)
+            # + Polling the connections (Note: This is how HTTP servers work when dealing with persistent connections)
+            #    Disadvantages: False positives
+            # + Change the keepalive packet settings
+            #   Disadvantages: TCP/IP stacks are not required to support keepalives.
+            if (fileno $fh && fileno $fh != -1) {
+                # Very high limits! On a working socket, the maximum hits per 10 seconds will be around 60.
+                # The maximum hits per 10 seconds saw on a half open socket was >100k
+                if (check_select_rate($buckets, $wait_time_limit, $hits_limit, fileno $fh)) {
+                    my $console = $self->{current_console}->{testapi_console};
+                    OpenQA::Exception::ConsoleReadError->throw(error => "The console '$console' is not responding (half-open socket?). Make sure the console is reachable or disable stall detection on expected disconnects with '\$console->disable_vnc_stalls', for example in case of intended machine shutdown");
+                }
+            }
+
+
+            unless ($self->check_socket($fh, 0)) {
+                die "huh! $fh\n";
+            }
+            # don't check for further sockets after this one as
+            # check_socket can have side effects on the sockets
+            # (e.g. console resets), so better take the next socket
+            # next time
+            last;
+        }
+    }
+}
+
 =head2 run_capture_loop($timeout)
 
 =out
@@ -182,114 +275,12 @@ $self->{cmdpipe} is closed, whichever occurs first.
 sub run_capture_loop {
     my ($self, $timeout) = @_;
     my $starttime = gettimeofday;
+    $self->last_screenshot($starttime) unless $self->last_screenshot;
 
-    if (!$self->last_screenshot) {
-        my $now = gettimeofday;
-        $self->last_screenshot($now);
-    }
-
-    eval {
-        # Time slot buckets
-        my $buckets         = {};
-        my $wait_time_limit = $bmwqemu::vars{_CHKSEL_RATE_WAIT_TIME} // 30;
-        my $hits_limit      = $bmwqemu::vars{_CHKSEL_RATE_HITS}      // 15_000;
-
-        while (1) {
-
-            last if (!$self->{cmdpipe});
-
-            my $now = gettimeofday;
-
-            my $time_to_timeout = "Inf" + 0;
-            if (defined $timeout) {
-                $time_to_timeout = $timeout - ($now - $starttime);
-
-                last if $time_to_timeout <= 0;
-            }
-
-            my $time_to_update_request = $self->update_request_interval - ($now - $self->last_update_request);
-            if ($time_to_update_request <= 0) {
-                $self->request_screen_update();
-                $self->last_update_request($now);
-                # no need to interrupt loop if VNC does not talk to us first
-                $time_to_update_request = $time_to_timeout;
-            }
-
-            # if we got stalled for a long time, we assume bad hardware and report it
-            if ($self->assert_screen_last_check && $now - $self->last_screenshot > $self->screenshot_interval * 20) {
-                $self->stall_detected(1);
-                my $diff = $now - $self->last_screenshot;
-                bmwqemu::diag "WARNING: There is some problem with your environment, we detected a stall for $diff seconds";
-            }
-
-            my $time_to_screenshot = $self->screenshot_interval - ($now - $self->last_screenshot);
-            if ($time_to_screenshot <= 0) {
-                $self->capture_screenshot();
-                $self->last_screenshot($now);
-                $time_to_screenshot = $self->screenshot_interval;
-            }
-
-            my $time_to_next = min($time_to_screenshot, $time_to_update_request, $time_to_timeout);
-            my ($read_set, $write_set) = IO::Select->select($self->{select_read}, $self->{select_write}, undef, $time_to_next);
-
-            # We need to check the video encoder and the serial socket
-            my ($video_encoder, $external_video_encoder, $other) = (0, 0, 0);
-            for my $fh (@$write_set) {
-                if ($fh == $self->{encoder_pipe}) {
-                    $self->_write_buffered_data_to_file_handle('Encoder', $self->{video_frame_data}, $fh);
-                    $video_encoder = 1;
-                }
-                elsif ($fh == $self->{external_video_encoder_cmd_pipe}) {
-                    $self->_write_buffered_data_to_file_handle('External encoder', $self->{external_video_encoder_image_data}, $fh);
-                    $external_video_encoder = 1;
-                }
-                else {
-                    next if $other;
-                    $other = 1;
-                    if (!$self->check_socket($fh, 1) && !$other) {
-                        die "huh! $fh\n";
-                    }
-                }
-                last if $video_encoder == 1 && $external_video_encoder == 1 && $other;
-            }
-
-            for my $fh (@$read_set) {
-                # This tries to solve the problem of half-open sockets (when reading, as writing will throw an exception)
-                # There are three ways to solve this problem:
-                # + Send a message either to the application protocol (null message) or to the application protocol framing (an empty message)
-                #   Disadvantages: Requires changes on both ends of the communication. (for example: on SSH connection i realized that after a
-                #   while I start getting "bad packet length" errors)
-                # + Polling the connections (Note: This is how HTTP servers work when dealing with persistent connections)
-                #    Disadvantages: False positives
-                # + Change the keepalive packet settings
-                #   Disadvantages: TCP/IP stacks are not required to support keepalives.
-                if (fileno $fh && fileno $fh != -1) {
-                    # Very high limits! On a working socket, the maximum hits per 10 seconds will be around 60.
-                    # The maximum hits per 10 seconds saw on a half open socket was >100k
-                    if (check_select_rate($buckets, $wait_time_limit, $hits_limit, fileno $fh)) {
-                        my $console = $self->{current_console}->{testapi_console};
-                        OpenQA::Exception::ConsoleReadError->throw(error => "The console '$console' is not responding (half-open socket?). Make sure the console is reachable or disable stall detection on expected disconnects with '\$console->disable_vnc_stalls', for example in case of intended machine shutdown");
-                    }
-                }
-
-
-                unless ($self->check_socket($fh, 0)) {
-                    die "huh! $fh\n";
-                }
-                # don't check for further sockets after this one as
-                # check_socket can have side effects on the sockets
-                # (e.g. console resets), so better take the next socket
-                # next time
-                last;
-            }
-        }
-    };
-
-    if ($@) {
-        bmwqemu::diag "capture loop failed $@";
-        $self->close_pipes();
-    }
-    return;
+    eval { $self->do_capture($timeout, $starttime) };
+    return unless $@;
+    bmwqemu::fctwarn "capture loop failed $@";
+    $self->close_pipes();
 }
 
 # wait_time_limit = seconds
@@ -298,21 +289,12 @@ sub check_select_rate {
     my ($buckets, $wait_time_limit, $hits_limit, $id) = @_;
 
     my $time        = gettimeofday;
-    my $lower_limit = $time;
-
-    if ($buckets->{TIME}) {
-        $lower_limit = $buckets->{TIME};
-    }
-    else {
-        # Bucket initialization;
-        $buckets->{TIME} = $time;
-    }
-
+    my $lower_limit = $buckets->{TIME} //= $time;
     my $upper_limit = $lower_limit + $wait_time_limit;
     if ($time > $upper_limit) {
         $buckets->{TIME} = $time;
 
-        # This is to give the oportunity to recover, if the reboot/restart is slow
+        # This is to give the opportunity to recover, if the reboot/restart is slow
         for (keys %{$buckets->{BUCKET}}) {
             if ($buckets->{BUCKET}{$_} < $hits_limit) {
                 $buckets->{BUCKET} = {$id => 1};
@@ -450,16 +432,14 @@ sub stop_vm {
 
 sub alive {
     my ($self) = @_;
-    if ($self->{started}) {
-        if ($self->file_alive() and $self->raw_alive()) {
-            return 1;
-        }
-        else {
-            bmwqemu::diag("ALARM: backend.run got deleted! - exiting...");
-            _exit(1);
-        }
+    return 0 unless $self->{started};
+    if ($self->file_alive() and $self->raw_alive()) {
+        return 1;
     }
-    return 0;
+    else {
+        bmwqemu::fctwarn("ALARM: backend.run got deleted! - exiting...");
+        _exit(1);
+    }
 }
 
 # new api end
@@ -493,17 +473,11 @@ sub can_handle {
 
 sub do_extract_assets { notimplemented }
 
-sub is_shutdown {
-    return -1;
-}
+sub is_shutdown { -1 }
 
-sub save_memory_dump {
-    notimplemented;
-}
+sub save_memory_dump { notimplemented }
 
-sub save_storage_drives {
-    notimplemented;
-}
+sub save_storage_drives { notimplemented }
 
 ## MAY be overwritten:
 
@@ -733,7 +707,7 @@ sub reenable_consoles {
 Should be called when a snapshot of the SUT is taken to save the current state
 of any consoles which have state. For example: text consoles may have
 unprocessed output from the SUT in their buffers which is needed by test
-module after the snpashot.
+module after the snapshot.
 
 =cut
 sub save_console_snapshots {
@@ -766,7 +740,6 @@ sub load_console_snapshots {
 
 sub request_screen_update {
     my ($self) = @_;
-
     return $self->bouncer('request_screen_update', undef);
 }
 
@@ -774,9 +747,7 @@ sub console {
     my ($self, $testapi_console) = @_;
 
     my $ret = $testapi::distri->{consoles}->{$testapi_console};
-    unless ($ret) {
-        carp "console $testapi_console does not exist";
-    }
+    carp "console $testapi_console does not exist" unless $ret;
     return $ret;
 }
 
@@ -845,9 +816,7 @@ sub reload_needles {
     # called from testapi::set_var, so read the vars
     bmwqemu::load_vars();
 
-    for my $n (needle->all()) {
-        $n->unregister();
-    }
+    $_->unregister() for needle->all();
     needle::init();
 }
 
@@ -866,13 +835,9 @@ sub proxy_console_call {
         # Move the decision to actually die to the server side instead.
         # For this ignore backend::baseclass::die_handler.
         local $SIG{__DIE__} = 'DEFAULT';
-        $wrapped_result->{result} = $console->$function(@$args);
+        $wrapped_result->{result} = $wrapped_call->{wantarray} ? [$console->$function(@$args)] : $console->$function(@$args);
     };
-
-    if ($@) {
-        $wrapped_result->{exception} = join("\n", bmwqemu::pp($wrapped_call), $@);
-    }
-
+    $wrapped_result->{exception} = join("\n", bmwqemu::pp($wrapped_call), $@) if $@;
     return $wrapped_result;
 }
 
@@ -934,20 +899,12 @@ sub wait_serial {
         return $self->{current_screen}->read_until($regexp, $timeout, %$args);
     }
 
-    if (ref $regexp ne 'ARRAY') {
-        $regexp = [$regexp];
-    }
-
+    $regexp = [$regexp] if ref $regexp ne 'ARRAY';
     my $initial_time = time;
     while (time < $initial_time + $timeout) {
         $str = $self->serial_text();
         for my $r (@$regexp) {
-            if (ref $r eq 'Regexp') {
-                $matched = $str =~ $r;
-            }
-            else {
-                $matched = $str =~ m/$r/;
-            }
+            $matched = ref $r eq 'Regexp' ? $str =~ $r : $str =~ m/$r/;
             if ($matched) {
                 $regexp = "$r";
                 last;
@@ -972,9 +929,7 @@ sub set_reference_screenshot {
 
 sub similiarity_to_reference {
     my ($self, $args) = @_;
-    if (!$self->reference_screenshot || !$self->last_image) {
-        return {sim => 10000};
-    }
+    return {sim => 10000} if (!$self->reference_screenshot || !$self->last_image);
     return {sim => $self->reference_screenshot->similarity($self->last_image)};
 }
 
@@ -1016,10 +971,7 @@ sub set_tags_to_assert {
         @tags = sort keys %h;
     }
     $mustmatch = join(',', @tags);
-
-    if (!@$needles) {
-        bmwqemu::diag("NO matching needles for $mustmatch");
-    }
+    bmwqemu::fctinfo "NO matching needles for $mustmatch" unless @$needles;
 
     $self->set_assert_screen_timeout($timeout);
     $self->assert_screen_fails([]);
@@ -1034,7 +986,7 @@ sub set_tags_to_assert {
 
 sub set_assert_screen_timeout {
     my ($self, $timeout) = @_;
-    return bmwqemu::diag('set_assert_screen_timeout called with non-numeric timeout') unless looks_like_number($timeout);
+    return bmwqemu::fctwarn('set_assert_screen_timeout called with non-numeric timeout') unless looks_like_number($timeout);
     $self->assert_screen_deadline(time + $timeout);
 }
 
@@ -1042,13 +994,6 @@ sub _time_to_assert_screen_deadline {
     my ($self) = @_;
 
     return $self->assert_screen_deadline - time;
-}
-
-sub reduce_deadline {
-    my ($self) = @_;
-
-    $self->assert_screen_deadline(time);
-    return;
 }
 
 sub _failed_screens_to_json {
@@ -1092,9 +1037,7 @@ sub check_asserted_screen {
     my ($self, $args) = @_;
 
     my $img = $self->last_image;
-    if (!$img) {    # no screenshot yet to search on
-        return;
-    }
+    return unless $img;    # no screenshot yet to search on
     my $watch     = OpenQA::Benchmark::Stopwatch->new();
     my $timestamp = $self->last_screenshot;
     my $n         = $self->_time_to_assert_screen_deadline;
@@ -1248,22 +1191,16 @@ sub verify_image {
     my $needles = needle::tags($mustmatch) || [];
 
     my ($foundneedle, $failed_candidates) = $img->search($needles, 0, 1);
-    if ($foundneedle) {
-        return {found => $foundneedle, candidates => $failed_candidates};
-    }
+    return {found      => $foundneedle, candidates => $failed_candidates} if $foundneedle;
     return {candidates => $failed_candidates};
 }
 
 sub retry_assert_screen {
     my ($self, $args) = @_;
 
-    if ($args->{reload_needles}) {
-        $self->reload_needles;
-    }
+    $self->reload_needles if $args->{reload_needles};
     # reset timeout otherwise continue wait_forneedle might just fail if stopped too long than timeout
-    if ($args->{timeout}) {
-        $self->set_assert_screen_timeout($args->{timeout});
-    }
+    $self->set_assert_screen_timeout($args->{timeout}) if $args->{timeout};
     $self->cont_vm;
     # do not need to retry in 5 seconds but contining SUT if continue_waitforneedle
     if ($args->{reload_needles}) {
@@ -1280,23 +1217,37 @@ sub new_ssh_connection {
     my %credentials = $self->get_ssh_credentials;
     $args{$_} //= $credentials{$_} foreach (keys(%credentials));
     $args{username} ||= 'root';
+    $args{port}     ||= 22;
     $args{keep_open} //= 0;
     my $connection_key;
 
     # e.g. using hyperv_intermediate host which is running Windows need to keep the connection.
     # Otherwise a mount point doesn't exists within the next command.
     if ($args{keep_open}) {
-        $connection_key = join(',', map { $_ . "=" . $args{$_} } qw(hostname username));
+        $connection_key = join(',', map { $_ . "=" . $args{$_} } qw(hostname username port));
         my $con = $self->{ssh_connections}->{$connection_key};
-        return $con if (defined($con));
+        if (defined($con)) {
+            # Check if we still can create channels on that connection
+            if (my $tmp_chan = $con->channel()) {
+                $tmp_chan->close();
+                bmwqemu::diag "Use existing SSH connection (key:$connection_key)";
+                return $con;
+            } else {
+                bmwqemu::diag "Close broken SSH connection (key:$connection_key)";
+                $con->disconnect();
+                delete $self->{ssh_connections}->{$connection_key};
+            }
+        }
     }
 
     my $ssh = Net::SSH2->new;
 
     # Retry multiple times, in case of the guest is not running yet
-    my $counter = $bmwqemu::vars{SSH_CONNECT_RETRY} // 5;
+    my $counter    = $bmwqemu::vars{SSH_CONNECT_RETRY} // 5;
+    my $con_pretty = "$args{username}\@$args{hostname}";
+    $con_pretty .= ":$args{port}" unless $args{port} == 22;
     while ($counter > 0) {
-        if ($ssh->connect($args{hostname})) {
+        if ($ssh->connect($args{hostname}, $args{port})) {
 
             if ($args{password}) {
                 $ssh->auth(username => $args{username}, password => $args{password});
@@ -1305,24 +1256,25 @@ sub new_ssh_connection {
                 # this relies on agent to be set up correctly
                 $ssh->auth_agent($args{username});
             }
-            bmwqemu::diag "SSH connection to $args{username}\@$args{hostname} established" if $ssh->auth_ok;
+            bmwqemu::diag "SSH connection to $con_pretty established" if $ssh->auth_ok;
             last;
         }
         else {
-            bmwqemu::diag "Could not connect to $args{username}\@$args{hostname}, Retrying after some seconds...";
+            bmwqemu::diag "Could not connect to $con_pretty, Retrying after some seconds...";
             sleep($bmwqemu::vars{SSH_CONNECT_RETRY_INTERVAL} // 10);
             $counter--;
             next;
         }
     }
-    OpenQA::Exception::SSHConnectionError->throw(error => "Error connecting to <$args{username}\@$args{hostname}>: $@") unless $ssh->auth_ok;
+    OpenQA::Exception::SSHConnectionError->throw(error => "Error connecting to <$con_pretty>: $@") unless $ssh->auth_ok;
 
     $self->{ssh_connections}->{$connection_key} = $ssh if ($args{keep_open});
     return $ssh;
 }
 
 =head2 get_ssh_credentials
-Should return a hash with the keys: C<host, username, password>
+Should return a hash with the keys: C<hostname, username, password, port>
+The keys port and username are optional and default to 22 and 'root', respectively.
 =cut
 sub get_ssh_credentials {
     return;
@@ -1336,9 +1288,7 @@ sub start_ssh_serial {
 
     my $ssh  = $self->{serial}      = $self->new_ssh_connection(%args);
     my $chan = $self->{serial_chan} = $ssh->channel();
-    if (!$chan) {
-        $ssh->die_with_error("Unable to establish SSH channel for serial console");
-    }
+    $ssh->die_with_error("Unable to establish SSH channel for serial console") unless $chan;
     $chan->blocking(0);
     $chan->pty(1);
     $chan->ext_data('merge');
@@ -1355,7 +1305,7 @@ sub check_ssh_serial {
     return 0 unless $ssh_socket == $fh;
 
     if ($write) {
-        bmwqemu::diag('SSH serial: setup error: socket has been wrongly selected for writing');
+        bmwqemu::fctwarn 'SSH serial: setup error: socket has been wrongly selected for writing';
         return 1;
     }
 
@@ -1373,7 +1323,7 @@ sub check_ssh_serial {
     my ($error_code, $error_name, $error_string) = $ssh->error;
     return 1 if $error_code == LIBSSH2_ERROR_EAGAIN;
 
-    bmwqemu::diag("ssh serial: unable to read: $error_string (error code: $error_code) - closing connection");
+    bmwqemu::fctwarn "ssh serial: unable to read: $error_string (error code: $error_code) - closing connection";
     $self->stop_ssh_serial();
     return 1;
 }

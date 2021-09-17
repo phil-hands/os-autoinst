@@ -1,9 +1,10 @@
 #!/usr/bin/perl
 # Copyright © 2019 SUSE LLC
 
-use strict;
-use warnings;
-use Test::More;
+use Test::Most;
+use FindBin '$Bin';
+use lib "$Bin/../external/os-autoinst-common/lib";
+use OpenQA::Test::TimeLimit '5';
 use consoles::serial_screen;
 
 my $screen = consoles::serial_screen->new('read', 'write');

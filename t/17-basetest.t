@@ -1,14 +1,13 @@
 #!/usr/bin/perl
 
-use strict;
-use warnings;
+use Test::Most;
+use FindBin '$Bin';
+use lib "$Bin/../external/os-autoinst-common/lib";
+use OpenQA::Test::TimeLimit '5';
 use Test::MockModule;
-use Test::More;
 use Test::Fatal;
-use Test::Exception;
 use Test::Output qw(combined_like);
 use File::Basename;
-use FindBin '$Bin';
 use Mojo::File 'tempdir';
 use Mojo::Util qw(scope_guard);
 
@@ -55,7 +54,7 @@ subtest modules_test => sub {
     $bmwqemu::vars{INCLUDE_MODULES} = 'bar,baz,foo';
     ok($basetest->is_applicable, 'a passlisted module shows up');
     $bmwqemu::vars{EXCLUDE_MODULES} = 'foo';
-    ok(!$basetest->is_applicable, 'passlisted modules are overriden by blocklist');
+    ok(!$basetest->is_applicable, 'passlisted modules are overridden by blocklist');
 };
 
 subtest parse_serial_output => sub {
@@ -81,6 +80,13 @@ subtest parse_serial_output => sub {
     $basetest->parse_serial_output_qemu();
     is($basetest->{result}, undef, 'test result untouched without match');
     is($message,            undef, 'test details do not have extra message');
+
+    $basetest->{serial_failures} = [
+        {type => 'info', message => 'CPU soft lockup detected', pattern => qr/Serial/},
+    ];
+    $basetest->parse_serial_output_qemu();
+    is($basetest->{result}, 'ok',                                                       'test result set to ok');
+    is($message,            'CPU soft lockup detected - Serial error: Serial to match', 'log message matches output');
 
     $basetest->{serial_failures} = [
         {type => 'soft', message => 'SimplePattern', pattern => qr/Serial/},

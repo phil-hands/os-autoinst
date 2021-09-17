@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2020 SUSE LLC
+# Copyright © 2012-2021 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -16,13 +16,11 @@
 
 package bmwqemu;
 
-use strict;
-use warnings;
+use Mojo::Base -strict;
 use autodie ':all';
-
+use Fcntl ':flock';
 use Time::HiRes qw(sleep gettimeofday);
 use IO::Socket;
-use Fcntl ':flock';
 use POSIX;
 use Carp;
 use Mojo::JSON qw(encode_json);
@@ -30,14 +28,14 @@ use Cpanel::JSON::XS ();
 use File::Path 'remove_tree';
 use Data::Dumper;
 use Mojo::Log;
-use Mojo::File;
-use File::Spec::Functions;
-use Exporter 'import';
+use Mojo::File qw(path);
 use POSIX 'strftime';
 use Term::ANSIColor;
 
+use Exporter 'import';
+
 our $VERSION;
-our @EXPORT_OK = qw(diag fileContent save_vars);
+our @EXPORT_OK = qw(diag fctres fctinfo fctwarn modstart save_vars);
 
 use backend::driver;
 require IPC::System::Simple;
@@ -74,7 +72,7 @@ sub result_dir { 'testresults' }
 
 sub logger { $logger //= Mojo::Log->new(level => 'debug', format => \&log_format_callback) }
 
-sub init_logger { logger->path(catfile(result_dir, 'autoinst-log.txt')) unless $direct_output }
+sub init_logger { logger->path(path(result_dir, 'autoinst-log.txt')) unless $direct_output }
 
 use constant STATE_FILE => 'base_state.json';
 
@@ -166,11 +164,6 @@ sub ensure_valid_vars {
     if ($gocrbin && !-x $gocrbin) {
         $gocrbin = undef;
     }
-    if ($vars{SUSEMIRROR} && $vars{SUSEMIRROR} =~ s{^(\w+)://}{}) {    # strip & check proto
-        if ($1 ne "http") {
-            die "only http mirror URLs are currently supported but found '$1'.";
-        }
-    }
 
     die "CASEDIR variable not set, unknown test case directory" if !defined $vars{CASEDIR};
     die "No scripts in $vars{CASEDIR}"                          if !-e "$vars{CASEDIR}";
@@ -191,10 +184,16 @@ our $backend;
 # util and helper functions
 
 sub log_format_callback {
-    my ($time, $level, @lines) = @_;
+    my ($time, $level, @items) = @_;
+
+    my $lines = join("\n", @items, '');
+
+    # ensure indentation for multi-line output
+    $lines =~ s/(?<!\A)^/  /gm;
+
     # Unfortunately $time doesn't have the precision we want. So we need to use Time::HiRes
     $time = gettimeofday;
-    return sprintf(strftime("[%FT%T.%%03d %Z] [$level] ", localtime($time)), 1000 * ($time - int($time))) . join("\n", @lines, '');
+    return sprintf(strftime("[%FT%T.%%03d %Z] [$level] ", localtime($time)), 1000 * ($time - int($time))) . $lines;
 }
 
 sub diag {
@@ -238,8 +237,8 @@ sub modstart {
     return;
 }
 
-use autotest '$current_test';
 sub current_test {
+    require autotest;
     return $autotest::current_test;
 }
 
@@ -287,16 +286,6 @@ sub log_call {
     }
     logger->debug('<<< ' . $fname . "($params)");
     return;
-}
-
-sub fileContent {
-    my ($fn) = @_;
-    no autodie 'open';
-    open(my $fd, "<", $fn) or return;
-    local $/;
-    my $result = <$fd>;
-    close($fd);
-    return $result;
 }
 
 # util and helper functions end
