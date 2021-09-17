@@ -2,6 +2,7 @@ Source: os-autoinst
 Section: devel
 Priority: optional
 Maintainer: Hideki Yamane <henrich@debian.org>
+Uploaders: Philip Hands <phil@hands.com>
 Build-Depends: debhelper-compat (= 13), pkg-config, perltidy,
                cmake,
                ninja-build,
