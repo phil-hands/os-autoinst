@@ -33,6 +33,19 @@ A single combined diff, containing all the changes, follows.
  # Copyright (c) 2013-2016 SUSE LLC
  #
  # Permission is hereby granted, free of charge, to any person obtaining a copy
+--- os-autoinst-4.6.1632799442.f77d4e1.orig/systemd/os-autoinst-openvswitch.service.in
++++ os-autoinst-4.6.1632799442.f77d4e1/systemd/os-autoinst-openvswitch.service.in
+@@ -3,8 +3,8 @@
+ # systemctl start os-autoinst-openvswitch.service
+ [Unit]
+ Description=os-autoinst openvswitch helper
+-BindsTo=openvswitch.service
+-After=openvswitch.service network.target
++BindsTo=openvswitch-switch.service
++After=openvswitch-switch.service network.target
+ Before=openqa-worker.target
+ 
+ [Service]
 --- os-autoinst-4.6.1632799442.f77d4e1.orig/t/data/bootmenu-ocr.ref.json
 +++ os-autoinst-4.6.1632799442.f77d4e1/t/data/bootmenu-ocr.ref.json
 @@ -19,7 +19,7 @@
