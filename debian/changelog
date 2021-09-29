@@ -1,5 +1,6 @@
 os-autoinst (4.6.1632799442.f77d4e1-1) UNRELEASED; urgency=medium
 
+  * refer to openvswitch-switch.service (Closes: #983097)
   * set myself as maintainer
   * switch to dgit-maint-merged workflow
   * New upstream release.
