@@ -14,6 +14,17 @@ version 1.2.3, you could use:
 (If you have dgit, use `dgit clone foo`, rather than plain `git clone`.)
 
 A single combined diff, containing all the changes, follows.
+--- os-autoinst-4.6.1632799442.f77d4e1.orig/CMakeLists.txt
++++ os-autoinst-4.6.1632799442.f77d4e1/CMakeLists.txt
+@@ -177,7 +177,7 @@ install(
+     DESTINATION "${CMAKE_INSTALL_BINDIR}"
+     PERMISSIONS ${EXECUTABLE_PERMISSIONS}
+ )
+-foreach (FILE README.asciidoc COPYING ${GENERATED_DOC_FILES})
++foreach (FILE README.asciidoc ${GENERATED_DOC_FILES})
+     install(FILES "${FILE}" DESTINATION "${OS_AUTOINST_DOC_DIR}")
+ endforeach ()
+ foreach (FILE ${PERL_FILES} ${MISC_FILES})
 --- os-autoinst-4.6.1632799442.f77d4e1.orig/crop.py
 +++ os-autoinst-4.6.1632799442.f77d4e1/crop.py
 @@ -1,4 +1,4 @@
