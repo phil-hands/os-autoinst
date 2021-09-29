@@ -1,11 +1,11 @@
-os-autoinst (4.6.1632799442.f77d4e1-1) UNRELEASED; urgency=medium
+os-autoinst (4.6.1632799442.f77d4e1-1) unstable; urgency=medium
 
   * refer to openvswitch-switch.service (Closes: #983097)
+  * New upstream release (Closes: #994268)
   * set myself as maintainer
   * switch to dgit-maint-merged workflow
-  * New upstream release.
 
- -- Philip Hands <phil@hands.com>  Wed, 29 Sep 2021 11:28:14 +0200
+ -- Philip Hands <phil@hands.com>  Wed, 29 Sep 2021 15:39:23 +0200
 
 os-autoinst (4.6.1604525166.912dfbd-0.3) unstable; urgency=medium
 
