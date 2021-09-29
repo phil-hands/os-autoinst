@@ -14,35 +14,16 @@ version 1.2.3, you could use:
 (If you have dgit, use `dgit clone foo`, rather than plain `git clone`.)
 
 A single combined diff, containing all the changes, follows.
---- os-autoinst-4.6.1604525166.912dfbd.orig/Makefile.am
-+++ os-autoinst-4.6.1604525166.912dfbd/Makefile.am
-@@ -4,7 +4,6 @@ COVERAGE_THRESHOLD = 30.1
- 
- doc_DATA = \
- 	README.asciidoc \
--	COPYING \
- 	doc/basetest.html \
- 	doc/testapi.html
- 
-@@ -218,7 +217,7 @@ check-doc: check-doc-testapi
- check-doc-testapi:
- 	command -v podspell >/dev/null || (echo "Missing podspell"; exit 2)
- 	command -v spell >/dev/null || (echo "Missing spell"; exit 2)
--	[ -z "$$(podspell testapi.pm | spell)" ]
-+	[ -z "$$(podspell testapi.pm | spell | sed -e s/{VM,kvm,deselected}// )" ]
- 
- clean-local:
- 	@if test -e ppmclibs/Makefile; then $(MAKE) -C ppmclibs distclean; fi
---- os-autoinst-4.6.1604525166.912dfbd.orig/crop.py
-+++ os-autoinst-4.6.1604525166.912dfbd/crop.py
+--- os-autoinst-4.6.1632799442.f77d4e1.orig/crop.py
++++ os-autoinst-4.6.1632799442.f77d4e1/crop.py
 @@ -1,4 +1,4 @@
 -#!/usr/bin/env python
 +#!/usr/bin/python3
  # Copyright (c) 2013-2016 SUSE LLC
  #
  # Permission is hereby granted, free of charge, to any person obtaining a copy
---- os-autoinst-4.6.1604525166.912dfbd.orig/t/data/bootmenu-ocr.ref.json
-+++ os-autoinst-4.6.1604525166.912dfbd/t/data/bootmenu-ocr.ref.json
+--- os-autoinst-4.6.1632799442.f77d4e1.orig/t/data/bootmenu-ocr.ref.json
++++ os-autoinst-4.6.1632799442.f77d4e1/t/data/bootmenu-ocr.ref.json
 @@ -19,7 +19,7 @@
              "type": "ocr",
              "width": 100,
@@ -52,11 +33,11 @@ A single combined diff, containing all the changes, follows.
          }
      ],
      "tags": [
---- os-autoinst-4.6.1604525166.912dfbd.orig/tools/check_coverage
-+++ os-autoinst-4.6.1604525166.912dfbd/tools/check_coverage
+--- os-autoinst-4.6.1632799442.f77d4e1.orig/tools/check_coverage
++++ os-autoinst-4.6.1632799442.f77d4e1/tools/check_coverage
 @@ -1,4 +1,4 @@
 -#!/usr/bin/env perl
 +#!/usr/bin/perl
  
- use strict;
- use warnings;
+ use Mojo::Base -strict;
+ use autodie;
