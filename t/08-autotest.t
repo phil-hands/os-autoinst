@@ -1,14 +1,15 @@
 #!/usr/bin/perl
 
-use strict;
-use warnings;
+use Test::Most;
 
-use Test::More;
+use FindBin '$Bin';
+use lib "$Bin/../external/os-autoinst-common/lib";
+use OpenQA::Test::TimeLimit '5';
 use Test::Output qw(stderr_like combined_from);
+use Test::Exception;
 use Test::Fatal;
 use Test::MockModule;
 use File::Basename ();
-use FindBin '$Bin';
 use File::Path 'rmtree';
 
 use autotest;
@@ -29,8 +30,10 @@ qr/loadtest needs a script below.*is not/,
   'loadtest outputs on stderr';
 
 sub loadtest {
-    my ($test, $args) = @_;
-    stderr_like { autotest::loadtest "tests/$test.pm" } qr@scheduling $test#?[0-9]* tests/$test.pm|$test already scheduled@, \$args;
+    my ($test, $msg) = @_;
+    my $filename = $test =~ /\.p[my]$/ ? $test : $test . '.pm';
+    $test =~ s/\.p[my]//;
+    stderr_like { autotest::loadtest "tests/$filename" } qr@scheduling $test#?[0-9]* tests/$test|$test already scheduled@, $msg;
 }
 
 sub fake_send {
@@ -329,6 +332,19 @@ my $sharedir = '/home/tux/.local/lib/openqa/share';
 is(autotest::parse_test_path("$sharedir/tests/sle/tests/x11/firefox.pm"),        'x11');
 is(autotest::parse_test_path("$sharedir/tests/sle/tests/x11/toolkits/motif.pm"), 'x11/toolkits');
 is(autotest::parse_test_path("$sharedir/factory/other/sysrq.pm"),                'other');
+
+subtest 'load test successfully when CASEDIR is a relative path' => sub {
+    symlink($bmwqemu::vars{CASEDIR}, 'foo');
+    $bmwqemu::vars{CASEDIR} = 'foo';
+    loadtest 'start';
+};
+
+pass autotest::loadtest('tests/test.py'), 'can load python test module at all';
+loadtest 'test.py', 'we can also parse python test modules';
+
+stderr_like {
+    throws_ok { autotest::loadtest 'tests/faulty.py' } qr/py_eval raised an exception/, 'dies on Python exception';
+} qr/Traceback.*No module named.*thismoduleshouldnotexist.*/s, 'Python traceback logged';
 
 done_testing();
 

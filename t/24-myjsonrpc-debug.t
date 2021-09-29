@@ -16,15 +16,16 @@
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 
 
-use strict;
-use warnings;
+use Test::Most;
+use FindBin '$Bin';
+use lib "$Bin/../external/os-autoinst-common/lib";
+use OpenQA::Test::TimeLimit '5';
 use Socket;
 BEGIN {
     $ENV{PERL_MYJSONRPC_DEBUG} = 1;
 }
 use myjsonrpc;
 
-use Test::More;
 use Test::Warnings qw(warnings :report_warnings);
 
 no warnings 'redefine';

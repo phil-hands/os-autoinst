@@ -1,4 +1,7 @@
 #!/usr/bin/perl
+
+# Copyright (C) 2016-2020 SUSE LLC
+#
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
 # the Free Software Foundation; either version 2 of the License, or
@@ -12,7 +15,10 @@
 # You should have received a copy of the GNU General Public License along
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 use 5.018;
-use warnings;
+use Test::Most;
+use FindBin '$Bin';
+use lib "$Bin/../external/os-autoinst-common/lib";
+use OpenQA::Test::TimeLimit '5';
 use Carp 'confess';
 use English -no_match_vars;
 use POSIX qw( :sys_wait_h sigprocmask sigsuspend mkfifo);
@@ -23,9 +29,7 @@ use File::Temp 'tempfile';
 use Mojo::Log;
 use Mojo::JSON qw( encode_json decode_json );
 
-use Test::More;
 use Test::Warnings ':report_warnings';
-use FindBin '$Bin';
 my $main_pid = $$;
 
 use consoles::virtio_terminal;
@@ -57,8 +61,8 @@ my $C0_ETX                 = "\cC";
 my $C1_control_code        = qq(\eQ\n);
 my $US_keyboard_data       = <<'FIN.';
 !@\#$%^&*()-_+={}[]|:;"'<>,.?/~`
-abcdefghijklmnopqrstuwxyz
-ABCDEFGHIJKLMNOPQRSTUWXYZ
+abcdefghijklmnopqrstuvwxyz
+ABCDEFGHIJKLMNOPQRSTUVWXYZ
 0123456789
 FIN.
 my $stop_code_data        = "FIN.\n";
@@ -171,10 +175,10 @@ sub fake_terminal {
         exit(1);
     };
 
-    # Test::More does not support forking, but if these tests fail it should
+    # Test::Most does not support forking, but if these tests fail it should
     # cause the child to return a non zero exit code which will cause the
     # parent to fail as well
-    my $tb = Test::More->builder;
+    my $tb = Test::Most->builder;
     $tb->reset;
 
     try_write($fd_w, $login_prompt_data);
@@ -234,7 +238,7 @@ sub is_matched {
 }
 
 sub test_terminal_directly {
-    my $tb = Test::More->builder;
+    my $tb = Test::Most->builder;
     $tb->reset;
 
     my $term = consoles::virtio_terminal->new('unit-test-console', {tty => 3});
@@ -274,7 +278,7 @@ sub test_terminal_directly {
         no_regex    => 1,
         buffer_size => 256
     );
-    report_child_test(is => length($result->{string}), 256, 'direct: returned data is same length as buffer');
+    report_child_test(is   => length($result->{string}), 256,                               'direct: returned data is same length as buffer');
     report_child_test(like => $result->{string}, qr/\Q$US_keyboard_data\E$stop_code_data$/, 'direct: read a large amount of data with small ring buffer');
     type_string($next_test);
 
@@ -297,9 +301,6 @@ sub test_terminal_directly {
         'direct: trailing data is carried over to next read');
     type_string($next_test);
 
-    #ok($scrn->read_until(qr/$stop_code_data$/, $timeout, record_output => 1)->{matched},
-    #   'direct: record a huge amount of data');
-
     my $res;
     do {
         $res = $scrn->peak();
@@ -316,17 +317,14 @@ sub test_terminal_directly {
 }
 
 sub test_terminal_disabled {
-    my $tb = Test::More->builder;
+    my $tb = Test::Most->builder;
     $tb->reset;
 
     testapi::set_var('VIRTIO_CONSOLE', 0);
 
     my $term = consoles::virtio_terminal->new('unit-test-console', {});
-    $term->activate;
-}
-
-sub test_terminal_through_testapi {
-    ...;
+    eval { $term->activate };
+    die "Expected message about unavailable terminal" unless $@ =~ /no virtio-serial.*available/;
 }
 
 # Called after waitpid to check child's exit
@@ -346,7 +344,7 @@ sub check_child {
 # The virtio_terminal expects the socket to be ready by the time it is activated
 # so wait for fake terminal to create socket and emit SIGCONT. Sigsuspend only
 # returns if a signal is received which has a handler set. We must initially
-# block the signal incase SIGCONT is emitted before we reach sigsuspend.
+# block the signal in case SIGCONT is emitted before we reach sigsuspend.
 my $pipe_in  = $socket_path . ".in";
 my $pipe_out = $socket_path . ".out";
 
@@ -375,13 +373,13 @@ check_child('Fake terminal');
 waitpid($tpid, 0);
 check_child('Direct test VIRTIO_CONSOLE not set');
 waitpid($tpid2, 0);
-check_child('Direct test with VIRTIO_CONSOLE=0', 255);
+check_child('Direct test with VIRTIO_CONSOLE=0', 0);
 my $child_tests = retrieve_child_tests();
 for my $pid (sort keys %$child_tests) {
     my $tests = $child_tests->{$pid};
     for my $test (@$tests) {
         my ($method, @args) = @$test;
-        if (my $sub = Test::More->can($method)) {
+        if (my $sub = Test::Most->can($method)) {
             if ($method eq 'like') {
                 $args[1] = qr{$args[1]};
             }

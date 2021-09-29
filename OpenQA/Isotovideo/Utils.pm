@@ -1,4 +1,4 @@
-# Copyright © 2018-2020 SUSE LLC
+# Copyright © 2018-2021 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -16,9 +16,9 @@
 package OpenQA::Isotovideo::Utils;
 use Mojo::Base -base;
 use Mojo::URL;
+use Mojo::File qw(path);
 
 use Exporter 'import';
-use File::Spec;
 use Cwd;
 use bmwqemu;
 use Try::Tiny;
@@ -59,7 +59,7 @@ sub checkout_git_repo_and_branch {
 
     my $branch      = $url->fragment;
     my $clone_url   = $url->fragment(undef)->to_string;
-    my $local_path  = $url->path->parts->[-1] =~ s/.git//r;
+    my $local_path  = $url->path->parts->[-1] =~ s/\.git$//r;
     my $clone_cmd   = 'env GIT_SSH_COMMAND="ssh -oBatchMode=yes" git clone';
     my $clone_args  = "--depth $args{clone_depth}";
     my $branch_args = '';
@@ -93,7 +93,7 @@ sub checkout_git_repo_and_branch {
                 $return_code = $?;
                 bmwqemu::diag "git fetch: @out";
                 die "Unable to fetch Git repository '$dir' specified via $dir_variable (see log for details)" unless $return_code == 0;
-                die "Could not find '$branch' in complete history" if grep /remote: Total 0/, @out;
+                die "Could not find '$branch' in complete history in cloned Git repository '$dir'" if grep /remote: Total 0/, @out;
             }
             qx{git -C $local_path checkout $branch};
             die "Unable to checkout branch '$branch' in cloned Git repository '$dir'" unless $? == 0;
@@ -105,7 +105,7 @@ sub checkout_git_repo_and_branch {
     else {
         bmwqemu::diag "Skipping to clone '$clone_url'; $local_path already exists";
     }
-    return $bmwqemu::vars{$dir_variable} = File::Spec->rel2abs($local_path);
+    return $bmwqemu::vars{$dir_variable} = path($local_path)->to_abs->to_string;
 }
 
 =head2 checkout_git_refspec
@@ -197,23 +197,24 @@ sub load_test_schedule {
     my @oldINC = @INC;
     unshift @INC, $bmwqemu::vars{CASEDIR} . '/lib';
     if ($bmwqemu::vars{SCHEDULE}) {
-        bmwqemu::diag 'Enforced test schedule by \'SCHEDULE\' variable in action';
+        unshift @INC, '.' unless path($bmwqemu::vars{CASEDIR})->is_abs;
+        bmwqemu::fctinfo 'Enforced test schedule by \'SCHEDULE\' variable in action';
         $bmwqemu::vars{INCLUDE_MODULES} = undef;
-        autotest::loadtest($_ . '.pm') foreach split(',', $bmwqemu::vars{SCHEDULE});
+        autotest::loadtest($_ =~ qr/\./ ? $_ : $_ . '.pm') foreach split(/[, ]+/, $bmwqemu::vars{SCHEDULE});
         $bmwqemu::vars{INCLUDE_MODULES} = 'none';
     }
     my $productdir = $bmwqemu::vars{PRODUCTDIR};
-    my $main_path  = File::Spec->catfile($productdir, 'main.pm');
+    my $main_path  = path($productdir, 'main.pm');
     try {
         if (-e $main_path) {
             unshift @INC, '.';
             require $main_path;
         }
-        elsif (!File::Spec->file_name_is_absolute($productdir) && -e File::Spec->catfile($bmwqemu::vars{CASEDIR}, $main_path)) {
-            require File::Spec->catfile($bmwqemu::vars{CASEDIR}, $main_path);
+        elsif (!path($productdir)->is_abs && -e path($bmwqemu::vars{CASEDIR}, $main_path)) {
+            require(path($bmwqemu::vars{CASEDIR}, $main_path)->to_string);
         }
         elsif (!$bmwqemu::vars{SCHEDULE}) {
-            die '\'SCHEDULE\' not set and ' . $productdir . '/main.pm not found, need one of both';
+            die "'SCHEDULE' not set and $main_path not found, need one of both";
         }
     }
     catch {
@@ -225,7 +226,7 @@ sub load_test_schedule {
     @INC = @oldINC;
 
     if ($bmwqemu::vars{_EXIT_AFTER_SCHEDULE}) {
-        bmwqemu::diag 'Early exit has been requested with _EXIT_AFTER_SCHEDULE. Only evaluating test schedule.';
+        bmwqemu::fctinfo 'Early exit has been requested with _EXIT_AFTER_SCHEDULE. Only evaluating test schedule.';
         exit 0;
     }
 }

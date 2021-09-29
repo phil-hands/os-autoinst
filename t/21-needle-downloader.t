@@ -1,11 +1,12 @@
 #!/usr/bin/perl
 
-use strict;
-use warnings;
+use Test::Most;
 
+use FindBin '$Bin';
+use lib "$Bin/../external/os-autoinst-common/lib";
+use OpenQA::Test::TimeLimit '5';
 use File::Touch;
 use File::Path qw(make_path remove_tree);
-use Test::More;
 use Test::MockModule;
 use Test::Warnings ':report_warnings';
 use Test::Output 'stderr_like';

@@ -1,19 +1,17 @@
 #!/usr/bin/perl
 
-use strict;
-use warnings;
+use Test::Most;
+use Mojo::Base -signatures;
+use FindBin '$Bin';
+use lib "$Bin/../external/os-autoinst-common/lib";
+use OpenQA::Test::TimeLimit '5';
 use Cwd 'abs_path';
 use Test::Exception;
 use Test::Output qw(combined_like stderr_like);
-use Test::More;
 use Test::Warnings qw(warning :report_warnings);
 use File::Basename;
 use File::Path 'make_path';
 use File::Temp qw(tempdir);
-
-# optional but very useful
-eval 'use Test::More::Color';
-eval 'use Test::More::Color "foreground"';
 
 BEGIN {
     $bmwqemu::vars{DISTRI}  = "unicorn";
@@ -22,6 +20,13 @@ BEGIN {
 
 use needle;
 use cv;
+
+sub _cmp_similarity ($area, $expected_similarity) {
+    my $similarity = delete $area->{similarity};
+    my $difference = abs($similarity - $expected_similarity);
+    cmp_ok $difference, '<', '0.01', 'similarity within tolerance'
+      or diag explain "actual similarity: $similarity, expected similarity: $expected_similarity";
+}
 
 throws_ok(
     sub {
@@ -113,22 +118,11 @@ $img1   = tinycv::read($data_dir . 'console.test.png');
 $needle = needle->new('console.ref.json');
 ($res, $cand) = $img1->search($needle);
 ok(!defined $res, "no match different console screenshots");
-# prevent tiny resolution differences to fail the test
-$cand->[0]->{area}->[0]->{similarity} = sprintf "%.3f", $cand->[0]->{area}->[0]->{similarity};
-is_deeply(
-    $cand->[0]->{area},
-    [
-        {
-            h          => 160,
-            w          => 645,
-            y          => 285,
-            result     => 'fail',
-            similarity => '0.946',
-            x          => 190
-        }
-    ],
-    'candidate is almost true'
-);
+subtest 'candidate is almost true' => sub {
+    my $areas = $cand->[0]->{area};
+    _cmp_similarity $areas->[0], 0.945;
+    is_deeply $areas, [{h => 160, w => 645, x => 190, y => 285, result => 'fail'}], 'coordinates/result';
+};
 
 $img1   = tinycv::read($data_dir . 'instdetails.test.png');
 $needle = needle->new('instdetails.ref.json');
@@ -228,15 +222,37 @@ ok(!defined $res, "the contrast is just too different");
 
 $img1   = tinycv::read($data_dir . "xterm-started-20141204.test.png");
 $needle = needle->new("xterm-started-20141204.json");
-$res    = $img1->search($needle, 0, 0.7);
+($res, $cand) = $img1->search($needle, 0, 0.7);
 
-ok(defined $res, "xterm basically the same");
+ok !defined $res, 'xterm on GNOME is more blurry';
+subtest 'we find the xterm though' => sub {
+    my $area = $cand->[0]->{area}->[1];
+    _cmp_similarity $area, 0.905881691408007;
+    is_deeply $area, {x => 127, w => 39, y => 76, h => 18, result => 'fail'}, 'coordinates/result';
+};
 
 $img1   = tinycv::read($data_dir . "pkcon-proceed-prompt-20141205.test.png");
 $needle = needle->new("pkcon-proceed-prompt-20141205.json");
-$res    = $img1->search($needle, 0, 0.7);
+($res, $cand) = $img1->search($needle, 0, 0.7);
 
-ok(defined $res, "the prompt is the same to the human eye");
+ok(!defined $res, "the prompt is the same to the human eye, but it differs in shades of gray");
+# the value varies between 92.9 and 92.8 dependending on used libraries
+$cand->[0]->{area}->[0]->{similarity} = int($cand->[0]->{area}->[0]->{similarity} * 100 + 0.5);
+is_deeply(
+    $cand->[0]->{area},
+    [
+        {
+            similarity => 93,
+            x          => 17,
+            w          => 237,
+            result     => 'fail',
+            y          => 326,
+            h          => 10
+
+        },
+    ],
+    'offered for needle recreation though'
+);
 
 $img1   = tinycv::read($data_dir . "displaymanager-sle12.test.png");
 $needle = needle->new("displaymanager-sle12.json");
@@ -328,6 +344,12 @@ is($res->{area}->[-1]->{w}, 17);
 is($res->{area}->[-1]->{h}, 12);
 is($res->{area}->[-1]->{y}, 260);
 is($res->{area}->[-1]->{x}, 313);
+
+$img1   = tinycv::read($data_dir . "select_patterns.test.png");
+$needle = needle->new("select_patterns.json");
+$res    = $img1->search($needle);
+
+ok(!defined $res, "the green mark is unselected");
 
 $img1   = tinycv::read($data_dir . "other-desktop-dvd-20140904.test.png");
 $needle = needle->new("other-desktop-dvd-20140904.json");
@@ -442,6 +464,16 @@ subtest 'workaround property' => sub {
     is($workaround_hash_needle->get_property_value("test"),             undef,                                                "no test value");
     is($no_workaround_needle->get_property_value("workaround"),         undef,                                                "no workaround property");
     is($no_workaround_needle->get_property_value("glossy"),             undef, "glossy property is a string, has no value");
+};
+
+subtest 'clarify error message when needles directory does not exist' => sub {
+    $bmwqemu::vars{CASEDIR}     = '/tmp/foo';
+    $bmwqemu::vars{PRODUCTDIR}  = '/tmp/boo/products/boo';
+    $bmwqemu::vars{NEEDLES_DIR} = undef;
+    throws_ok { needle::init } qr/Can't init needles from \/tmp\/boo\/products\/boo\/needles at.*/, 'do not combine CASEDIR when the default needles directory is an absolute path';
+
+    $bmwqemu::vars{PRODUCTDIR} = 'boo/products/boo';
+    throws_ok { needle::init } qr/Can't init needles from boo\/products\/boo\/needles;.*\/tmp\/foo\/boo\/products\/boo\/needles/, 'combine CASEDIR when the default needles directory is a relative path';
 };
 
 done_testing();

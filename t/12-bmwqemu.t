@@ -1,6 +1,6 @@
 #!/usr/bin/perl
 
-# Copyright (C) 2017-2020 SUSE LLC
+# Copyright (C) 2017-2021 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -15,17 +15,19 @@
 # You should have received a copy of the GNU General Public License along
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 
-use 5.018;
-use warnings;
-use Test::More;
-use Test::Exception;
+use Test::Most;
+use FindBin '$Bin';
+use lib "$Bin/../external/os-autoinst-common/lib";
+use OpenQA::Test::TimeLimit '5';
 use Test::Output 'stderr_like';
 use File::Temp 'tempdir';
 use File::Basename;
 use File::Path 'make_path';
 use Cwd 'abs_path';
-use Mojo::JSON;    # booleans
+use Mojo::File qw(path);
+use Mojo::JSON qw(decode_json);
 use Cpanel::JSON::XS ();
+use Test::Warnings qw(:report_warnings);
 
 my $toplevel_dir = abs_path(dirname(__FILE__) . '/..');
 my $data_dir     = "$toplevel_dir/t/data";
@@ -64,6 +66,12 @@ subtest 'log_call' => sub {
         bmwqemu::log_call("bar\tbaz\rboo\n");
     }
     stderr_like(\&log_call_test_single, qr{\Q<<< main::log_call_test_single("bar\tbaz\rboo\n")}, 'log_call escapes special characters');
+
+    sub log_call_indent {
+        my $lines = ["a", ["b"]];
+        bmwqemu::log_call(test => $lines);
+    }
+    stderr_like(\&log_call_indent, qr{\Q<<< main::log_call_indent(test=[\E\n\Q    "a",\E\n\Q    [\E\n\Q      "b"\E\n\Q    ]\E\n\Q  ])}, 'log_call auto indentation');
 };
 
 subtest 'update_line_number' => sub {
@@ -133,10 +141,13 @@ subtest 'HDD variables sanity check' => sub {
     throws_ok { bmwqemu::_check_publish_vars } qr/HDD_1 also specified in PUBLISH/, 'overwriting source HDD is prevented';
 };
 
+my %new_json = (foo => 'bar', baz => 42);
+ok bmwqemu::save_json_file(\%new_json, 'new_json_file.json'), 'JSON file can be saved with save_json_file';
+is_deeply decode_json(path('new_json_file.json')->slurp), \%new_json, 'JSON file written with correct content';
 done_testing;
 
 END {
-    unlink 'vars.json';
+    unlink for qw(vars.json new_json_file.json);
 }
 
 1;

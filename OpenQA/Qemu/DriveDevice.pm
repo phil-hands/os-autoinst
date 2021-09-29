@@ -1,4 +1,4 @@
-# Copyright © 2018 SUSE LLC
+# Copyright © 2018-2021 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -24,7 +24,6 @@ package OpenQA::Qemu::DriveDevice;
 use Mojo::Base 'OpenQA::Qemu::MutParams';
 
 use OpenQA::Qemu::DrivePath;
-use bmwqemu 'diag';
 
 use constant DEVICE_POSTFIX    => '-device';
 use constant QEMU_IMAGE_FORMAT => 'qcow2';
@@ -95,10 +94,7 @@ sub node_name {
 sub _gen_node_name {
     my ($self, $pcount, $pid) = @_;
 
-    if ($pcount > 1) {
-        return $self->node_name . '-' . $pid;
-    }
-    return $self->node_name;
+    return $pcount > 1 ? $self->node_name . '-' . $pid : $self->node_name;
 }
 
 sub gen_cmdline {
@@ -139,9 +135,16 @@ sub gen_qemu_img_cmdlines {
 }
 
 sub gen_qemu_img_convert {
-    my ($self, $img_dir, $name) = @_;
+    my ($self, $img_dir, $name, $qemu_compress_qcow) = @_;
 
-    return ['convert', '-c', '-O', QEMU_IMAGE_FORMAT, $self->drive->file, "$img_dir/$name"];
+    # By compressing we are making the images self contained, i.e. they are
+    # portable by not requiring backing files referencing the openQA instance.
+    # Compressing takes longer but the transfer takes shorter amount of time.
+    my $compress = $qemu_compress_qcow;
+    my @cmd      = qw(convert);
+    push @cmd, qw(-c) if $compress;
+    push @cmd, ('-O', QEMU_IMAGE_FORMAT, $self->drive->file, "$img_dir/$name");
+    return \@cmd;
 }
 
 sub gen_unlink_list {

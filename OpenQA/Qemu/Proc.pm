@@ -1,4 +1,4 @@
-# Copyright © 2018-2020 SUSE LLC
+# Copyright © 2018-2021 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -187,11 +187,12 @@ sub configure_blockdevs {
         $size .= 'G' if defined($size);
 
         if (defined $backing_file) {
+            $backing_file = path($backing_file)->to_abs;
             # Handle files compressed as *.xz
             my ($name, $path, $ext) = fileparse($backing_file, ".xz");
             if ($ext =~ qr /.xz/) {
                 die 'unxz was not found in PATH' unless defined which('unxz');
-                bmwqemu::diag("Extract XZ compressed file");
+                bmwqemu::diag("Extracting XZ compressed file");
                 runcmd('nice', 'ionice', 'unxz', '-k', '-f', $backing_file);
                 $backing_file = $path . $name;
             }
@@ -218,8 +219,10 @@ sub configure_blockdevs {
 
     my $iso = $vars->{ISO};
     if ($iso) {
+        $iso = path($iso)->to_abs;
         my $size = $self->get_img_size($iso);
         if ($vars->{USBBOOT}) {
+            $size = $vars->{USBSIZEGB} . 'G' if $vars->{USBSIZEGB};
             my $drive = $bdc->add_iso_drive('usbstick', $iso, 'usb-storage', $size);
             $drive->bootindex(0) if $bootfrom ne "disk";
         }
@@ -231,7 +234,8 @@ sub configure_blockdevs {
     }
     my $is_first = 1;
     for my $k (sort grep { /^ISO_\d+$/ } keys %$vars) {
-        my $addoniso = $vars->{$k};
+        next unless $vars->{$k};
+        my $addoniso = path($vars->{$k})->to_abs;
         my $i        = $k;
         $i =~ s/^ISO_//;
 
@@ -277,7 +281,7 @@ sub configure_pflash {
           ->unit(0)
           ->readonly('on');
 
-        $fw = $vars->{UEFI_PFLASH_VARS};
+        $fw = path($vars->{UEFI_PFLASH_VARS})->to_abs;
         die 'Need UEFI_PFLASH_VARS with UEFI_PFLASH_CODE' unless $fw;
         $bdc->add_pflash_drive('pflash-vars', $fw, $self->get_img_size($fw))
           ->unit(1);
@@ -330,6 +334,7 @@ sub init_blockdev_images {
         die "init_blockdev_images: '@$qicmd' failed after $tries tries: $@" if $@;
     }
 
+    bmwqemu::diag('init_blockdev_images: Finished creating block devices');
     $self->blockdev_conf->mark_all_created();
 }
 
@@ -347,10 +352,10 @@ thing as performing an offline migration.
 
 =cut
 sub export_blockdev_images {
-    my ($self, $filter, $img_dir, $name) = @_;
+    my ($self, $filter, $img_dir, $name, $qemu_compress_qcow) = @_;
     my $count = 0;
 
-    for my $qicmd ($self->blockdev_conf->gen_qemu_img_convert($filter, $img_dir, $name)) {
+    for my $qicmd ($self->blockdev_conf->gen_qemu_img_convert($filter, $img_dir, $name, $qemu_compress_qcow)) {
         runcmd('nice', 'ionice', $self->qemu_img_bin, @$qicmd);
 
         my $img        = "$img_dir/$name";
@@ -401,8 +406,11 @@ sub exec_qemu {
     $process->on(
         collected => sub {
             $self->{_qemu_terminated} = 1;
-            bmwqemu::serialize_state(component => 'backend', msg => 'QEMU exited unexpectedly, see log for details')
-              unless $self->{_stopping};
+            unless ($self->{_stopping}) {
+                my $msg = 'QEMU exited unexpectedly, see log for details';
+                $msg = 'QEMU was killed due to the system being out of memory' if ($self->check_qemu_oom == 0);
+                bmwqemu::serialize_state(component => 'backend', msg => $msg);
+            }
         });
     $process->code(sub {
             $SIG{__DIE__} = undef;    # overwrite the default - just exit
@@ -426,6 +434,8 @@ sub stop_qemu {
 
 sub qemu_pid { shift->_process->process_id }
 
+sub check_qemu_oom { system("$bmwqemu::scriptdir/check_qemu_oom " . shift->qemu_pid); }    # uncoverable statement
+
 =head3 connect_qmp
 
 Connect to QEMU's QMP command socket so that we can control QEMU's execution
@@ -441,7 +451,7 @@ sub connect_qmp {
         condition => sub { $sk },
         or        => sub { die "Can't open QMP socket" },
         cb        => sub {
-            die 'QEMU terminated before QMP connection could be established' if $self->{_qemu_terminated};
+            die "QEMU terminated before QMP connection could be established. Check for errors below\n" if $self->{_qemu_terminated};
             $sk = IO::Socket::UNIX->new(
                 Type     => IO::Socket::UNIX::SOCK_STREAM,
                 Peer     => 'qmp_socket',
@@ -454,7 +464,6 @@ sub connect_qmp {
     binmode $sk;
     my $flags = fcntl($sk, Fcntl::F_GETFL, 0) or die "Can't get file status flags of QMP socket: $!\n";
     $flags = fcntl($sk, Fcntl::F_SETFL, $flags | Fcntl::O_NONBLOCK) or die "Can't set file status flags of QMP socket: $!\n";
-    bmwqemu::diag(sprintf("QMP socket: %d", fileno($sk)));
     return $sk;
 }
 

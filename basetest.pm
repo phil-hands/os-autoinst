@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2020 SUSE LLC
+# Copyright © 2012-2021 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -16,8 +16,7 @@
 
 package basetest;
 
-use strict;
-use warnings;
+use Mojo::Base -strict;
 use autodie ':all';
 
 use bmwqemu ();
@@ -392,7 +391,7 @@ sub runtest {
 
     $self->done();
     $self->{execution_time} = execution_time($starttime);
-    bmwqemu::diag(sprintf("||| finished %s %s at %s (%d s)", $name, $self->{category}, POSIX::strftime('%F %T', gmtime), $self->{execution_time}));
+    bmwqemu::diag(sprintf("||| finished %s %s (runtime: %d s)", $name, $self->{category}, $self->{execution_time}));
     return;
 }
 
@@ -705,14 +704,17 @@ sub parse_serial_output_qemu {
             my $type    = $regexp_table->{type};
 
             # Input parameters validation
-            die "Wrong type defined for serial failure. Only 'soft' or 'hard' allowed. Got: $type" if $type !~ /^soft|hard|fatal$/;
-            die "Message not defined for serial failure for the pattern: '$regexp', type: $type"   if !defined $message;
+            die "Wrong type defined for serial failure. Only 'info', 'soft', 'hard' or 'fatal' allowed. Got: $type" if $type !~ /^info|soft|hard|fatal$/;
+            die "Message not defined for serial failure for the pattern: '$regexp', type: $type"                    if !defined $message;
 
             # If you want to match a simple string please be sure that you create it with quotemeta
             if (!exists $regexp_matched{$regexp} and $line =~ /$regexp/) {
                 $regexp_matched{$regexp} = 1;
                 my $fail_type = 'softfail';
-                if ($type =~ 'hard|fatal') {
+                if ($type eq 'info') {
+                    $fail_type = 'ok';
+                }
+                elsif ($type =~ 'hard|fatal') {
                     $die                   = 1;
                     $fail_type             = 'fail';
                     $self->{fatal_failure} = $type eq 'fatal';

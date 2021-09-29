@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU General Public License along
 # with this program; if not, see <http://www.gnu.org/licenses/>.
 
-use strict;
-use warnings;
+use Mojo::Base -strict;
 # We need :no_end_test here because otherwise it would output a no warnings
 # test for each of the modules, but with the same test number
 use Test::Warnings qw(:no_end_test :report_warnings);
@@ -49,7 +48,7 @@ if (-d '.git' and which('git')) {
         my @all_git_files = qx{git ls-files};
         chomp(@all_git_files);
         my $files_to_skip = $Test::Strict::TEST_SKIP || [];
-        my %skip = map { $_ => undef } @$files_to_skip;
+        my %skip          = map { $_ => undef } @$files_to_skip;
         return map { $root . $_ } grep { !exists $skip{$_} } @all_git_files;    # Exclude files to skip
     }
 }

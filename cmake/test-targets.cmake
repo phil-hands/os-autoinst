@@ -30,12 +30,35 @@ else ()
     message(STATUS "Set YAMLLINT_PATH to the path of the yamllint executable to enable YAML syntax checks.")
 endif ()
 
+# add test for python code style
+find_program(BLACK_PATH black)
+if (BLACK_PATH)
+    add_test(
+        NAME test-local-python-style
+        COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tools/check-python-style" "${BLACK_PATH}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+else ()
+    message(STATUS "Set BLACK_PATH to the path of the black executable to enable python style checks.")
+endif ()
+
 # add tidy check
 add_test(
     NAME test-local-tidy
     COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tools/tidy" --check
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
 )
+
+find_program(SHELLCHECK_PATH shellcheck)
+if (SHELLCHECK_PATH)
+    add_test(
+        NAME test-local-shellcheck
+        COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tools/check-shellcheck" "${SHELLCHECK_PATH}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+else ()
+    message(STATUS "Set SHELLCHECK_PATH to the path of shellcheck to enable Shell style checks.")
+endif ()
 
 # add test for Perl syntax/style issues
 find_program(PERLCRITIC_PATH perlcritic)
@@ -85,8 +108,8 @@ if (PROVE_PATH)
         USES_TERMINAL
     )
 endif ()
-add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND} WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
-add_custom_target(check-pkg-build COMMAND ${CMAKE_CTEST_COMMAND} -E "test-local-.*" WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND} WORKING_DIRECTORY ${CMAKE_BINARY_DIR} USES_TERMINAL)
+add_custom_target(check-pkg-build COMMAND ${CMAKE_CTEST_COMMAND} -E "test-local-.*" WORKING_DIRECTORY ${CMAKE_BINARY_DIR} USES_TERMINAL)
 foreach (CUSTOM_TARGET test-perl-testsuite check check-pkg-build)
     add_dependencies(${CUSTOM_TARGET} symlinks)
 endforeach ()
@@ -119,11 +142,19 @@ if (COVER_PATH AND PROVE_PATH)
     add_dependencies(coverage symlinks)
     add_custom_target(
         coverage-codecov
-        COMMENT "Perl test suite coverage (codecov)"
+        COMMENT "Perl test suite coverage (codecov, if direct report uploading possible, e.g. within travis CI)"
         COMMAND "${COVER_PATH}" -report codecov "${CMAKE_CURRENT_BINARY_DIR}/cover_db"
         DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/cover_db"
     )
     add_dependencies(coverage-codecov symlinks)
+    add_custom_target(
+        coverage-codecovbash
+        COMMENT "Perl test suite coverage (codecovbash, useful if direct report upload not available)"
+        COMMAND "${COVER_PATH}" -report codecovbash "${CMAKE_CURRENT_BINARY_DIR}/cover_db"
+        DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/cover_db"
+    )
+    add_dependencies(coverage-codecovbash symlinks)
+
 else ()
     message(STATUS "Set COVER_PATH to the path of the cover executable to enable coverage computition of the Perl testsuite.")
 endif ()

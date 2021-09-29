@@ -1,4 +1,4 @@
-# Copyright © 2018 SUSE LLC
+# Copyright © 2018-2021 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -91,9 +91,7 @@ sub add_new_overlay {
     return add_existing_overlay(@_)->needs_creating(1);
 }
 
-sub del_overlay {
-    my ($self) = @_;
-}
+sub del_overlay { }
 
 sub _push_new_drive_dev {
     my ($self, $id, $drive, $model, $num_queues) = @_;
@@ -133,7 +131,7 @@ new overlay is created so that the existing qcow2 image is not modified.
 sub add_existing_drive {
     my ($self, $id, $file_name, $model, $size, $num_queues) = @_;
 
-    my $base_drive = $self->add_existing_base($id, $file_name, $size)->implicit(1);
+    my $base_drive = $self->add_existing_base($id, $file_name, $size)->implicit(1)->deduce_driver;
     my $overlay    = $self->add_new_overlay($id . OVERLAY_POSTFIX . '0', $base_drive);
 
     return $self->_push_new_drive_dev($id, $overlay, $model, $num_queues);
@@ -166,11 +164,9 @@ variables. See the OpenQA::Qemu::PFlashDevice class.
 =cut
 sub add_pflash_drive {
     my ($self, $id, $file_name, $size) = @_;
-    my $base_drive = $self->add_existing_base($id, $file_name, $size)
-      ->implicit(1)
-      ->driver($file_name =~ qr/\.qcow2$/ ? 'qcow2' : 'raw');
-    my $overlay = $self->add_new_overlay($id . OVERLAY_POSTFIX . '0', $base_drive);
-    my $pflash  = OpenQA::Qemu::PFlashDevice->new()
+    my $base_drive = $self->add_existing_base($id, $file_name, $size)->implicit(1)->deduce_driver;
+    my $overlay    = $self->add_new_overlay($id . OVERLAY_POSTFIX . '0', $base_drive);
+    my $pflash     = OpenQA::Qemu::PFlashDevice->new()
       ->id($id)
       ->drive($overlay);
 
@@ -245,11 +241,7 @@ sub revert_to_snapshot {
 
 sub for_each_drive {
     my ($self, $sub) = @_;
-
-    for my $drive (@{$self->_drives}) {
-        $sub->($drive);
-    }
-
+    $sub->($_) for @{$self->_drives};
     return $self;
 }
 
@@ -288,10 +280,10 @@ sub gen_qemu_img_commit {
 }
 
 sub gen_qemu_img_convert {
-    my ($self, $filter, $img_dir, $name) = @_;
+    my ($self, $filter, $img_dir, $name, $qemu_compress_qcow) = @_;
 
     return
-      map { $_->gen_qemu_img_convert($img_dir, $name) }
+      map { $_->gen_qemu_img_convert($img_dir, $name, $qemu_compress_qcow) }
       grep { $_->id =~ $filter } @{$self->_drives};
 }
 
@@ -328,8 +320,6 @@ sub from_map {
 }
 
 # See MutParams.pm
-sub has_state {
-    return scalar(@{shift->_drives});
-}
+sub has_state { scalar(@{shift->_drives}) }
 
 1;

@@ -1,0 +1,5 @@
+#!BuildTag: isotovideo:qemu-x86
+
+FROM opensuse/tumbleweed
+RUN zypper -n in os-autoinst-qemu-x86 && zypper clean
+ENTRYPOINT ["/usr/bin/isotovideo"]

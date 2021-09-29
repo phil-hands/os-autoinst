@@ -16,14 +16,14 @@
 
 package backend::svirt;
 
-use strict;
-use warnings;
+use Mojo::Base -strict;
 
 use base 'backend::virt';
 
 use File::Basename;
 use IO::Scalar;
 use Time::HiRes 'usleep';
+use bmwqemu;
 use testapi qw(get_var get_required_var check_var);
 
 use constant SERIAL_CONSOLE_DEFAULT_PORT   => 0;
@@ -82,7 +82,7 @@ sub do_stop_vm {
         if (check_var('VIRSH_VMM_FAMILY', 'hyperv')) {
             my $ps = 'powershell -Command';
             $self->run_ssh_cmd("$ps Stop-VM -Force -VMName $vmname -TurnOff");
-            $self->run_ssh_cmd("$ps Remove-VM -Force -VMName $vmname");
+            $self->run_ssh_cmd(qq($ps "\$ProgressPreference='SilentlyContinue'; Remove-VM -Force -VMName $vmname"));
         }
         else {
             my $virsh = 'virsh';
@@ -152,7 +152,7 @@ sub save_snapshot {
     if (check_var('VIRSH_VMM_FAMILY', 'hyperv')) {
         my $ps = 'powershell -Command';
         $self->run_ssh_cmd("$ps Remove-VMSnapshot -VMName $vmname -Name $snapname");
-        $rsp = $self->run_ssh_cmd("$ps Checkpoint-VM -VMName $vmname -SnapshotName $snapname");
+        $rsp = $self->run_ssh_cmd(qq($ps "\$ProgressPreference='SilentlyContinue'; Checkpoint-VM -VMName $vmname -SnapshotName $snapname"));
     }
     else {
         my $libvirt_connector = get_var('VMWARE_REMOTE_VMM', '');
@@ -172,7 +172,7 @@ sub load_snapshot {
     my $post_load_snapshot_command = '';
     if (check_var('VIRSH_VMM_FAMILY', 'hyperv')) {
         my $ps = 'powershell -Command';
-        $rsp = $self->run_ssh_cmd("$ps Restore-VMSnapshot -VMName $vmname -Name $snapname -Confirm:\$false");
+        $rsp = $self->run_ssh_cmd(qq($ps "\$ProgressPreference='SilentlyContinue'; Restore-VMSnapshot -VMName $vmname -Name $snapname -Confirm:\$false"));
         $self->run_ssh_cmd("mv -v xfreerdp_${vmname}_stop xfreerdp_${vmname}_stop.bkp", $self->get_ssh_credentials('hyperv'));
 
         for my $i (1 .. 5) {
@@ -232,13 +232,13 @@ sub start_serial_grab {
         # libvirt esx driver does not support `virsh console', so
         # we have to connect to VM's serial port via TCP which is
         # provided by ESXi server.
-        $cmd = 'nc ' . get_var('VMWARE_HOST') . ' ' . get_var('VMWARE_SERIAL_PORT');
+        $cmd = 'socat - TCP4:' . get_var('VMWARE_HOST') . ':' . get_var('VMWARE_SERIAL_PORT') . ',crnl';
     }
     elsif (check_var('VIRSH_VMM_FAMILY', 'hyperv')) {
         # Hyper-V does not support serial console export via TCP, just
         # windows named pipes (e.g. \\.\pipe\mypipe). Such a named pipe
         # has to be enabled by a namedpipe-to-TCP on HYPERV_SERVER application.
-        $cmd = 'nc ' . get_var('HYPERV_SERVER') . ' ' . get_var('HYPERV_SERIAL_PORT');
+        $cmd = 'socat - TCP4:' . get_var('HYPERV_SERVER') . ':' . get_var('HYPERV_SERIAL_PORT') . ',crnl';
     }
     else {
         $cmd = 'virsh console ' . $name;
@@ -247,7 +247,7 @@ sub start_serial_grab {
     bmwqemu::diag('svirt: grabbing serial console');
     $ssh->blocking(1);
     if (!$chan->exec($cmd)) {
-        bmwqemu::diag('svirt: unable to grab serial console at this point: ' . ($ssh->error // 'unknown SSH error'));
+        bmwqemu::fctwarn('svirt: unable to grab serial console at this point: ' . ($ssh->error // 'unknown SSH error'));
     }
     $ssh->blocking(0);
 }
@@ -279,13 +279,13 @@ sub open_serial_console_via_ssh {
         # libvirt esx driver does not support `virsh console', so
         # we have to connect to VM's serial port via TCP which is
         # provided by ESXi server.
-        $cmd = 'nc ' . get_var('VMWARE_HOST') . ' ' . $port;
+        $cmd = 'socat - TCP4:' . get_var('VMWARE_HOST') . ':' . $port . ',crnl';
     }
     elsif (check_var('VIRSH_VMM_FAMILY', 'hyperv')) {
         # Hyper-V does not support serial console export via TCP, just
         # windows named pipes (e.g. \\.\pipe\mypipe). Such a named pipe
         # has to be enabled by a namedpipe-to-TCP on HYPERV_SERVER application.
-        $cmd = 'nc ' . get_var('HYPERV_SERVER') . ' ' . $port;
+        $cmd = 'socat - TCP4:' . get_var('HYPERV_SERVER') . ':' . $port . ',crnl';
     }
     else {
         $cmd = "virsh console $name $devname$port";
@@ -319,7 +319,7 @@ sub die {
     my ($self, $err) = @_;
     $err //= '';
     if ($self->{need_delete_log}) {
-        bmwqemu::diag("error, cleanup logs before die");
+        bmwqemu::fctwarn("error, cleanup logs before die");
         $self->delete_log();
     }
     die $err;

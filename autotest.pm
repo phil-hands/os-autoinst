@@ -1,5 +1,5 @@
 # Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2020 SUSE LLC
+# Copyright © 2012-2021 SUSE LLC
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -22,7 +22,6 @@ use warnings;
 use bmwqemu;
 use Exporter 'import';
 use File::Basename;
-use File::Spec;
 use Socket;
 use IO::Handle;
 use POSIX '_exit';
@@ -31,8 +30,9 @@ use signalblocker;
 use Scalar::Util 'blessed';
 use Mojo::IOLoop::ReadWriteProcess 'process';
 use Mojo::IOLoop::ReadWriteProcess::Session 'session';
+use Mojo::File qw(path);
 
-our @EXPORT_OK = qw(loadtest $current_test $selected_console $last_milestone_console query_isotovideo);
+our @EXPORT_OK = qw(loadtest $selected_console $last_milestone_console query_isotovideo);
 
 our %tests;        # scheduled or run tests
 our @testorder;    # for keeping them in order
@@ -58,18 +58,18 @@ sub find_script {
     my $script_override_path = join('/', $bmwqemu::vars{ASSETDIR} // '', 'other', $script);
     if (-f $script_override_path) {
         bmwqemu::diag("Found override test module for $script: $script_override_path");
-        return File::Spec->abs2rel($script_override_path, $casedir);
+        return path($script_override_path)->to_rel($casedir);
     }
     elsif (!-f join('/', $casedir, $script)) {
         warn "loadtest needs a script below $casedir - $script is not\n";
-        return File::Spec->abs2rel($script, $casedir);
+        return path($script)->to_rel($casedir);
     }
     return "$casedir/$script";
 }
 
 =head2 loadtest
 
-	loadtest(<string>, [ name => <string>, run_args => <OpenQA::Test::RunArgs> ]);
+    loadtest(<string>, [ name => <string>, run_args => <OpenQA::Test::RunArgs> ]);
 
 Queue a test module for execution by the test runner. The first argument is
 mandatory and specifies the Perl module name containing the test code to be run.
@@ -108,14 +108,34 @@ sub loadtest {
     my $fullname = "$category-$name";
     # perl code generating perl code is overcool
     my $code = "package $name;";
+    $code .= "use lib '.';" unless path($casedir)->is_abs;
     $code .= "use lib '$casedir/lib';";
     my $basename = dirname($script_path);
     $code .= "use lib '$basename';";
-    $code .= "require '$script_path';";
+    die "Unsupported file extension for '$script'" unless $script =~ /\.p[my]/;
+    my $is_python = 0;
+    if ($script =~ m/\.pm$/) {
+        $code .= "require '$script_path';";
+    }
+    elsif ($script =~ m/\.py$/) {
+        # Adding the include path of os-autoinst into python context
+        my $inc = File::Basename::dirname(__FILE__);
+        $code .= "
+            use base 'basetest';
+            use Mojo::File 'path';
+            use Inline Python => 'import sys; sys.path.append(\"$inc\")';
+            use Inline Python => path('$casedir/$script')->slurp;
+            ";
+        $is_python = 1;
+    }
     eval $code;
-    if ($@) {
-        my $msg = "error on $script: $@";
-        bmwqemu::diag($msg);
+    if (my $err = $@) {
+        if ($is_python) {
+            eval "use Inline Python => 'sys.stderr.flush()';";
+            bmwqemu::fctwarn("Unable to flush Python's stderr, error message from Python might be missing: $@") if $@;    # uncoverable statement
+        }
+        my $msg = "error on $script: $err";
+        bmwqemu::fctwarn($msg);
         bmwqemu::serialize_state(component => 'tests', msg => "unable to load $script, check the log for the cause (e.g. syntax error)");
         die $msg;
     }
@@ -161,14 +181,14 @@ our $last_milestone_console;
 
 sub parse_test_path {
     my ($script_path) = @_;
-    unless ($script_path =~ m,(\w+)/([^/]+)\.pm$,) {
-        die "loadtest: script path '$script_path' does not match required pattern \\w.+/[^/]+.pm\n";
+    unless ($script_path =~ m,(\w+)/([^/]+)\.p[my]$,) {
+        die "loadtest: script path '$script_path' does not match required pattern \\w.+/[^/]+.p[my]\n";
     }
     my $category = $1;
     my $name     = $2;
     if ($category ne 'other') {
-        # show full folder hierachy as category for non-sideloaded tests
-        my $pattern = qr,(tests/[^/]+/)?tests/([\w/]+)/([^/]+)\.pm$,;
+        # show full folder hierarchy as category for non-sideloaded tests
+        my $pattern = qr,(tests/[^/]+/)?tests/([\w/]+)/([^/]+)\.p[my]$,;
         if ($script_path =~ $pattern) {
             $category = $2;
         }
@@ -293,33 +313,6 @@ sub start_process {
 
     close $isotovideo;
     return ($process, $child);
-}
-
-
-# TODO: define use case and reintegrate
-sub prestart_hook {
-    # run prestart test code before VM is started
-    if (-f "$bmwqemu::vars{CASEDIR}/prestart.pm") {
-        bmwqemu::diag "running prestart step";
-        eval { require $bmwqemu::vars{CASEDIR} . "/prestart.pm"; };
-        if ($@) {
-            bmwqemu::diag "prestart step FAIL:";
-            die $@;
-        }
-    }
-}
-
-# TODO: define use case and reintegrate
-sub postrun_hook {
-    # run postrun test code after VM is stopped
-    if (-f "$bmwqemu::vars{CASEDIR}/postrun.pm") {
-        bmwqemu::diag "running postrun step";
-        eval { require "$bmwqemu::vars{CASEDIR}/postrun.pm" };
-        if ($@) {
-            bmwqemu::diag "postrun step FAIL:";
-            warn $@;
-        }
-    }
 }
 
 sub query_isotovideo {

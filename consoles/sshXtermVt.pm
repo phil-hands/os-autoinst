@@ -16,8 +16,7 @@
 
 package consoles::sshXtermVt;
 
-use strict;
-use warnings;
+use Mojo::Base -strict;
 use autodie ':all';
 
 use base 'consoles::localXvnc';
@@ -61,7 +60,7 @@ sub activate {
         bmwqemu::diag('ssh xterm vt: grabbing serial console');
         $ssh->blocking(1);
         if (!$serialchan->exec($serial)) {
-            bmwqemu::diag('ssh xterm vt: unable to grab serial console at this point: ' . ($ssh->error // 'unknown SSH error'));
+            bmwqemu::fctwarn('ssh xterm vt: unable to grab serial console at this point: ' . ($ssh->error // 'unknown SSH error'));
         }
         $ssh->blocking(0);
     }
