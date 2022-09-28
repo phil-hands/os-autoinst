@@ -9,7 +9,7 @@ override_dh_auto_configure:
 	cp -a $(CURDIR)/isotovideo $(CURDIR)/isotovideo.orig
 	sed -i 's/my $$thisversion =.*/my $$thisversion = "$(DEB_VERSION)";/' $(CURDIR)/isotovideo
 	# Following opensuse .spec : don't require qemu and exclude known flaky tests
-	cd t && rm -f 07-commands.t 13-osutils.t 14-isotovideo.t 18-qemu-options.t 18-backend-qemu.t 99-full-stack.t
+	cd t && rm -f 02-test_ocr.t 07-commands.t 13-osutils.t 14-isotovideo.t 18-qemu-options.t 18-backend-qemu.t 28-signalblocker.t 99-full-stack.t
 	dh_auto_configure -- -DOS_AUTOINST_DOC_DIR=/usr/share/doc/$(DEB_SOURCE) \
 		-DSYSTEMD_SERVICE_DIR=/lib/systemd/system -DCMAKE_BUILD_TYPE=RelWithDebInfo
 
