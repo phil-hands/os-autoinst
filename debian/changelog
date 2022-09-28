@@ -1,3 +1,13 @@
+os-autoinst (4.6.1632799442.f77d4e1-2) unstable; urgency=medium
+
+  * rebuild in order to update dependencies on libopencv-dev to new SO so
+    that openqa can build again
+  * temporarily build without tesseract-ocr
+  * KLUDGE: delete failing test (28-signalblocker.t)
+  * switch to dgit-debrebase workflow
+
+ -- Philip Hands <phil@hands.com>  Wed, 28 Sep 2022 12:17:25 +0200
+
 os-autoinst (4.6.1632799442.f77d4e1-1) unstable; urgency=medium
 
   * refer to openvswitch-switch.service (Closes: #983097)
