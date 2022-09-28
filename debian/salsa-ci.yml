@@ -4,3 +4,9 @@ include:
 
 variables:
   SALSA_CI_REPROTEST_ARGS: --variations=environment.variables+=DEB_BUILD_OPTIONS=nocheck
+
+reprotest:
+  allow_failure: true
+
+piuparts:
+  allow_failure: true
