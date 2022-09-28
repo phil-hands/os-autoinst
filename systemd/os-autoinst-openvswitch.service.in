@@ -3,8 +3,8 @@
 # systemctl start os-autoinst-openvswitch.service
 [Unit]
 Description=os-autoinst openvswitch helper
-BindsTo=openvswitch.service
-After=openvswitch.service network.target
+BindsTo=openvswitch-switch.service
+After=openvswitch-switch.service network.target
 Before=openqa-worker.target
 
 [Service]
