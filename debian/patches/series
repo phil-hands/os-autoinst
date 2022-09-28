@@ -1,0 +1,7 @@
+0001-debian-changes.patch
+0002-Fix-python-interpreter-location.patch
+0003-set-perl-path.patch
+0004-Revert-debian-changes.patch
+0005-refer-to-openvswitch-switch.service-Closes-983097.patch
+0006-adjust-to-avoid-ocr-test-failure.patch
+0007-drop-unnecessary-docs-via-cmake-this-time.patch

@@ -1,0 +1,51 @@
+From: Philip Hands <phil@hands.com>
+Date: Wed, 28 Sep 2022 10:07:13 +0200
+Subject: debian-changes
+
+---
+ CMakeLists.txt                             | 2 +-
+ systemd/os-autoinst-openvswitch.service.in | 4 ++--
+ t/data/bootmenu-ocr.ref.json               | 2 +-
+ 3 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e6ff370..222de73 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -177,7 +177,7 @@ install(
+     DESTINATION "${CMAKE_INSTALL_BINDIR}"
+     PERMISSIONS ${EXECUTABLE_PERMISSIONS}
+ )
+-foreach (FILE README.asciidoc COPYING ${GENERATED_DOC_FILES})
++foreach (FILE README.asciidoc ${GENERATED_DOC_FILES})
+     install(FILES "${FILE}" DESTINATION "${OS_AUTOINST_DOC_DIR}")
+ endforeach ()
+ foreach (FILE ${PERL_FILES} ${MISC_FILES})
+diff --git a/systemd/os-autoinst-openvswitch.service.in b/systemd/os-autoinst-openvswitch.service.in
+index 9e53d11..a385531 100644
+--- a/systemd/os-autoinst-openvswitch.service.in
++++ b/systemd/os-autoinst-openvswitch.service.in
+@@ -3,8 +3,8 @@
+ # systemctl start os-autoinst-openvswitch.service
+ [Unit]
+ Description=os-autoinst openvswitch helper
+-BindsTo=openvswitch.service
+-After=openvswitch.service network.target
++BindsTo=openvswitch-switch.service
++After=openvswitch-switch.service network.target
+ Before=openqa-worker.target
+ 
+ [Service]
+diff --git a/t/data/bootmenu-ocr.ref.json b/t/data/bootmenu-ocr.ref.json
+index 0b3dc37..b5cd0cb 100644
+--- a/t/data/bootmenu-ocr.ref.json
++++ b/t/data/bootmenu-ocr.ref.json
+@@ -19,7 +19,7 @@
+             "type": "ocr",
+             "width": 100,
+             "xpos": 240,
+-            "ypos": 545
++            "ypos": 550
+         }
+     ],
+     "tags": [

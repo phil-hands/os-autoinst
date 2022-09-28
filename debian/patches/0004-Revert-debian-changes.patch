@@ -1,0 +1,52 @@
+From: Philip Hands <phil@hands.com>
+Date: Wed, 28 Sep 2022 13:31:27 +0200
+Subject: Revert "debian-changes"
+
+This reverts commit ba4af56ae5b3113d7c168939efd8b637af0180d6.
+---
+ CMakeLists.txt                             | 2 +-
+ systemd/os-autoinst-openvswitch.service.in | 4 ++--
+ t/data/bootmenu-ocr.ref.json               | 2 +-
+ 3 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 222de73..e6ff370 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -177,7 +177,7 @@ install(
+     DESTINATION "${CMAKE_INSTALL_BINDIR}"
+     PERMISSIONS ${EXECUTABLE_PERMISSIONS}
+ )
+-foreach (FILE README.asciidoc ${GENERATED_DOC_FILES})
++foreach (FILE README.asciidoc COPYING ${GENERATED_DOC_FILES})
+     install(FILES "${FILE}" DESTINATION "${OS_AUTOINST_DOC_DIR}")
+ endforeach ()
+ foreach (FILE ${PERL_FILES} ${MISC_FILES})
+diff --git a/systemd/os-autoinst-openvswitch.service.in b/systemd/os-autoinst-openvswitch.service.in
+index a385531..9e53d11 100644
+--- a/systemd/os-autoinst-openvswitch.service.in
++++ b/systemd/os-autoinst-openvswitch.service.in
+@@ -3,8 +3,8 @@
+ # systemctl start os-autoinst-openvswitch.service
+ [Unit]
+ Description=os-autoinst openvswitch helper
+-BindsTo=openvswitch-switch.service
+-After=openvswitch-switch.service network.target
++BindsTo=openvswitch.service
++After=openvswitch.service network.target
+ Before=openqa-worker.target
+ 
+ [Service]
+diff --git a/t/data/bootmenu-ocr.ref.json b/t/data/bootmenu-ocr.ref.json
+index b5cd0cb..0b3dc37 100644
+--- a/t/data/bootmenu-ocr.ref.json
++++ b/t/data/bootmenu-ocr.ref.json
+@@ -19,7 +19,7 @@
+             "type": "ocr",
+             "width": 100,
+             "xpos": 240,
+-            "ypos": 550
++            "ypos": 545
+         }
+     ],
+     "tags": [
