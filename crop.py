@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/env python
 # Copyright (c) 2013-2016 SUSE LLC
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
