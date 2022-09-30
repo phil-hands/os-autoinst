@@ -1,3 +1,9 @@
+os-autoinst (4.6.1632799442.f77d4e1-3) experimental; urgency=low
+
+  * try setting Architecture: any, to see what works
+
+ -- Philip Hands <phil@hands.com>  Fri, 30 Sep 2022 09:26:15 +0200
+
 os-autoinst (4.6.1632799442.f77d4e1-2) unstable; urgency=medium
 
   * rebuild in order to update dependencies on libopencv-dev to new SO so
