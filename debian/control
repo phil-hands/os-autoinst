@@ -3,7 +3,8 @@ Section: devel
 Priority: optional
 Maintainer: Hideki Yamane <henrich@debian.org>
 Uploaders: Philip Hands <phil@hands.com>
-Build-Depends: debhelper-compat (= 13), pkg-config, perltidy,
+Build-Depends: debhelper-compat (= 13),
+               pkg-config,
                cmake,
                ninja-build,
                dpkg-dev (>= 1.19.0~),
@@ -18,7 +19,7 @@ Build-Depends: debhelper-compat (= 13), pkg-config, perltidy,
 # Build-Depends doesn't specify version
                libmojolicious-perl,
 # same as Depends:
-               qemu-system-x86 (>= 4.0.0) [amd64 i386 ppc64el],
+               qemu-system-x86 (>= 4.0.0),
 # First, we'll put this package to x86 archs...
 #              qemu-system (>= 2.0.0) [!amd64 !i386],
                qemu-utils,
