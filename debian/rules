@@ -23,6 +23,8 @@ override_dh_fixperms:
 
 override_dh_auto_test:
 	cd build && CI=1 ninja -v check-pkg-build
+	# discard this file, as it breaks reproducibility on salsa
+	-rm doc/backend_vars.asciidoc.newvars
 
 override_dh_auto_clean:
 	cd $(CURDIR) && rm -f snd2png/snd2png ppmclibs/blib/arch/auto/tinycv/tinycv.so \
