@@ -1,3 +1,11 @@
+os-autoinst (4.6.1632799442.f77d4e1-4) unstable; urgency=medium
+
+  * drop apparently unneeded perltidy build-dep
+  * get salsa crossbuild test to pass (<!nocheck>)
+  * reproducibility: discard ...newvars file
+
+ -- Philip Hands <phil@hands.com>  Tue, 08 Nov 2022 09:26:28 +0100
+
 os-autoinst (4.6.1632799442.f77d4e1-3) experimental; urgency=low
 
   * try setting Architecture: any, to see what works
