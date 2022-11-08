@@ -1,3 +1,9 @@
+os-autoinst (4.6.1667579802.62acb888-1) UNRELEASED; urgency=medium
+
+  * Update to new upstream version 4.6.1667579802.62acb888.
+
+ -- Philip Hands <phil@hands.com>  Tue, 08 Nov 2022 11:30:15 +0100
+
 os-autoinst (4.6.1632799442.f77d4e1-4) unstable; urgency=medium
 
   * drop apparently unneeded perltidy build-dep
