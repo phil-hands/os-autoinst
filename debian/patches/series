@@ -1,0 +1,5 @@
+0001-Fix-python-interpreter-location.patch
+0002-set-perl-path.patch
+0003-drop-unnecessary-docs-via-cmake-this-time.patch
+0004-adjust-to-avoid-ocr-test-failure.patch
+0005-refer-to-openvswitch-switch.service-Closes-983097.patch
