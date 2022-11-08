@@ -1,17 +1,5 @@
-# Copyright © 2018-2021 SUSE LLC
-#
-# This program is free software; you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation; either version 2 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along
-# with this program; if not, see <http://www.gnu.org/licenses/>.
+# Copyright 2018-2021 SUSE LLC
+# SPDX-License-Identifier: GPL-2.0-or-later
 
 =head2 OpenQA::Qemu::BlockDev
 
@@ -86,9 +74,7 @@ still be taken from the backing files in the chain).
 To avoid memory leaks we weaken this reference.
 
 =cut
-sub overlay {
-    my ($self, $ol) = @_;
-
+sub overlay ($self, $ol) {
     return $self->{overlay} unless defined $ol;
     $self->{overlay} = $ol;
     weaken($self->{overlay});
@@ -124,11 +110,10 @@ If this is set to an empty snapshot then this blockdevice does not belong to
 any snapshot.
 
 =cut
-has snapshot => sub { return OpenQA::Qemu::Snapshot->new() };
+has snapshot => sub ($self) { OpenQA::Qemu::Snapshot->new() };
 
 # See MutParams.pm
-sub gen_cmdline {
-    my ($self) = @_;
+sub gen_cmdline ($self) {
     my @cmdl = ();
 
     # The first blockdev defines the data store, we only use files, but in
@@ -144,7 +129,8 @@ sub gen_cmdline {
             join(',', ('driver=' . $self->driver,
                     'node-name=' . $self->node_name,
                     'file=' . $self->node_name . FILE_POSTFIX,
-                    'cache.no-flush=on'))));
+                    'cache.no-flush=on',
+                    'discard=unmap'))));
 
     return @cmdl;
 }
@@ -157,11 +143,9 @@ for the entire blockdevice chain or an empty array if it does not need
 creating.
 
 =cut
-sub gen_qemu_img_cmdlines {
-    my $self = shift;
-
+sub gen_qemu_img_cmdlines ($self) {
     my $backing_file = $self->backing_file;
-    my @cmdlns       = defined $backing_file ? $backing_file->gen_qemu_img_cmdlines : ();
+    my @cmdlns = defined $backing_file ? $backing_file->gen_qemu_img_cmdlines : ();
     return @cmdlns unless $self->needs_creating;
 
     my @params = ('create', '-f', $self->driver);
@@ -179,29 +163,24 @@ If any image file in the chain is marked as needs_creating, but already exists
 this will return it in an array so that the caller can unlink it.
 
 =cut
-sub gen_unlink_list {
-    my $self = shift;
-
+sub gen_unlink_list ($self) {
     return () unless $self->needs_creating;
     return ($self->file, $self->backing_file->gen_unlink_list())
       if defined $self->backing_file;
     return ($self->file);
 }
 
-sub _to_map {
-    my $self = shift;
-
+sub _to_map ($self) {
     return {driver => $self->driver,
-        file           => $self->file,
-        node_name      => $self->node_name,
-        size           => $self->size,
+        file => $self->file,
+        node_name => $self->node_name,
+        size => $self->size,
         needs_creating => $self->needs_creating,
-        implicit       => $self->implicit,
-        snapshot       => $self->snapshot->sequence};
+        implicit => $self->implicit,
+        snapshot => $self->snapshot->sequence};
 }
 
-sub _from_map {
-    my ($self, $drives, $snap_conf) = @_;
+sub _from_map ($self, $drives, $snap_conf) {
     my ($this, @rest) = @$drives;
 
     $self->backing_file(OpenQA::Qemu::BlockDev->new()->_from_map(\@rest, $snap_conf))
@@ -216,8 +195,8 @@ sub _from_map {
       ->snapshot($snap_conf->get_snapshot(sequence => $this->{snapshot}));
 }
 
-sub deduce_driver ($self) { $self->driver($self->file =~ qr/\.qcow2$/ ? 'qcow2' : 'raw') }
+sub deduce_driver ($self) { $self->driver($self->file =~ qr/\.(qcow2|vmdk)/ ? "$1" : 'raw') }
 
-sub CARP_TRACE { 'OpenQA::Qemu::BlockDev(' . (shift->node_name || '') . ')' }
+sub CARP_TRACE ($self) { 'OpenQA::Qemu::BlockDev(' . ($self->node_name || '') . ')' }
 
 1;

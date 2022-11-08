@@ -1,13 +1,6 @@
-use 5.018;
-use Mojo::Base -strict;
+use Mojo::Base 'basetest', -signatures;
 
-use base 'basetest';
-
-sub run {
-    my ($self, $rargs) = @_;
-
-    unless (defined $rargs) {
-        die 'run_args not passed through';
-    }
+sub run ($self, $rargs) {
+    die 'run_args not passed through' unless defined $rargs;
 }
 1;

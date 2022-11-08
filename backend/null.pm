@@ -1,36 +1,23 @@
-# Copyright © 2020 SUSE LLC
-#
-# This program is free software; you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation; either version 2 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along
-# with this program; if not, see <http://www.gnu.org/licenses/>.
+# Copyright 2020 SUSE LLC
+# SPDX-License-Identifier: GPL-2.0-or-later
 
 package backend::null;
+use Mojo::Base 'backend::baseclass', -signatures;
 
-use Mojo::Base -strict;
+sub new ($self) { $self->SUPER::new }
 
-use base 'backend::baseclass';
+sub do_start_vm ($self, @) { {} }
 
-sub new { shift->SUPER::new }
+sub do_stop_vm ($self, @) { }
 
-sub do_start_vm { {} }
+sub do_extract_assets ($self, @) { }
 
-sub do_stop_vm { }
+sub run_cmd ($self, @) { }
 
-sub run_cmd { }
+sub can_handle ($self, @) { }
 
-sub can_handle { }
+sub is_shutdown ($self, @) { 1 }
 
-sub is_shutdown { 1 }
-
-sub stop_serial_grab { }
+sub stop_serial_grab ($self, @) { }
 
 1;

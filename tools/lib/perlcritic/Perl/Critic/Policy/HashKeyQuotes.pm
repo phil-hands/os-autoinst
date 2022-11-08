@@ -1,22 +1,18 @@
 package Perl::Critic::Policy::HashKeyQuotes;
 
-use Mojo::Base -strict;
-
+use Mojo::Base 'Perl::Critic::Policy', -signatures;
 use Perl::Critic::Utils qw( :severities :classification :ppi );
-use base 'Perl::Critic::Policy';
 
 our $VERSION = '0.0.1';
 
-sub default_severity { return $SEVERITY_HIGH }
-sub default_themes   { return qw(openqa) }
-sub applies_to       { return qw(PPI::Token::Quote::Single PPI::Token::Quote::Double) }
+sub default_severity (@) { $SEVERITY_HIGH }
+sub default_themes (@) { qw(openqa) }
+sub applies_to (@) { qw(PPI::Token::Quote::Single PPI::Token::Quote::Double) }
 
 # check that hashes are not overly using quotes
 # (os-autoinst coding style)
 
-sub violates {
-    my ($self, $elem) = @_;
-
+sub violates ($self, $elem, $) {
     #we only want the check hash keys
     return if !is_hash_key($elem);
 

@@ -1,5 +1,6 @@
 #!/usr/bin/perl
 use Test::Most;
+use Mojo::Base -strict, -signatures;
 use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
 use OpenQA::Test::TimeLimit '5';
@@ -20,7 +21,7 @@ require tinycv;
 
 my ($res, $needle, $image, $cand, $img_src);
 
-my $data_dir   = "$Bin/data";
+my $data_dir = "$Bin/data";
 my $result_dir = "$data_dir/results";
 
 make_path($result_dir);

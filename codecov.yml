@@ -11,8 +11,28 @@ coverage:
     changes: false
     project:
       default:
-        target: 62.2
+        target: 80.0
         threshold: 0.1
+      fully_covered:
+        target: 100.0
+        paths:
+          - OpenQA
+          - backend
+          - consoles/VMWare.pm
+          - consoles/VNC.pm
+          - consoles/localXvnc.pm
+          - consoles/network_console.pm
+          - consoles/serial_screen.pm
+          - consoles/sshSerial.pm
+          - consoles/virtio_terminal.pm
+          - bmwqemu.pm
+          - log.pm
+          - mmapi.pm
+          - osutils.pm
+          - signalblocker.pm
+        ignore:
+          - backend/ikvm.pm
+          - backend/pvm.pm
     patch:
       default:
         branches: null

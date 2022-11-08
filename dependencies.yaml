@@ -42,13 +42,16 @@ cover_requires:
 devel_requires:
   '%test_requires':
   '%python_style_requires':
+  perl(Code::TidyAll):
   perl(Devel::Cover):
   perl(Devel::Cover::Report::Codecov):
-  perl(Perl::Tidy): '== 20210717'
+  perl(Template::Toolkit):
+  perl(Perl::Tidy): '== 20220613'
   ShellCheck:
 
 docker_requires:
   pkgconfig(opencv):
+  shadow:
   sudo:
   which:
 
@@ -89,6 +92,10 @@ test_base_requires:
   qemu-x86:
   procps:
   python3-setuptools:
+  xterm-console:
+  xorg-x11-Xvnc:
+  icewm:
+  xterm:
 
 test_version_only_requires:
   perl(Mojo::IOLoop::ReadWriteProcess): '>= 0.28'
@@ -101,8 +108,8 @@ test_requires:
   '%test_base_requires':
   '%spellcheck_requires':
   '%yamllint_requires':
-  perl(YAML::PP):
   perl(Inline::Python):
+  python3-Pillow-tk:
 
 main_requires:
   git-core:
@@ -110,7 +117,6 @@ main_requires:
   perl(B::Deparse):
   perl(Carp):
   perl(Carp::Always):
-  perl(Class::Accessor::Fast):
   perl(Config):
   perl(Cpanel::JSON::XS):
   perl(Crypt::DES):
@@ -159,10 +165,14 @@ main_requires:
   perl(Term::ANSIColor):
   perl(Thread::Queue):
   perl(Time::HiRes):
+  perl(Time::Moment):
   perl(Time::Seconds):
   perl(Try::Tiny):
   perl(XML::LibXML):
   perl(XML::SemanticDiff):
+  perl(YAML::PP):
+  perl(JSON::Validator):
+  perl(YAML::XS):           # Required by JSON::Validator as a runtime dependency
   perl(autodie):
   perl(base):
   perl(constant):

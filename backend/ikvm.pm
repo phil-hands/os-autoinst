@@ -1,37 +1,21 @@
-# Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2020 SUSE LLC
-#
-# This program is free software; you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation; either version 2 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along
-# with this program; if not, see <http://www.gnu.org/licenses/>.
+# Copyright 2009-2013 Bernhard M. Wiedemann
+# Copyright 2012-2020 SUSE LLC
+# SPDX-License-Identifier: GPL-2.0-or-later
 
 package backend::ikvm;
 
-use Mojo::Base -strict;
+use Mojo::Base 'backend::ipmi', -signatures;
 use autodie ':all';
 
-use base 'backend::ipmi';
-
-sub new {
-    my $class = shift;
+sub new ($class) {
+    backend::baseclass::handle_deprecate_backend('IKVM');
     return $class->SUPER::new;
 }
 
-sub relogin_vnc {
-    my ($self) = @_;
-
+sub relogin_vnc ($self) {
     my $vncopts = {
         hostname => $bmwqemu::vars{IPMI_HOSTNAME},
-        port     => 5900,
+        port => 5900,
         username => $bmwqemu::vars{IPMI_USER},
         password => $bmwqemu::vars{IPMI_PASSWORD},
     };
@@ -48,9 +32,7 @@ sub relogin_vnc {
     return 1;
 }
 
-sub do_start_vm {
-    my ($self) = @_;
-
+sub do_start_vm ($self, @) {
     $self->get_mc_status;
     $self->restart_host;
     $self->relogin_vnc;
@@ -60,9 +42,7 @@ sub do_start_vm {
     return {};
 }
 
-sub do_stop_vm {
-    my ($self) = @_;
-
+sub do_stop_vm ($self, @) {
     $self->ipmitool("chassis power off");
     $self->deactivate_console({testapi_console => 'sol'});
     return {};

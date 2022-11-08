@@ -1,33 +1,14 @@
-# Copyright (C) 2017-2019 SUSE LLC
-#
-# This program is free software; you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation; either version 2 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along
-# with this program; if not, see <http://www.gnu.org/licenses/>.
+# Copyright 2017-2021 SUSE LLC
+# SPDX-License-Identifier: GPL-2.0-or-later
 
-use 5.018;
-use Mojo::Base -strict;
-
-use base 'basetest';
-
+use Mojo::Base 'basetest', -signatures;
 use testapi;
 
-sub run {
-    type_string "sudo su\n";
-    type_string "poweroff\n";
+sub run ($) {
+    enter_cmd 'sudo poweroff';
     assert_shutdown(get_var('INTEGRATION_TESTS') ? 90 : undef);
 }
 
-sub test_flags {
-    return {fatal => 1};
-}
+sub test_flags ($) { {fatal => 1} }
 
 1;

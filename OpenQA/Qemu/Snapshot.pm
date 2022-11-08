@@ -1,17 +1,5 @@
-# Copyright © 2018 SUSE LLC
-#
-# This program is free software; you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation; either version 2 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along
-# with this program; if not, see <http://www.gnu.org/licenses/>.
+# Copyright 2018 SUSE LLC
+# SPDX-License-Identifier: GPL-2.0-or-later
 
 =head2 OpenQA::Qemu::Snapshot
 
@@ -26,29 +14,16 @@ not supported.
 =cut
 
 package OpenQA::Qemu::Snapshot;
-use Mojo::Base 'OpenQA::Qemu::MutParams';
+use Mojo::Base 'OpenQA::Qemu::MutParams', -signatures;
 
 has sequence => sub { return -1; };
-has name     => sub { return 'none'; };
+has name => sub { return 'none'; };
 has 'previous';
 
-sub equals {
-    my ($self, $other) = @_;
+sub equals ($self, $other) { $self->sequence == $other->sequence }
 
-    return $self->sequence == $other->sequence;
-}
+sub _to_map ($self) { {sequence => $self->sequence, name => $self->name} }
 
-sub _to_map {
-    my $self = shift;
-
-    return {sequence => $self->sequence,
-        name => $self->name};
-}
-
-sub CARP_TRACE {
-    my $self = shift;
-
-    return 'OpenQA::Qemu::Snapshot(' . $self->sequence . '|' . $self->name . ')';
-}
+sub CARP_TRACE ($self) { 'OpenQA::Qemu::Snapshot(' . $self->sequence . '|' . $self->name . ')' }
 
 1;

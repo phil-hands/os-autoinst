@@ -1,18 +1,6 @@
 #!/usr/bin/perl -w
-# Copyright © 2021 SUSE LLC
-#
-# This program is free software; you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation; either version 2 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along
-# with this program; if not, see <http://www.gnu.org/licenses/>.
+# Copyright 2021 SUSE LLC
+# SPDX-License-Identifier: GPL-2.0-or-later
 #
 
 =head1 check_qemu_oom
@@ -25,11 +13,21 @@ check_qemu_oom qemu_pid
 
 =cut
 
-use Mojo::Base -strict;
+use Mojo::Base -strict, -signatures;
+use Getopt::Long;
 
-my $qemu_pid = $ARGV[0];
+Getopt::Long::Configure("no_ignore_case");
 
-eval { use Pod::Usage; pod2usage(1); } unless $qemu_pid;
+my %options;
 
-exit 0 if (index(qx{dmesg}, "Out of memory: Killed process $qemu_pid") != -1);
-exit 1;
+sub usage ($r) {
+    eval { require Pod::Usage; Pod::Usage::pod2usage($r) };
+    die "cannot display help, install perl(Pod::Usage)\n" if $@;
+}
+
+GetOptions(\%options, 'help|h|?') or usage(1);
+usage(0) if $options{help};
+usage(1) unless @ARGV;
+my $qemu_pid = $ARGV[0] or usage(1);
+
+exit(index(qx{dmesg} // '', "Out of memory: Killed process $qemu_pid") != -1 ? 0 : 1);

@@ -1,34 +1,17 @@
-# Copyright © 2016-2020 SUSE LLC
-#
-# This program is free software; you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation; either version 2 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along
-# with this program; if not, see <http://www.gnu.org/licenses/>.
+# Copyright 2016-2020 SUSE LLC
+# SPDX-License-Identifier: GPL-2.0-or-later
 
 # this is just a stupid console to track if we're connected to the host
 # it is used in s390x backend for serial connection
 
 package consoles::sshIucvconn;
 
-use Mojo::Base -strict;
+use Mojo::Base 'consoles::network_console', -signatures;
 use autodie ':all';
 
-use base 'consoles::network_console';
-
-use testapi 'get_var';
-
-sub connect_remote {
-    my ($self, $args) = @_;
+sub connect_remote ($self, $args) {
     my $hostname = $args->{hostname};
-    my $zvmguest = get_var('ZVM_GUEST');
+    my $zvmguest = $bmwqemu::vars{ZVM_GUEST};
 
     # ssh connection to SUT for agetty
     my $ttyconn = $self->backend->new_ssh_connection(hostname => $hostname, password => $args->{password}, username => 'root');
@@ -57,13 +40,10 @@ sub connect_remote {
 }
 
 # to be called on reconnect
-sub kill_ssh {
-    my ($self) = @_;
-
+sub kill_ssh ($self) {
     $self->backend->stop_ssh_serial;
 }
 
-# we have no screen
-sub screen { }
+sub screen ($self) { }
 
 1;

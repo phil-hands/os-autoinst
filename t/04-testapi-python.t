@@ -1,9 +1,7 @@
 #!/usr/bin/perl
 
-use Mojo::Base -strict;
-
-use Test::More;
-use Test::Fatal;
+use Test::Most;
+use Mojo::Base -strict, -signatures;
 use Test::Warnings;
 
 BEGIN {

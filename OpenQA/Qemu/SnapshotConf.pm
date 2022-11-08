@@ -1,17 +1,5 @@
-# Copyright © 2018 SUSE LLC
-#
-# This program is free software; you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation; either version 2 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along
-# with this program; if not, see <http://www.gnu.org/licenses/>.
+# Copyright 2018 SUSE LLC
+# SPDX-License-Identifier: GPL-2.0-or-later
 
 =head3 OpenQA::Qemu::SnapshotConf
 
@@ -23,16 +11,14 @@ consistent. This is done by the Proc class.
 =cut
 
 package OpenQA::Qemu::SnapshotConf;
-use Mojo::Base 'OpenQA::Qemu::MutParams';
+use Mojo::Base 'OpenQA::Qemu::MutParams', -signatures;
 
 use OpenQA::Qemu::Snapshot;
 
 has _sequence => 0;
-has _head     => sub { return OpenQA::Qemu::Snapshot->new(); };
+has _head => sub ($self) { OpenQA::Qemu::Snapshot->new() };
 
-sub add_snapshot {
-    my ($self, $name) = @_;
-
+sub add_snapshot ($self, $name) {
     $self->_sequence($self->_sequence + 1);
     my $new = OpenQA::Qemu::Snapshot->new()
       ->sequence($self->_sequence)
@@ -44,8 +30,7 @@ sub add_snapshot {
     return $new;
 }
 
-sub get_snapshot {
-    my ($self, %nargs) = @_;
+sub get_snapshot ($self, %nargs) {
     my $snap = $self->_head;
 
     while (defined $snap && $snap->sequence != $nargs{sequence}) {
@@ -58,8 +43,7 @@ sub get_snapshot {
     return $snap;
 }
 
-sub revert_to_snapshot {
-    my ($self, $name) = @_;
+sub revert_to_snapshot ($self, $name) {
     my $snap = $self->_head;
 
     while (defined $snap && $snap->name ne $name) {
@@ -72,19 +56,11 @@ sub revert_to_snapshot {
     return $snap;
 }
 
-sub gen_cmdline {
-    my $self = shift;
+sub gen_cmdline ($self) { $self->_head->sequence > -1 ? qw(-incoming defer) : () }
 
-    if ($self->_head->sequence > -1) {
-        return qw(-incoming defer);
-    }
-    return ();
-}
-
-sub to_map {
-    my $self      = shift;
+sub to_map ($self) {
     my @snapshots = ();
-    my $snap      = $self->_head;
+    my $snap = $self->_head;
 
     while ($snap->sequence > -1) {
         push(@snapshots, $snap->_to_map());
@@ -95,9 +71,7 @@ sub to_map {
     return {snapshots => \@snapshots};
 }
 
-sub from_map {
-    my ($self, $map) = @_;
-
+sub from_map ($self, $map) {
     for my $s (@{$map->{snapshots}}) {
         my $snap = $self->add_snapshot($s->{name});
         die "Sequence mismatch while loading '$s->{name}' snapshot state: $s->{sequence} != " . $snap->sequence
@@ -107,8 +81,6 @@ sub from_map {
     return $self;
 }
 
-sub has_state {
-    return shift->_sequence;
-}
+sub has_state ($self) { $self->_sequence }
 
 1;

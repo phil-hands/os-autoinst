@@ -1,19 +1,7 @@
 #!/usr/bin/perl -w
-# Copyright © 2009-2013 Bernhard M. Wiedemann
-# Copyright © 2012-2020 SUSE LLC
-#
-# This program is free software; you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation; either version 2 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along
-# with this program; if not, see <http://www.gnu.org/licenses/>.
+# Copyright 2009-2013 Bernhard M. Wiedemann
+# Copyright 2012-2020 SUSE LLC
+# SPDX-License-Identifier: GPL-2.0-or-later
 #
 
 =head1 SYNOPSIS
@@ -29,6 +17,15 @@ Parses command line parameters, vars.json and tests the given assets/ISOs.
 =item B<-d, --debug>
 
 Enable direct output to STDERR instead of autoinst-log.txt
+
+=item B<--workdir=>
+
+isotovideo will chdir to that directory on startup
+
+=item B<--color=[yes|no]>
+
+Enable or disable color output explicitly. Defaults to "yes". Alternatively
+ANSI_COLORS_DISABLED or NO_COLOR can be set to any value to disable colors.
 
 =item B<-v, --version>
 
@@ -47,89 +44,97 @@ automatically for convenience.
 
 =cut
 
-use Mojo::Base -strict;
+use Mojo::Base -strict, -signatures;
 use autodie ':all';
 no autodie 'kill';
 
+# Avoid "Subroutine JSON::PP::Boolean::(0+ redefined" warnings
+# Details: https://progress.opensuse.org/issues/90371
+use JSON::PP;
+
 my $installprefix;    # $bmwqemu::scriptdir
-my $fatal_error;      # the last error message caught by the die handler
+my $fatal_error;    # the last error message caught by the die handler
+my $backend;
 
 BEGIN {
     # the following line is modified during make install
     $installprefix = undef;
 
     my ($wd) = $0 =~ m-(.*)/-;
-    $wd            ||= '.';
+    $wd ||= '.';
     $installprefix ||= $wd;
     unshift @INC, "$installprefix";
 }
 
-use bmwqemu;
+use log qw(diag fctwarn);
 use needle;
 use autotest ();
 use commands;
 use distribution;
-use testapi 'diag';
-use File::Basename;
+use testapi ();
 use Getopt::Long;
 require IPC::System::Simple;
 use POSIX qw(:sys_wait_h _exit);
 use Time::HiRes qw(gettimeofday tv_interval sleep time);
 use Try::Tiny;
-use File::Path;
+use IO::Select;
+use Mojo::File qw(curfile);
 use Mojo::UserAgent;
 use Mojo::IOLoop::ReadWriteProcess 'process';
 use Mojo::IOLoop::ReadWriteProcess::Session 'session';
 Getopt::Long::Configure("no_ignore_case");
+use OpenQA::Isotovideo::Backend;
 use OpenQA::Isotovideo::CommandHandler;
 use OpenQA::Isotovideo::Interface;
-use OpenQA::Isotovideo::Utils qw(checkout_git_repo_and_branch
+use OpenQA::Isotovideo::Utils qw(git_rev_parse checkout_git_repo_and_branch
+  spawn_debuggers
+  checkout_wheels
   checkout_git_refspec handle_generated_assets load_test_schedule);
 
 session->enable;
 session->enable_subreaper;
 
 my %options;
-# global exit status
-my $return_code = 1;
 
-sub usage {
-    my ($usage_return_code) = @_;
-    $return_code = $usage_return_code;
-    eval { use Pod::Usage; pod2usage($return_code); };
-    if ($@) {
-        die "cannot display help, install perl(Pod::Usage)\n";
-    }
+sub usage ($r) {
+    eval { require Pod::Usage; Pod::Usage::pod2usage($r) };
+    die "cannot display help, install perl(Pod::Usage)\n" if $@;
 }
 
-sub _get_version_string {
-    my $dirname     = dirname(__FILE__);
-    my $thisversion = qx{git -C $dirname rev-parse HEAD};
-    chomp $thisversion;
-    die 'Could not parse version' unless $thisversion;
+sub _get_version_string () {
+    my $thisversion = git_rev_parse(curfile->dirname);
     return "Current version is $thisversion [interface v$OpenQA::Isotovideo::Interface::version]";
 }
 
-sub version {
-    $return_code = 0;
+sub version () {
     print _get_version_string() . "\n";
     exit 0;
 }
 
-GetOptions(\%options, 'debug|d', 'help|h|?', 'version|v') or usage(1);
-usage(0)  if $options{help};
+GetOptions(\%options, 'debug|d', 'workdir=s', 'color=s', 'help|h|?', 'version|v') or usage(1);
+usage(0) if $options{help};
 version() if $options{version};
 
+my $color = $options{color} // 'yes';
+# User setting has preference, see https://no-color.org/
+delete $ENV{NO_COLOR} if $color eq 'yes';
+# Term::ANSIColor honors this variable
+$ENV{ANSI_COLORS_DISABLED} = 1 if $color eq 'no';
+
+chdir $options{workdir} if $options{workdir};
+
+# global exit status
+my $return_code = 1;
 
 # record the last die message
 # note: It might *not* be a fatal error so we don't call bmwqemu::serialize_state here
 #       immediately but only in the END block.
-$SIG{__DIE__} = sub { $fatal_error = shift };
+$SIG{__DIE__} = sub ($e) { $fatal_error = $e };
 
 diag(_get_version_string());
 
 # enable debug default when started from a tty
-$bmwqemu::direct_output = $options{debug};
+$log::direct_output = $options{debug};
 
 select(STDERR);
 $| = 1;
@@ -151,15 +156,13 @@ my $command_handler;
 my $testprocess;
 my $cmd_srv_fd;
 my $cmd_srv_port;
-my $backend_process;
 my $loop = 1;
 
 # note: The subsequently defined stop_* functions are used to tear down the process tree.
 #       However, the worker also ensures that all processes are being terminated (and
 #       eventually killed).
 
-sub stop_commands {
-    my ($reason) = @_;
+sub stop_commands ($reason) {
     return unless defined $cmd_srv_process;
     return unless $cmd_srv_process->is_running;
 
@@ -168,7 +171,7 @@ sub stop_commands {
 
     if ($cmd_srv_port && $reason && $reason eq 'test execution ended') {
         my $job_token = $bmwqemu::vars{JOBTOKEN};
-        my $url       = "http://127.0.0.1:$cmd_srv_port/$job_token/broadcast";
+        my $url = "http://127.0.0.1:$cmd_srv_port/$job_token/broadcast";
         diag('isotovideo: informing websocket clients before stopping command server: ' . $url);
 
         # note: If the job is stopped by the worker because it has been
@@ -188,7 +191,7 @@ sub stop_commands {
     diag('done with command server');
 }
 
-sub stop_autotest {
+sub stop_autotest () {
     return unless defined $testprocess;
 
     diag('stopping autotest process ' . $testprocess->pid);
@@ -197,42 +200,24 @@ sub stop_autotest {
     diag('done with autotest process');
 }
 
-sub stop_backend {
-    return unless defined $bmwqemu::backend && $backend_process;
-
-    diag('stopping backend process ' . $backend_process->pid);
-    $backend_process->stop if $backend_process->is_running;
-    $backend_process = undef;
-    diag('done with backend process');
-}
-
-sub signalhandler {
-    my ($sig) = @_;
+sub signalhandler ($sig) {
     bmwqemu::serialize_state(component => 'isotovideo', msg => "isotovideo received signal $sig", log => 1);
     return $loop = 0 if $loop;
-    stop_backend;
+    $backend->stop if defined $backend;
     stop_commands("received signal $sig");
     stop_autotest;
     _exit(1);
 }
 
-sub init_backend {
-    my ($name) = @_;
-
-    $bmwqemu::vars{BACKEND} ||= "qemu";
-    $bmwqemu::backend = backend::driver->new($bmwqemu::vars{BACKEND});
-    return $bmwqemu::backend;
-}
-
 $SIG{TERM} = \&signalhandler;
-$SIG{INT}  = \&signalhandler;
-$SIG{HUP}  = \&signalhandler;
+$SIG{INT} = \&signalhandler;
+$SIG{HUP} = \&signalhandler;
 
 # make sure all commands coming from the backend will not be in the
 # developers's locale - but a defined english one. This is SUSE's
 # default locale
 $ENV{LC_ALL} = 'en_US.UTF-8';
-$ENV{LANG}   = 'en_US.UTF-8';
+$ENV{LANG} = 'en_US.UTF-8';
 
 checkout_git_repo_and_branch('CASEDIR');
 
@@ -258,6 +243,8 @@ $bmwqemu::vars{TEST_GIT_HASH} = checkout_git_refspec($bmwqemu::vars{CASEDIR} => 
 # set a default distribution if the tests don't have one
 $testapi::distri = distribution->new;
 
+$bmwqemu::vars{WHEELS_DIR} ||= $bmwqemu::vars{CASEDIR};
+checkout_wheels($bmwqemu::vars{WHEELS_DIR});
 load_test_schedule;
 
 # start the command fork before we get into the backend, the command child
@@ -271,40 +258,19 @@ bmwqemu::save_vars();
 my $testfd;
 ($testprocess, $testfd) = autotest::start_process();
 
-init_backend();
+$backend = OpenQA::Isotovideo::Backend->new;
 
-open(my $fd, ">", "os-autoinst.pid");
-print $fd "$$\n";
-close $fd;
+spawn_debuggers;
 
-if (!$bmwqemu::backend->_send_json({cmd => 'alive'})) {
-    # might throw an exception
-    $bmwqemu::backend->start_vm();
-}
-
-# launch debugging tools
-my %debugging_tools;
-$debugging_tools{vncviewer}   = ['vncviewer', '-viewonly', '-shared', "localhost:$bmwqemu::vars{VNC}"] if $ENV{RUN_VNCVIEWER};
-$debugging_tools{debugviewer} = ["$bmwqemu::scriptdir/debugviewer/debugviewer", 'qemuscreenshot/last.png'] if $ENV{RUN_DEBUGVIEWER};
-for my $tool (keys %debugging_tools) {
-    next if fork() != 0;
-    no autodie 'exec';
-    { exec(@{$debugging_tools{$tool}}) };
-    exit -1;    # don't continue in any case (exec returns if it fails to spawn the process printing an error message on its own)
-}
-
-use IO::Select;
-
-$backend_process = $bmwqemu::backend->{backend_process};
 my $io_select = IO::Select->new();
 $io_select->add($testfd);
 $io_select->add($cmd_srv_fd);
-$io_select->add($backend_process->channel_out);
+$io_select->add($backend->process->channel_out);
 
 # stop main loop as soon as one of the child processes terminates
-my $stop_loop = sub { $loop = 0 if $loop; };
+my $stop_loop = sub (@) { $loop = 0 if $loop; };
 $testprocess->once(collected => $stop_loop);
-$backend_process->once(collected => $stop_loop);
+$backend->process->once(collected => $stop_loop);
 $cmd_srv_process->once(collected => $stop_loop);
 
 # now we have everything, give the tests a go
@@ -312,9 +278,9 @@ $testfd->write("GO\n");
 
 $command_handler = OpenQA::Isotovideo::CommandHandler->new(
     cmd_srv_fd => $cmd_srv_fd,
-    backend_fd => $backend_process->channel_in,
+    backend_fd => $backend->process->channel_in,
 );
-$command_handler->on(tests_done => sub {
+$command_handler->on(tests_done => sub (@) {
         CORE::close($testfd);
         $testfd = undef;
         stop_autotest;
@@ -322,21 +288,16 @@ $command_handler->on(tests_done => sub {
 });
 
 my ($last_check_seconds, $last_check_microseconds) = gettimeofday;
-sub _calc_check_delta {
+sub _calc_check_delta () {
     # an estimate of eternity
-    my $delta = 100;
-    if ($last_check_seconds) {
-        $delta = tv_interval([$last_check_seconds, $last_check_microseconds], [gettimeofday]);
-    }
+    my $delta = $last_check_seconds ? tv_interval([$last_check_seconds, $last_check_microseconds], [gettimeofday]) : 100;
     # sleep the remains of one second if $delta > 0
     my $timeout = $delta > 0 ? 1 - $delta : 0;
     $command_handler->timeout($timeout < 0 ? 0 : $timeout);
     return $delta;
 }
 
-sub check_asserted_screen {
-    my $no_wait = shift;
-
+sub check_asserted_screen ($no_wait = undef) {
     if ($no_wait) {
         # prevent CPU overload by waiting at least a little bit
         $command_handler->timeout(0.1);
@@ -367,12 +328,12 @@ while ($loop) {
     for my $readable (@$ready_for_read) {
         my $rsp = myjsonrpc::read_json($readable);
         if (!defined $rsp) {
-            diag sprintf("THERE IS NOTHING TO READ %d %d %d", fileno($readable), fileno($testfd), fileno($cmd_srv_fd));
+            fctwarn sprintf("THERE IS NOTHING TO READ %d %d %d", fileno($readable), fileno($testfd), fileno($cmd_srv_fd));
             $readable = 1;
-            $loop     = 0;
+            $loop = 0;
             last;
         }
-        if ($readable == $backend_process->channel_out) {
+        if ($readable == $backend->process->channel_out) {
             $command_handler->send_to_backend_requester({ret => $rsp->{rsp}});
             next;
         }
@@ -409,7 +370,7 @@ if (!$return_code) {
     # don't rely on the backend in a sane state if we failed - just stop it later
     eval { bmwqemu::stop_vm(); };
     if ($@) {
-        bmwqemu::serialize_state(component => 'backend', msg => "unable to stop VM: $@", log => 1);
+        bmwqemu::serialize_state(component => 'backend', msg => "unable to stop VM: $@", error => 1);
         $return_code = 1;
     }
 }
@@ -423,7 +384,7 @@ $return_code = handle_generated_assets($command_handler, $clean_shutdown) unless
 $fatal_error = undef;
 
 END {
-    stop_backend;
+    $backend->stop if defined $backend;
     stop_commands('test execution ended through exception');
     stop_autotest;
 

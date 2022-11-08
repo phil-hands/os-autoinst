@@ -1,21 +1,9 @@
 #!/usr/bin/perl
 
-# Copyright (C) 2016-2020 SUSE LLC
-#
-# This program is free software; you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation; either version 2 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along
-# with this program; if not, see <http://www.gnu.org/licenses/>.
-use 5.018;
+# Copyright 2016-2020 SUSE LLC
+# SPDX-License-Identifier: GPL-2.0-or-later
 use Test::Most;
+use Mojo::Base -strict, -signatures;
 use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
 use OpenQA::Test::TimeLimit '5';
@@ -34,13 +22,14 @@ my $main_pid = $$;
 
 use consoles::virtio_terminal;
 use testapi ();
+use myjsonrpc;
 use bmwqemu ();
 
 our $VERSION;
 
 $testapi::password = 'd*97Jlk/.d';
-my $socket_path       = './virtio_console';
-my $sharefile         = "$Bin/fork-share.txt";
+my $socket_path = './virtio_console';
+my $sharefile = "$Bin/fork-share.txt";
 my $login_prompt_data = <<'FIN.';
 
 
@@ -49,40 +38,38 @@ Welcome to SUSE Linux Enterprise Server 12 SP2 RC3 (x86_64) - Kernel 4.4.21-65-d
 FIN.
 $login_prompt_data .= 'linux-5rw7 login: ';
 my $user_name_prompt_data = "login: ";
-my $user_name_data        = "root\n";
-my $password_prompt_data  = 'Password: ';
-my $password_data         = "$testapi::password\n";
+my $user_name_data = "root\n";
+my $password_prompt_data = 'Password: ';
+my $password_data = "$testapi::password\n";
 # Contains some ANSI/XTERM escape sequences
-my $first_prompt_data      = "\e[1mlinux-5rw7:~ #\e[0m\e(B";
-my $set_prompt_data        = qq/PS1="# "\n/;
+my $first_prompt_data = "\e[1mlinux-5rw7:~ #\e[0m\e(B";
+my $set_prompt_data = qq/PS1="# "\n/;
 my $normalised_prompt_data = '# ';
-my $C0_EOT                 = "\cD";
-my $C0_ETX                 = "\cC";
-my $C1_control_code        = qq(\eQ\n);
-my $US_keyboard_data       = <<'FIN.';
+my $C0_EOT = "\cD";
+my $C0_ETX = "\cC";
+my $C1_control_code = qq(\eQ\n);
+my $US_keyboard_data = <<'FIN.';
 !@\#$%^&*()-_+={}[]|:;"'<>,.?/~`
 abcdefghijklmnopqrstuvwxyz
 ABCDEFGHIJKLMNOPQRSTUVWXYZ
 0123456789
 FIN.
-my $stop_code_data        = "FIN.\n";
+my $stop_code_data = "FIN.\n";
 my $repeat_sequence_count = 1000;
-my $next_test             = "GOTO NEXT\n";
+my $next_test = "GOTO NEXT\n";
 
 # If test keeps timing out, this can be increased or you can add more calls to
 # alarm in fake terminal
 my $timeout = 10;
 
-my ($logfd, $log_path) = tempfile('10-terminalXXXXX',       TMPDIR => 1, SUFFIX => '.log');
+my ($logfd, $log_path) = tempfile('10-terminalXXXXX', TMPDIR => 1, SUFFIX => '.log');
 my ($errfd, $err_path) = tempfile('10-terminal-ERRORXXXXX', TMPDIR => 1, SUFFIX => '.log');
 
-$bmwqemu::direct_output = 0;
-$bmwqemu::logger        = Mojo::Log->new(path => $err_path);
+$log::direct_output = 0;
+$log::logger = Mojo::Log->new(path => $err_path);
 
 # Either write $msg to the socket or die
-sub try_write {
-    my ($fd, $msg) = @_;
-
+sub try_write ($fd, $msg) {
     print $logfd $msg;
 
     while (1) {
@@ -102,9 +89,7 @@ sub try_write {
 
 # Try to write $seq to the socket $repeat number of times with pauses between
 # writes
-sub try_write_sequence {
-    my ($fd, $seq, $repeat, $stop_code) = @_;
-
+sub try_write_sequence ($fd, $seq, $repeat, $stop_code) {
     my @pauses = (10, 100, 200, 500, 1000);
 
     for my $i (1 .. $repeat) {
@@ -118,8 +103,7 @@ sub try_write_sequence {
 # Try to read $expected data from the socket or die.
 # Once we have read the data, echo it back like a real terminal, unless the
 # message is $next_test which we just use for synchronisation.
-sub try_read {
-    my ($fd, $fd_w, $expected) = @_;
+sub try_read ($fd, $fd_w, $expected) {
     my ($buf, $text);
 
     while (1) {
@@ -154,8 +138,7 @@ sub try_read {
 }
 
 # A mock terminal which we can communicate with over a UNIX socket
-sub fake_terminal {
-    my ($pipe_in, $pipe_out) = @_;
+sub fake_terminal ($pipe_in, $pipe_out) {
     my ($fd, $listen_fd);
 
     $SIG{ALRM} = sub {
@@ -194,7 +177,7 @@ sub fake_terminal {
 
     report_child_test(ok => try_read($fd_r, $fd_w, $C0_EOT), 'fake_terminal reads: C0 EOT control code');
     report_child_test(ok => try_read($fd_r, $fd_w, $C0_ETX), 'fake_terminal reads: C0 ETX control code');
-    report_child_test(ok => try_read($fd_r, $fd_w, "\n"),    'fake_terminal reads: ret');
+    report_child_test(ok => try_read($fd_r, $fd_w, "\n"), 'fake_terminal reads: ret');
     try_write($fd_w, $login_prompt_data);
 
     alarm $timeout;
@@ -232,12 +215,11 @@ sub fake_terminal {
     report_child_test(pass => 'fake_terminal managed to get all the way to the end without timing out!');
 }
 
-sub is_matched {
-    my ($result, $expected, $name) = @_;
+sub is_matched ($result, $expected, $name) {
     report_child_test(is_deeply => $result, {matched => 1, string => $expected}, $name);
 }
 
-sub test_terminal_directly {
+sub test_terminal_directly () {
     my $tb = Test::Most->builder;
     $tb->reset;
 
@@ -275,10 +257,10 @@ sub test_terminal_directly {
 
     my $result = $scrn->read_until(
         $stop_code_data, $timeout,
-        no_regex    => 1,
+        no_regex => 1,
         buffer_size => 256
     );
-    report_child_test(is   => length($result->{string}), 256,                               'direct: returned data is same length as buffer');
+    report_child_test(is => length($result->{string}), 256, 'direct: returned data is same length as buffer');
     report_child_test(like => $result->{string}, qr/\Q$US_keyboard_data\E$stop_code_data$/, 'direct: read a large amount of data with small ring buffer');
     type_string($next_test);
 
@@ -316,7 +298,7 @@ sub test_terminal_directly {
     $term->reset;
 }
 
-sub test_terminal_disabled {
+sub test_terminal_disabled () {
     my $tb = Test::Most->builder;
     $tb->reset;
 
@@ -328,11 +310,8 @@ sub test_terminal_disabled {
 }
 
 # Called after waitpid to check child's exit
-sub check_child {
-    my ($child, $expected_exit_status) = @_;
-    $expected_exit_status //= 0;
-
-    my $exited      = WIFEXITED($CHILD_ERROR);
+sub check_child ($child, $expected_exit_status = 0) {
+    my $exited = WIFEXITED($CHILD_ERROR);
     my $exit_status = WEXITSTATUS($CHILD_ERROR);
 
     ok($exited, "$child process exits cleanly");
@@ -345,7 +324,7 @@ sub check_child {
 # so wait for fake terminal to create socket and emit SIGCONT. Sigsuspend only
 # returns if a signal is received which has a handler set. We must initially
 # block the signal in case SIGCONT is emitted before we reach sigsuspend.
-my $pipe_in  = $socket_path . ".in";
+my $pipe_in = $socket_path . ".in";
 my $pipe_out = $socket_path . ".out";
 
 for (($pipe_in, $pipe_out)) {
@@ -401,8 +380,7 @@ say "The IO log file is at $log_path and the error log is $err_path.";
 # all childs have finished
 # Test::SharedFork is usually used to share test numbers between forks,
 # but it doesn't work with this test
-sub report_child_test {
-    my ($method, @args) = @_;
+sub report_child_test ($method, @args) {
     my $json = encode_json([$$, [$method => @args]]);
     open my $fh, '>>', $sharefile or die $!;
     flock $fh, LOCK_EX;
@@ -411,7 +389,7 @@ sub report_child_test {
     close $fh;
 }
 
-sub retrieve_child_tests {
+sub retrieve_child_tests () {
     return unless -e $sharefile;
     open my $fh, '<', $sharefile or die $!;
     flock $fh, LOCK_SH;

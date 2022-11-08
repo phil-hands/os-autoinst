@@ -1,22 +1,11 @@
 #!/usr/bin/perl
 #
-# Copyright (c) 2015 SUSE LLC
-#
-# This program is free software; you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation; either version 2 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU General Public License along
-# with this program; if not, see <http://www.gnu.org/licenses/>.
+# Copyright 2015 SUSE LLC
+# SPDX-License-Identifier: GPL-2.0-or-later
 
 
 use Test::Most;
+use Mojo::Base -strict, -signatures;
 
 use Test::Warnings ':report_warnings';
 use FindBin;
@@ -26,14 +15,19 @@ use autodie ':all';
 
 use constant {
     BACKEND_DIR => "$FindBin::Bin/../backend",
-    DOC_DIR     => "$FindBin::Bin/../doc",
+    DOC_DIR => "$FindBin::Bin/../doc",
 };
 use constant VARS_DOC => DOC_DIR . '/backend_vars.asciidoc';
 
 # array of ignored "backends"
 my @backend_blocklist = qw();
 # blocklist of vars per backend. These vars will be ignored during vars exploration
-my %var_blocklist = (QEMU => ['WORKER_ID', 'WORKER_INSTANCE'], VAGRANT => ['QEMUCPUS', 'QEMURAM']);
+my %var_blocklist = (
+    QEMU => ['WORKER_ID', 'WORKER_INSTANCE'],
+    VAGRANT => ['QEMUCPUS', 'QEMURAM'],
+    GENERALHW => ['HDD_1'],
+    SVIRT => ['JOBTOKEN'],
+);
 # in case we want to present backend under different name, place it here
 my %backend_renames = (BASECLASS => 'Common', IKVM => 'IPMI');
 
@@ -45,12 +39,9 @@ my $ignore_errors = 1;
 
 my $table_header = 'Variable;Values allowed;Default value;Explanation';
 
-sub say {
-    my ($text) = @_;
-    print STDERR "$text\n";
-}
+sub say ($text) { print STDERR "$text\n" }
 
-sub read_doc {
+sub read_doc () {
     # read and parse old vars doc
     my $docfh;
     open($docfh, '<', VARS_DOC);
@@ -70,7 +61,7 @@ sub read_doc {
                 my ($var, $value, $default, $explanation) = $line =~ /^([^;]+);\s*([^;]*);\s*([^;]*);\s*(.*)$/;
                 next unless ($var);
                 $default = '' unless (defined $default);
-                $value   = '' unless (defined $value);
+                $value = '' unless (defined $value);
                 unless ($explanation) {
                     fail "still missing explanation for backend $backend variable $var";
                 }
@@ -81,7 +72,7 @@ sub read_doc {
     close($docfh);
 }
 
-sub write_doc {
+sub write_doc () {
     my $docfh;
     open($docfh, '>', VARS_DOC . '.newvars');
     print $docfh <<EO_HEADER;
@@ -117,7 +108,7 @@ EO_BACKEND_FOOTER
     }
 }
 
-sub read_backend_pm {
+sub read_backend_pm {    # no:style:signatures
     my ($backend) = $_ =~ /^([^\.]+)\.pm/;
     return unless $backend;
     return if (grep { /$backend/i } @backend_blocklist);

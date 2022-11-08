@@ -7,7 +7,6 @@
 requires 'B::Deparse';
 requires 'Carp';
 requires 'Carp::Always';
-requires 'Class::Accessor::Fast';
 requires 'Config';
 requires 'Cpanel::JSON::XS';
 requires 'Crypt::DES';
@@ -37,6 +36,7 @@ requires 'IO::Socket::UNIX';
 requires 'IPC::Open3';
 requires 'IPC::Run::Debug';
 requires 'IPC::System::Simple';
+requires 'JSON::Validator';
 requires 'List::MoreUtils';
 requires 'List::Util';
 requires 'Mojo::IOLoop::ReadWriteProcess', '>= 0.26';
@@ -57,10 +57,13 @@ requires 'Socket::MsgHdr';
 requires 'Term::ANSIColor';
 requires 'Thread::Queue';
 requires 'Time::HiRes';
+requires 'Time::Moment';
 requires 'Time::Seconds';
 requires 'Try::Tiny';
 requires 'XML::LibXML';
 requires 'XML::SemanticDiff';
+requires 'YAML::PP';
+requires 'YAML::XS';
 requires 'autodie';
 requires 'base';
 requires 'constant';
@@ -91,14 +94,15 @@ on 'test' => sub {
     requires 'Test::Pod';
     requires 'Test::Strict';
     requires 'Test::Warnings', '>= 0.029';
-    requires 'YAML::PP';
 
 };
 
 on 'devel' => sub {
+    requires 'Code::TidyAll';
     requires 'Devel::Cover';
     requires 'Devel::Cover::Report::Codecov';
-    requires 'Perl::Tidy', '== 20210717';
+    requires 'Perl::Tidy', '== 20220613';
+    requires 'Template::Toolkit';
 
 };
 

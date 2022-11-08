@@ -1,17 +1,5 @@
-// Copyright © 2012-2016 SUSE LLC
-//
-// This program is free software; you can redistribute it and/or modify
-// it under the terms of the GNU General Public License as published by
-// the Free Software Foundation; either version 2 of the License, or
-// (at your option) any later version.
-//
-// This program is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-// GNU General Public License for more details.
-//
-// You should have received a copy of the GNU General Public License along
-// with this program; if not, see <http://www.gnu.org/licenses/>.
+// Copyright 2012-2016 SUSE LLC
+// SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "opencv2/core/core.hpp"
 #include <stdio.h>
@@ -355,7 +343,7 @@ void decode_ast2100(cv::Mat* pic, const unsigned char* data, size_t datal)
     setpalette(palette + 3 * 3, 0xc0, 0x80, 0x80);
 
     if (datal & 3) {
-        fprintf(stderr, "bad data len\n");
+        fprintf(stderr, "bad data len (not divisible by 4): %zu\n", datal);
         exit(1);
     }
     memset(&ins, 0, sizeof(ins));
