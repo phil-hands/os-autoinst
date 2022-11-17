@@ -3,3 +3,4 @@
 0003-drop-unnecessary-docs-via-cmake-this-time.patch
 0004-adjust-to-avoid-ocr-test-failure.patch
 0005-refer-to-openvswitch-switch.service-Closes-983097.patch
+0006-cope-with-a-test-env.-that-has-echo-in-bin-closes-10.patch
