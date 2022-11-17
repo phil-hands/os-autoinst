@@ -176,7 +176,7 @@ subtest 'serial grab' => sub {
     $serial_mock->unmock('start_serial_grab');
 
     subtest 'capturing output' => sub {
-        $bmwqemu::vars{GENERAL_HW_CMD_DIR} = '/usr/bin';
+        $bmwqemu::vars{GENERAL_HW_CMD_DIR} = (-x '/usr/bin/echo') ? '/usr/bin' : '/bin';
         $bmwqemu::vars{GENERAL_HW_SOL_CMD} = 'echo -n foo';
         $bmwqemu::vars{GENERAL_HW_SOL_ARGS} = 'infinity';
         $backend->start_serial_grab;
