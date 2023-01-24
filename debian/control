@@ -1,8 +1,8 @@
 Source: os-autoinst
 Section: devel
 Priority: optional
-Maintainer: Hideki Yamane <henrich@debian.org>
-Uploaders: Philip Hands <phil@hands.com>
+Maintainer: Philip Hands <phil@hands.com>
+Uploaders: Hideki Yamane <henrich@debian.org>
 Build-Depends: debhelper-compat (= 13),
                pkg-config,
                cmake,
