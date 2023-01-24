@@ -1,0 +1,24 @@
+From: Philip Hands <phil@hands.com>
+Date: Wed, 28 Sep 2022 13:32:52 +0200
+Subject: refer to openvswitch-switch.service (Closes: #983097)
+
+Original commit: 541cd2cf50a329725059f55297c5156d45a8609c
+---
+ systemd/os-autoinst-openvswitch.service.in | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/systemd/os-autoinst-openvswitch.service.in b/systemd/os-autoinst-openvswitch.service.in
+index 9e53d11..a385531 100644
+--- a/systemd/os-autoinst-openvswitch.service.in
++++ b/systemd/os-autoinst-openvswitch.service.in
+@@ -3,8 +3,8 @@
+ # systemctl start os-autoinst-openvswitch.service
+ [Unit]
+ Description=os-autoinst openvswitch helper
+-BindsTo=openvswitch.service
+-After=openvswitch.service network.target
++BindsTo=openvswitch-switch.service
++After=openvswitch-switch.service network.target
+ Before=openqa-worker.target
+ 
+ [Service]
