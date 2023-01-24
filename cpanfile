@@ -47,6 +47,7 @@ requires 'Mojo::UserAgent';
 requires 'Mojolicious', '>= 8.42';
 requires 'Mojolicious::Lite';
 requires 'Net::DBus';
+requires 'Net::Domain';
 requires 'Net::IP';
 requires 'Net::SNMP';
 requires 'Net::SSH2';
@@ -101,7 +102,7 @@ on 'devel' => sub {
     requires 'Code::TidyAll';
     requires 'Devel::Cover';
     requires 'Devel::Cover::Report::Codecov';
-    requires 'Perl::Tidy', '== 20220613';
+    requires 'Perl::Tidy', '== 20221112';
     requires 'Template::Toolkit';
 
 };

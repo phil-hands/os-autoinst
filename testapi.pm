@@ -12,6 +12,7 @@ use File::Path 'make_path';
 use Time::HiRes qw(sleep gettimeofday tv_interval);
 use autotest 'query_isotovideo';
 use Mojo::DOM;
+use Net::Domain qw(hostfqdn);
 require IPC::System::Simple;
 use autodie ':all';
 use OpenQA::Exceptions;
@@ -877,10 +878,10 @@ sub x11_start_program {    # no:style:signatures
 
 sub _handle_script_run_ret {    # no:style:signatures
     my ($ret, $cmd, %args) = @_;
-    croak "command '$cmd' timed out" unless (defined $ret);
+    return autotest::croak assert_script_run => "command '$cmd' timed out" unless defined $ret;
     my $die_msg = "command '$cmd' failed";
     $die_msg .= ": $args{fail_message}" if $args{fail_message};
-    croak $die_msg unless ($ret == 0);
+    return autotest::croak assert_script_run => $die_msg unless $ret == 0;
 }
 
 =head2 assert_script_run
@@ -1029,9 +1030,10 @@ C<$serialdev>.
 
 sub assert_script_sudo {    # no:style:signatures
     my ($cmd, $wait) = @_;
+    # Keep in mind C<str> needs to agree with the corresponding C<str> marker
+    # defined on C<$distri->script_sudo> itself.
     my $str = hashed_string("ASS$cmd");
-    script_sudo("$cmd; echo $str-\$?- > /dev/$serialdev", 0);
-    my $ret = wait_serial("$str-\\d+-", $wait);
+    my $ret = script_sudo("$cmd", $wait);
     $ret = ($ret =~ /$str-(\d+)-/)[0] if $ret;
     _handle_script_run_ret($ret, $cmd);
     return;
@@ -1142,7 +1144,8 @@ This will return content of the file located in data/autoyast/autoinst.xml
 
 sub get_test_data {
     my ($path) = @_;
-    $path = get_var('CASEDIR') . '/data/' . $path;
+    defined $bmwqemu::vars{CASEDIR} or die 'Need variable CASEDIR';
+    $path = "$bmwqemu::vars{CASEDIR}/data/$path";
     bmwqemu::log_call(path => $path);
     unless (-e $path) {
         bmwqemu::diag("File doesn't exist: $path");
@@ -2091,12 +2094,15 @@ sub diag (@args) { bmwqemu::diag(@args) }
 Return VM's host IP.
 In a kvm instance you reach the VM's host under default 10.0.2.2
 
-Optional named parameter C<inside_sut> in C<$args> will force using actual worker IP/hostname
-even on KVM guests if set to 0.
+Optional named parameter C<inside_sut> in C<$args> will force using actual
+worker IP/hostname even on KVM guests if set to 0.
+
+In case of non-qemu tries to return a sane default if the test variable
+C<WORKER_HOSTNAME> was not specified.
 
 =cut
 
-sub host_ip ($args = {}) { (check_var('BACKEND', 'qemu') && ($args->{inside_sut} // 1)) ? get_var('QEMU_HOST_IP', '10.0.2.2') : get_required_var('WORKER_HOSTNAME') }
+sub host_ip ($args = {}) { (check_var('BACKEND', 'qemu') && ($args->{inside_sut} // 1)) ? get_var('QEMU_HOST_IP', '10.0.2.2') : ($bmwqemu::vars{WORKER_HOSTNAME} //= hostfqdn) }
 
 =head2 autoinst_url
 

@@ -321,8 +321,19 @@ subtest 'script_run' => sub {
     throws_ok { script_run('sleep 13', timeout => 10, die_on_timeout => 1, quiet => 1) } qr/command.*timed out/, 'exception occured on script_run() timeout';
     $testapi::distri->{script_run_die_on_timeout} = 1;
     throws_ok { script_run('sleep 13', timeout => 10, quiet => 1) } qr/command.*timed out/, 'exception occured on script_run() timeout';
+
+    throws_ok { assert_script_run('sleep 13', timeout => 10, quiet => 1) } qr/command.*timed out/, 'exception occurs on assert_script_run() timeout by default';
+    my $autotest_mock = Test::MockModule->new('autotest');
+    my @diag_messages;
+    $mock_bmwqemu->redefine(diag => sub ($msg) { push @diag_messages, $msg });
+    $autotest_mock->redefine(pause_on_failure => {ignore_failure => 1});
+    lives_ok { assert_script_run('sleep 13', timeout => 10, quiet => 1) } 'assert_script_run() timeout ignored if pausing on failure';
+    is_deeply \@diag_messages, ["ignoring failure via developer mode: command 'sleep 13' timed out"], 'ignored failure logged'
+      or diag explain \@diag_messages;
+
     $testapi::distri->{script_run_die_on_timeout} = -1;
     $fake_matched = 1;
+
 
     stderr_like { script_run('true', quiet => 1) } qr/DEPRECATED/, 'DEPRECATED message appear if `die_on_timeout` is not given.';
     stderr_unlike { script_run('true', die_on_timeout => 0, quiet => 1) } qr/DEPRECATED/, 'DEPRECATED does not appear, if `die_on_timeout=>0` is set.';
@@ -332,6 +343,28 @@ subtest 'script_run' => sub {
     $fake_exit = 1234;
     is(background_script_run('sleep 10'), '1234', 'background_script_run returns a PID');
     is(background_script_run('sleep 10', output => 'foo'), '1234', 'background_script_run with output returns valid PID');
+};
+
+sub assert_script_sudo_test ($waittime, $is_serial_terminal) {
+    my $mock_testapi = Test::MockModule->new('testapi');
+    $mock_testapi->redefine(_handle_found_needle => sub { return $_[0] });
+    $mock_testapi->noop(qw(send_key enter_cmd));
+    my $script_sudo = '';
+    $mock_testapi->redefine(hashed_string => 'XXX');
+    $mock_testapi->redefine(wait_serial => 'XXX-0-');
+    $mock_testapi->redefine(is_serial_terminal => $is_serial_terminal);
+    $mock_testapi->redefine(script_sudo => sub { $script_sudo = "$_[0]"; return "XXX-0-" });
+    is assert_script_sudo('echo foo', $waittime), undef, 'successful assertion of script_sudo (1)';
+    is $script_sudo, 'echo foo', 'script_sudo called like expected(1)';
+    is assert_script_sudo('bash', $waittime), undef, 'successful assertion of script_sudo (2)';
+    is $script_sudo, 'bash', 'script_sudo called like expected(2)';
+}
+
+subtest 'assert_script_sudo' => sub {
+    subtest('Test assert_script_sudo', \&assert_script_sudo_test, 0, 0);
+    subtest('Test assert_script_sudo', \&assert_script_sudo_test, 0, 1);
+    subtest('Test assert_script_sudo', \&assert_script_sudo_test, 10, 0);
+    subtest('Test assert_script_sudo', \&assert_script_sudo_test, 10, 1);
 };
 
 subtest 'check_assert_screen' => sub {
@@ -744,6 +777,7 @@ subtest 'check quiet option on script runs' => sub {
     is(assert_script_run('true', quiet => 0), undef, 'assert_script_run with _QUIET_SCRIPT_CALLS=1 and quiet=>0');
     ok(!validate_script_output('script', sub { m/output/ }, quiet => 0), 'validate_script_output with _QUIET_SCRIPT_CALLS=1 and quiet=>0');
     delete $bmwqemu::vars{_QUIET_SCRIPT_CALLS};
+    $mock_testapi->unmock('wait_serial');
 };
 
 subtest 'host_ip, autoinst_url' => sub {
@@ -1003,6 +1037,26 @@ subtest 'mouse click' => sub {
     $cmds = [];
     mouse_tclick();
     is $cmds->[0]{button}, 'left', 'mouse_tclick called with default button' or diag explain $cmds;
+};
+
+is_deeply testapi::_handle_found_needle(undef, undef, undef), undef, 'handle_found_needle returns no found needle by default';
+$bmwqemu::vars{CASEDIR} = 'foo';
+is get_test_data('foo'), undef, 'get_test_data can be called';
+lives_ok { become_root } 'become_root can be called';
+like(exception { ensure_installed }, qr/implement.*for your distri/, 'ensure_installed can be called');
+lives_ok { hold_key('ret') } 'hold_key can be called';
+lives_ok { release_key('ret') } 'release_key can be called';
+lives_ok { reset_consoles } 'reset_consoles can be called';
+lives_ok { power('on') } 'power can be called';
+lives_ok { save_memory_dump } 'save_memory_dump can be called';
+like(exception { save_storage_drives }, qr/should be called.*post_fail_hook/, 'save_storage_drives should be called special');
+lives_ok { freeze_vm } 'freeze_vm can be called';
+lives_ok { resume_vm } 'resume_vm can be called';
+
+subtest 'upload_asset' => sub {
+    my $mock_testapi = Test::MockModule->new('testapi');
+    $mock_testapi->noop('assert_script_run');
+    ok upload_asset('foo'), 'upload_asset can be called';
 };
 
 done_testing;

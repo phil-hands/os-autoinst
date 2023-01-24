@@ -13,6 +13,7 @@ use Test::Fatal;
 use Mojo::JSON;
 use OpenQA::Isotovideo::CommandHandler;
 use OpenQA::Isotovideo::Interface;
+use OpenQA::Isotovideo::Runner;
 
 # declare fake file descriptors
 my $cmd_srv_fd = 0;
@@ -25,18 +26,18 @@ my $rpc_mock = Test::MockModule->new('myjsonrpc');
 $rpc_mock->redefine(send_json => sub {
         my ($fd, $cmd) = @_;
         if (!defined($fd) || ($fd != $cmd_srv_fd && $fd != $backend_fd && $fd != $answer_fd)) {
-            fail('invalid file descriptor passed to send_json: ' . ($fd ? $fd : 'undef'));
-            return;
+            fail('invalid file descriptor passed to send_json: ' . ($fd ? $fd : 'undef'));    # uncoverable statement
+            return;    # uncoverable statement
         }
         $last_received_msg_by_fd[$fd] = $cmd;
 });
 $rpc_mock->redefine(read_json => sub {
-        fail('we do not expect anything to be read here');
+        fail('we do not expect anything to be read here');    # uncoverable statement
 });
 
 # mock bmwqemu/backend
 {
-    package FakeBackend;
+    package FakeBackend;    # uncoverable statement
     sub new ($class) { bless({messages => []}, $class) }
     sub _send_json ($self, $cmd) {
         push(@{$self->{messages}}, $cmd);
@@ -85,6 +86,7 @@ subtest status => sub {
             pause_test_name => 'foo',
             pause_on_screen_mismatch => Mojo::JSON->false,
             pause_on_next_command => 0,
+            pause_on_failure => 0,
             test_execution_paused => 0,
             devel_mode_major_version => $OpenQA::Isotovideo::Interface::developer_mode_major_version,
             devel_mode_minor_version => $OpenQA::Isotovideo::Interface::developer_mode_minor_version,
@@ -254,6 +256,28 @@ subtest 'set_pause_on_next_command, postponing command, resuming' => sub {
 
 };
 
+subtest 'set_pause_on_failure' => sub {
+    # enable pausing on failure
+    is $command_handler->pause_on_failure, 0, 'pause on failure disabled by default';
+    $command_handler->process_command($answer_fd, {cmd => 'set_pause_on_failure', flag => 1});
+    is_deeply $last_received_msg_by_fd[$cmd_srv_fd], {set_pause_on_failure => 1}, 'event passed cmd srv (1)';
+    is $command_handler->pause_on_failure, 1, 'pause on failure enabled';
+
+    # check whether pausing the test execution on a failure would cause the test to pause now
+    $command_handler->process_command($answer_fd, {cmd => 'pause_test_execution', due_to_failure => 1});
+    is $command_handler->reason_for_pause, 'manually paused', 'test execution paused due to failure if enabled';
+    $command_handler->reason_for_pause(undef);
+
+    # disable pausing on failure
+    $command_handler->process_command($answer_fd, {cmd => 'set_pause_on_failure', flag => 0});
+    is_deeply $last_received_msg_by_fd[$cmd_srv_fd], {set_pause_on_failure => 0}, 'event passed cmd srv (2)';
+    is $command_handler->pause_on_failure, 0, 'pause on failure disabled';
+
+    # check whether pausing the test execution on a failure would *not* cause the test to pause anymore
+    $command_handler->process_command($answer_fd, {cmd => 'pause_test_execution', due_to_failure => 1});
+    is $command_handler->reason_for_pause, undef, 'test execution not paused due to failure if disabled';
+};
+
 subtest 'assert_screen' => sub {
     my %args = (
         mustmatch => [qw(foo bar)],
@@ -347,8 +371,45 @@ subtest '_is_configured_to_pause_on_timeout' => sub {
     is $result, 0, '_is_configured_to_pause_on_timeout returned 0';
 };
 
+subtest check_asserted_screen => sub {
+    $command_handler->check_asserted_screen;
+    ok($command_handler->timeout, 'Timeout was set');
+};
+
+subtest signalhandler => sub {
+    my $last_signal;
+    my $runner = OpenQA::Isotovideo::Runner->new;
+    $runner->command_handler($command_handler);
+    $command_handler->once(signal => sub ($event, $sig) { $last_signal = $sig });
+    $runner->loop(1);
+    stderr_like {
+        $runner->_signal_handler('TERM');
+    } qr/isotovideo received signal TERM/, 'Signal logged';
+    is($runner->loop, 0, 'Loop was stopped');
+    is($last_signal, undef, 'No event emitted');
+
+    stderr_like {
+        $runner->_signal_handler('INT');
+    } qr/isotovideo received signal INT/, 'Signal logged';
+    is($last_signal, 'INT', 'Event emitted');
+};
+
+subtest 'No readable JSON' => sub {
+    my $runner = OpenQA::Isotovideo::Runner->new;
+    $runner->command_handler($command_handler);
+    # We need valid fd's so fileno works but they're never used
+    open(my $readable, "$Bin");
+    $runner->testfd($readable);
+    $runner->cmd_srv_fd($readable);
+    stderr_like {
+        $runner->_read_response(undef, $readable);
+    } qr/THERE IS NOTHING TO READ/, 'no response';
+    is($runner->loop, 0, 'Loop was stopped');
+};
+
 done_testing;
 
 END {
     unlink OpenQA::Isotovideo::CommandHandler::AUTOINST_STATUSFILE;
+    unlink bmwqemu::STATE_FILE;
 }

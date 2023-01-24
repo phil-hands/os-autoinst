@@ -46,7 +46,7 @@ devel_requires:
   perl(Devel::Cover):
   perl(Devel::Cover::Report::Codecov):
   perl(Template::Toolkit):
-  perl(Perl::Tidy): '== 20220613'
+  perl(Perl::Tidy): '== 20221112'
   ShellCheck:
 
 docker_requires:
@@ -110,6 +110,8 @@ test_requires:
   '%yamllint_requires':
   perl(Inline::Python):
   python3-Pillow-tk:
+  tesseract-ocr:
+  tesseract-ocr-traineddata-english:
 
 main_requires:
   git-core:
@@ -155,6 +157,7 @@ main_requires:
   perl(Mojo::UserAgent):
   perl(Mojolicious::Lite):
   perl(Net::DBus):
+  perl(Net::Domain):
   perl(Net::IP):
   perl(Net::SNMP):
   perl(Net::SSH2):

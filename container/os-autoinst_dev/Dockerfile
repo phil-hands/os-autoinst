@@ -35,6 +35,8 @@ RUN zypper in -y -C \
        qemu-x86 \
        shadow \
        sudo \
+       tesseract-ocr \
+       tesseract-ocr-traineddata-english \
        which \
        xorg-x11-Xvnc \
        xterm \
@@ -88,6 +90,7 @@ RUN zypper in -y -C \
        'perl(Mojolicious)' \
        'perl(Mojolicious::Lite)' \
        'perl(Net::DBus)' \
+       'perl(Net::Domain)' \
        'perl(Net::IP)' \
        'perl(Net::SNMP)' \
        'perl(Net::SSH2)' \
