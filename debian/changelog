@@ -1,6 +1,12 @@
+os-autoinst (4.6.1674476646.0798a03c-2) unstable; urgency=medium
+
+  * update Standards-Version
+  * drop t/29-backend-generalhw.t (closes: #1031195)
+
+ -- Philip Hands <phil@hands.com>  Fri, 17 Feb 2023 13:55:24 +0100
+
 os-autoinst (4.6.1674476646.0798a03c-1) unstable; urgency=medium
 
-  [ Philip Hands ]
   * Update to new upstream version 4.6.1674476646.0798a03c.
   * set myself as maintainer
 
