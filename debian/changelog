@@ -1,3 +1,9 @@
+os-autoinst (4.6.1674476646.0798a03c-3) unstable; urgency=medium
+
+  * disable fragile 10-virtio_terminal.t test (Closes: #1031195)
+
+ -- Philip Hands <phil@hands.com>  Fri, 24 Feb 2023 21:06:27 +0100
+
 os-autoinst (4.6.1674476646.0798a03c-2) unstable; urgency=medium
 
   * update Standards-Version
