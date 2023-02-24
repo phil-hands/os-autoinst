@@ -1,3 +1,9 @@
+os-autoinst (4.6.1674476646.0798a03c-4) unstable; urgency=medium
+
+  * extend (too short for some arches) test timeout
+
+ -- Philip Hands <phil@hands.com>  Fri, 24 Feb 2023 23:19:41 +0100
+
 os-autoinst (4.6.1674476646.0798a03c-3) unstable; urgency=medium
 
   * disable fragile 10-virtio_terminal.t test (Closes: #1031195)
