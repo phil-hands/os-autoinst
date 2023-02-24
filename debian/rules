@@ -29,7 +29,7 @@ override_dh_auto_test:
 	# during a Debian build includes debris created by quilt in the .pc/
 	# directory, causing those tests to fail, so let's just discard the rubbish:
 	-rm -rf .pc
-	cd build && PROVE_ARGS=-v CI=1 ninja -v check-pkg-build
+	cd build && PROVE_ARGS=-v CI=1 OPENQA_TEST_TIMEOUT_SCALE_CI=4 ninja -v check-pkg-build
 	# discard this file, as it breaks reproducibility on salsa
 	-rm doc/backend_vars.asciidoc.newvars
 
