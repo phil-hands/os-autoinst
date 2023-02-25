@@ -1,3 +1,9 @@
+os-autoinst (4.6.1674476646.0798a03c-5) unstable; urgency=medium
+
+  * mips64el needs even longer for the tests
+
+ -- Philip Hands <phil@hands.com>  Sat, 25 Feb 2023 10:07:19 +0100
+
 os-autoinst (4.6.1674476646.0798a03c-4) unstable; urgency=medium
 
   * extend (too short for some arches) test timeout
