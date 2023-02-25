@@ -1,3 +1,9 @@
+os-autoinst (4.6.1674476646.0798a03c-6) unstable; urgency=medium
+
+  * make test exclusions conditional on arch
+
+ -- Philip Hands <phil@hands.com>  Sat, 25 Feb 2023 20:32:04 +0100
+
 os-autoinst (4.6.1674476646.0798a03c-5) unstable; urgency=medium
 
   * mips64el needs even longer for the tests
