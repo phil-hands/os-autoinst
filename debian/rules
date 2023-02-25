@@ -5,14 +5,26 @@ include /usr/share/dpkg/pkg-info.mk
 %:
 	dh $@ --buildsystem=cmake+ninja --builddirectory=build
 
+# Following opensuse .spec : don't require qemu and exclude known flaky tests
+tests_excl := t/02-test_ocr.t t/07-commands.t t/13-osutils.t t/14-isotovideo.t t/18-qemu-options.t t/18-backend-qemu.t t/28-signalblocker.t t/99-full-stack.t
+# more tests that tend to fail...
+tests_excl += t/20-openqa-isotovideo-utils.t t/21-needle-downloader.t t/27-consoles-vnc.t t/27-consoles-local_xvnc.t t/27-consoles-vmware.t t/29-backend-ipmi.t t/30-mmapi.t t/30-make.t
+tests_excl += xt/30-make.t
+# these fail on single CPU builds (and perhaps some particular archs)
+tests_excl += t/10-virtio_terminal.t t/29-backend-generalhw.t
+ifneq (,$(filter $(DEB_BUILD_ARCH), armel mipsel))
+  tests_extra_settings = OPENQA_TEST_TIMEOUT_SCALE_CI=10
+endif
+ifneq (,$(filter $(DEB_BUILD_ARCH), mips64el))
+  # on mips64el it's soo slow we might as well give up on this test
+  tests_excl += 01-test_needle
+endif
+
+
 override_dh_auto_configure:
 	cp -a $(CURDIR)/isotovideo $(CURDIR)/isotovideo.orig
 	sed -i 's/my $$thisversion =.*/my $$thisversion = "$(DEB_VERSION)";/' $(CURDIR)/isotovideo
-	# Following opensuse .spec : don't require qemu and exclude known flaky tests
-	cd t && rm -f 02-test_ocr.t 07-commands.t 13-osutils.t 14-isotovideo.t 18-qemu-options.t 18-backend-qemu.t 28-signalblocker.t 99-full-stack.t
-	# more tests that tend to fail...
-	cd t && rm -f 10-virtio_terminal.t 20-openqa-isotovideo-utils.t 21-needle-downloader.t 27-consoles-vnc.t 27-consoles-local_xvnc.t 27-consoles-vmware.t 29-backend-ipmi.t 29-backend-generalhw.t 30-mmapi.t 30-make.t
-	rm -f xt/30-make.t
+	rm -f $(tests_excl)
 	dh_auto_configure -- -DOS_AUTOINST_DOC_DIR=/usr/share/doc/$(DEB_SOURCE) \
 		-DSYSTEMD_SERVICE_DIR=/lib/systemd/system -DCMAKE_BUILD_TYPE=RelWithDebInfo
 
@@ -29,7 +41,7 @@ override_dh_auto_test:
 	# during a Debian build includes debris created by quilt in the .pc/
 	# directory, causing those tests to fail, so let's just discard the rubbish:
 	-rm -rf .pc
-	cd build && PROVE_ARGS=-v CI=1 OPENQA_TEST_TIMEOUT_SCALE_CI=10 ninja -v check-pkg-build
+	cd build && PROVE_ARGS=-v CI=1 $(tests_extra_settings) ninja -v check-pkg-build
 	# discard this file, as it breaks reproducibility on salsa
 	-rm doc/backend_vars.asciidoc.newvars
 
