@@ -19,6 +19,7 @@ use Scalar::Util 'blessed';
 use Mojo::IOLoop::ReadWriteProcess 'process';
 use Mojo::IOLoop::ReadWriteProcess::Session 'session';
 use Mojo::File qw(path);
+use File::Glob qw(bsd_glob);
 
 our @EXPORT_OK = qw(loadtest $selected_console $last_milestone_console query_isotovideo);
 
@@ -34,8 +35,9 @@ script called main.pm. This is either located in $vars{PRODUCTDIR} or
 $vars{CASEDIR} (e.g. <distribution>/products/<product>/main.pm).
 
 Wheels can be used to add functionality from other repositories. If a file
-wheels.yaml is present the specified git repositories are cloned before tests
-are run. $vars{WHEELS_DIR} defaults to $vars{CASEDIR} if not set explicitly.
+`wheels.yaml` is present the specified git repositories are cloned before tests
+are run. $vars{WHEELS_DIR} defaults to the working directory of `isotovideo`
+if not set explicitly and determines where wheels are stored.
 
 This script does not actually run the tests, but queues them to be run by
 autotest.pm. A test is queued by calling the loadtest function which is also
@@ -45,7 +47,8 @@ loadtest is called.
 =cut
 
 sub find_script ($script) {
-    if (defined(my $wheel = (glob Cwd::getcwd . "/*/tests/$script"))) {
+    my $wheels_dir = $bmwqemu::vars{WHEELS_DIR} // Cwd::getcwd;
+    if (defined(my $wheel = bsd_glob "$wheels_dir/*/tests/$script")) {
         return $wheel;
     }
     my $casedir = $bmwqemu::vars{CASEDIR};
@@ -93,6 +96,17 @@ e.g. by making use of the openQA asset download feature.
 
 =cut
 
+sub _debug_python_version () {
+    state $python_loaded = 0;
+    return if $python_loaded++;
+    my $code = <<~'EOM';
+    use Inline::Python;
+    return Inline::Python::py_eval('__import__("sys").version', 0);
+    EOM
+    my $debug = eval $code;
+    bmwqemu::diag "Using python version " . $debug;
+}
+
 sub loadtest ($script, %args) {
     no utf8;    # Inline Python fails on utf8, so let's exclude it here
     my $casedir = $bmwqemu::vars{CASEDIR};
@@ -112,14 +126,25 @@ sub loadtest ($script, %args) {
         $code .= "require '$script_path';";
     }
     elsif ($script =~ m/\.py$/) {
+        _debug_python_version();
         # Adding the include path of os-autoinst into python context
         my $inc = File::Basename::dirname(__FILE__);
-        $code .= "
+        my $script_dir = path(File::Basename::dirname($script_path))->to_abs;
+        $code .= <<~"EOM";
             use base 'basetest';
-            use Mojo::File 'path';
-            use Inline Python => 'import sys; sys.path.append(\"$inc\")';
-            use Inline Python => path('$casedir/$script')->slurp;
-            ";
+            use Inline::Python qw(py_eval py_bind_func py_study_package);
+            py_eval(<<'END_OF_PYTHON_CODE');
+            import sys
+            sys.path.append("$inc")
+            sys.path.append("$script_dir")
+            import $name
+            END_OF_PYTHON_CODE
+            # Bind the python functions to the perl $name package
+            my %info = py_study_package("$name");
+            for my \$func (\@{ \$info{functions} }) {
+                py_bind_func("${name}::\$func", "$name", \$func);
+            }
+            EOM
         $is_python = 1;
     }
     eval $code;
@@ -143,6 +168,9 @@ sub loadtest ($script, %args) {
         unless (blessed($args{run_args}) && $args{run_args}->isa('OpenQA::Test::RunArgs')) {
             die 'The run_args must be a sub-class of OpenQA::Test::RunArgs';
         }
+
+        die 'run_args is not supported in Python test modules.' if $is_python;
+
         $test->{run_args} = $args{run_args};
         delete $args{run_args};
     }

@@ -44,7 +44,7 @@ requires 'Mojo::JSON';
 requires 'Mojo::Log';
 requires 'Mojo::URL';
 requires 'Mojo::UserAgent';
-requires 'Mojolicious', '>= 8.42';
+requires 'Mojolicious', '>= 9.34';
 requires 'Mojolicious::Lite';
 requires 'Net::DBus';
 requires 'Net::Domain';
@@ -80,7 +80,7 @@ on 'test' => sub {
     requires 'Inline::Python';
     requires 'Mojo::IOLoop::ReadWriteProcess', '>= 0.28';
     requires 'Perl::Critic';
-    requires 'Perl::Critic::Freenode';
+    requires 'Perl::Critic::Community';
     requires 'Perl::Critic::Policy';
     requires 'Perl::Critic::Utils';
     requires 'Pod::Coverage';
@@ -102,7 +102,7 @@ on 'devel' => sub {
     requires 'Code::TidyAll';
     requires 'Devel::Cover';
     requires 'Devel::Cover::Report::Codecov';
-    requires 'Perl::Tidy', '== 20221112';
+    requires 'Perl::Tidy', '== 20230912';
     requires 'Template::Toolkit';
 
 };

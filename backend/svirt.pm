@@ -1,9 +1,10 @@
 # Copyright 2009-2013 Bernhard M. Wiedemann
-# Copyright 2012-2020 SUSE LLC
+# Copyright 2012-2023 SUSE LLC
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 package backend::svirt;
 use Mojo::Base 'backend::virt', -signatures;
+use Mojo::File qw(path);
 use File::Basename;
 use IO::Scalar;
 use Time::HiRes 'usleep';
@@ -12,11 +13,16 @@ use bmwqemu;
 use constant SERIAL_CONSOLE_DEFAULT_PORT => 0;
 use constant SERIAL_CONSOLE_DEFAULT_DEVICE => 'console';
 
+# root-sut-serial (ssh-virtsh-serial for root)
 use constant SERIAL_TERMINAL_DEFAULT_PORT => 1;
 use constant SERIAL_TERMINAL_DEFAULT_DEVICE => 'console';
 
+# user-sut-serial (ssh-virtsh-serial for user)
+use constant SERIAL_USER_TERMINAL_DEFAULT_PORT => 2;
+use constant SERIAL_USER_TERMINAL_DEFAULT_DEVICE => 'console';
+
 use Exporter 'import';
-our @EXPORT_OK = qw(SERIAL_CONSOLE_DEFAULT_PORT SERIAL_CONSOLE_DEFAULT_DEVICE SERIAL_TERMINAL_DEFAULT_PORT SERIAL_TERMINAL_DEFAULT_DEVICE);
+our @EXPORT_OK = qw(SERIAL_CONSOLE_DEFAULT_PORT SERIAL_CONSOLE_DEFAULT_DEVICE SERIAL_TERMINAL_DEFAULT_PORT SERIAL_TERMINAL_DEFAULT_DEVICE SERIAL_USER_TERMINAL_DEFAULT_PORT SERIAL_USER_TERMINAL_DEFAULT_DEVICE);
 
 # this is a fake backend to some extend. We don't start VMs, but provide ssh access
 # to a libvirt running host (KVM for System Z in mind)
@@ -90,12 +96,10 @@ sub scp_get ($self, $src, $dest) {
     my %credentials = $self->get_ssh_credentials(_is_hyperv ? 'hyperv' : 'default');
     my $ssh = $self->new_ssh_connection(%credentials);
 
-    open(my $fh, '>', $dest) or die "Could not open file '$dest' $!";
     bmwqemu::diag("SCP file: '$src' => '$dest'");
     my $output = IO::Scalar->new;
     $ssh->scp_get($src, $output) or die "SCP failed";
-    print $fh $output;
-    close $fh;
+    path($dest)->spew($output);
     $ssh->disconnect();
 }
 
@@ -167,25 +171,24 @@ sub load_snapshot ($self, $args) {
 }
 
 sub get_ssh_credentials ($self, $domain = 'default') {
-    unless ($self->{ssh_credentials}) {
-        $self->{ssh_credentials} = {
+    my $ssh_credentials = $self->{ssh_credentials};
+    unless ($ssh_credentials) {
+        $ssh_credentials = $self->{ssh_credentials} = {
             default => {
                 hostname => $bmwqemu::vars{VIRSH_HOSTNAME} || die('Need variable VIRSH_HOSTNAME'),
                 username => $bmwqemu::vars{VIRSH_USERNAME} // 'root',
                 password => $bmwqemu::vars{VIRSH_PASSWORD} || die('Need variable VIRSH_PASSWORD'),
             }
         };
-        if (_is_hyperv) {
-            # Credentials for hyperv intermediary host
-            $self->{ssh_credentials}->{hyperv} = {
-                hostname => $bmwqemu::vars{VIRSH_GUEST} || die('Need variable VIRSH_GUEST'),
-                password => $bmwqemu::vars{VIRSH_GUEST_PASSWORD} || die('Need variable VIRSH_GUEST_PASSWORD'),
-                username => 'root',
-            };
-        }
+        # read/require credentials for Hyper-V intermediary host
+        $ssh_credentials->{hyperv} = {
+            hostname => $bmwqemu::vars{VIRSH_GUEST} || die('Need variable VIRSH_GUEST'),
+            password => $bmwqemu::vars{VIRSH_GUEST_PASSWORD} || die('Need variable VIRSH_GUEST_PASSWORD'),
+            username => 'root',
+        } if _is_hyperv;
     }
-    die("Missing SSH credentials domain '$domain'") unless ($self->{ssh_credentials}->{$domain});
-    return %{$self->{ssh_credentials}->{$domain}};
+    die "Missing ssh credentials domain '$domain'" unless my $c = $ssh_credentials->{$domain};
+    return %$c;
 }
 
 sub start_serial_grab ($self, $name) {

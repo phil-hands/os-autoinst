@@ -53,7 +53,7 @@ our @EXPORT = qw($realname $username $password $serialdev %cmd %vars
   become_root x11_start_program ensure_installed eject_cd power
 
   switch_network
-  save_memory_dump save_storage_drives freeze_vm resume_vm
+  save_memory_dump freeze_vm resume_vm save_storage
 
   diag hashed_string
 
@@ -69,16 +69,15 @@ our $realname = "Bernhard M. Wiedemann";
 our $username;
 our $password;
 
+our $last_matched_needle;
 our $serialdev;
 
-our $last_matched_needle;
-
-sub send_key;
 sub check_screen;
-sub type_string;
-sub type_password;
 sub enter_cmd;
-
+sub is_serial_terminal;
+sub send_key;
+sub type_password;
+sub type_string;
 
 =head1 introduction
 
@@ -136,6 +135,7 @@ Used for internal initialization, do not call from tests.
 
 sub _serialdev () {
     return 'hvc0' if get_var('OFW') || get_var('BACKEND', '') =~ /s390x|pvm_hmc/;
+    return 'ttysclp0' if (check_var('ARCH', 's390x') && check_var('BACKEND', 'qemu'));
     return get_var('SERIALDEV', 'ttyS0');
 }
 
@@ -173,7 +173,7 @@ Saves screenshot of current SUT screen.
 
 =cut
 
-sub save_screenshot () { $autotest::current_test->take_screenshot }
+sub save_screenshot () { $autotest::current_test->take_screenshot unless is_serial_terminal }
 
 =head2 record_soft_failure
 
@@ -245,8 +245,7 @@ sub force_soft_failure ($reason) {
     $autotest::current_test->record_soft_failure_result($reason, force_status => 1);
 }
 
-sub _handle_found_needle {
-    my ($foundneedle, $rsp, $tags) = @_;
+sub _handle_found_needle ($foundneedle, $rsp, $tags) {
     # convert the needle back to an object
     $foundneedle->{needle} = needle->new($foundneedle->{needle});
     my $img = tinycv::from_ppm(decode_base64($rsp->{image}));
@@ -447,7 +446,7 @@ sub match_has_tag ($tag) { $last_matched_needle ? $last_matched_needle->{needle}
 
 =head2 assert_and_click
 
-  assert_and_click($mustmatch [, timeout => $timeout] [, button => $button] [, clicktime => $clicktime ] [, dclick => 1 ] [, mousehide => 1 ]);
+  assert_and_click($mustmatch [, timeout => $timeout] [, button => $button] [, clicktime => $clicktime ] [, dclick => 1 ] [, mousehide => 1 ] [, point_id => $id ]);
 
 Wait for needle with C<$mustmatch> tag to appear on SUT screen. Then click
 C<$button> at the "click_point" position as defined in the needle JSON file,
@@ -456,7 +455,9 @@ needle area. If C<$dclick> is set, do double click instead.  C<$mustmatch> can
 be string or C<ARRAYREF> of strings (C<['tag1', 'tag2']>).  C<$button> is by
 default C<'left'>. C<'left'> and C<'right'> is supported. If C<$mousehide> is
 true then always move mouse to the 'hidden' position after clicking to prevent
-to hide the area where user wants to assert/click in second step.
+to hide the area where the user wants to assert/click in the second step. If
+C<$point_id> is specified, the clickpoint used will be the one with a matching
+ID.
 
 Throws C<FailedNeedle> exception if C<$timeout> timeout is hit. Default timeout is 30s.
 
@@ -468,22 +469,23 @@ sub assert_and_click ($mustmatch, %args) {
     $last_matched_needle = assert_screen($mustmatch, $args{timeout});
     bmwqemu::log_call(mustmatch => $mustmatch, %args);
 
-    my %click_args = map { $_ => $args{$_} } qw(button clicktime dclick mousehide);
+    my %click_args = map { $_ => $args{$_} } qw(button clicktime dclick mousehide point_id);
     return click_lastmatch(%click_args);
 }
 
 =head2 click_lastmatch
 
-  click_lastmatch([, button => $button] [, clicktime => $clicktime ] [, dclick => 1 ] [, mousehide => 1 ]);
+  click_lastmatch([, button => $button] [, clicktime => $clicktime ] [, dclick => 1 ] [, mousehide => 1 ] [, point_id => $id ]);
 
 Click C<$button> at the "click_point" position as defined in the needle JSON file
 of the last matched needle, or - if the JSON has not explicit "click_point" -
 in the middle of the last match area. If C<$dclick> is set, do double click
 instead. Supported values for C<$button> are C<'left'> and C<'right'>, C<'left'>
 is the default. If C<$mousehide> is true then always move mouse to the 'hidden'
-position after clicking to prevent to disturb the area where user wants to
-assert/click in second step, otherwise move the mouse back to its previous
-position.
+position after clicking to prevent to disturb the area where the user wants to
+assert/click in the second step, otherwise move the mouse back to its previous
+position. If C<$point_id> is specified, the clickpoint used will be the one
+with a matching ID.
 
 =cut
 
@@ -491,6 +493,7 @@ sub click_lastmatch (%args) {
     $args{button} //= 'left';
     $args{dclick} //= 0;
     $args{mousehide} //= 0;
+    $args{point_id} //= undef;
 
     return unless $last_matched_needle;
 
@@ -501,6 +504,7 @@ sub click_lastmatch (%args) {
     my $relative_click_point;
     for my $area (reverse @{$last_matched_needle->{area}}) {
         next unless ($relative_click_point = $area->{click_point});
+        next if defined $args{point_id} && $relative_click_point->{id} ne $args{point_id};
         $relevant_area = $area;
         last;
     }
@@ -925,7 +929,7 @@ sub assert_script_run {    # no:style:signatures
 
 =head2 script_run
 
-  script_run($cmd [, timeout => $timeout] [, output => ''] [, quiet => $quiet] [, die_on_timeout => -1]);
+  script_run($cmd [, timeout => $timeout] [, output => ''] [, quiet => $quiet] [, die_on_timeout => 1]);
 
 Deprecated mode
 
@@ -938,9 +942,10 @@ execution to complete.
 C<$output> can be used as an explanatory text that will be displayed with the execution of
 the command.
 
-With C<die_on_timeout> -1 (default) a warning will be printed to log. To avoid
-this warning, set it explicit to 0. With C<die_on_timeout> equal to 1, this command
-throw an exception, if timeout expires.
+By default C<script_run> will throw an exception if the timeout has expired.
+This is equivalent to use of C<die_on_timeout> equal to 1. To use the
+deprecated behaviour of not throwing an error on timeout set the value to 0.
+This option will be removed in the near future.
 
 <Returns> exit code received from I<$cmd> or undef if C<$timeout> is 0 or timeout
 expired and C<die_on_timeout> is not C<1>.
@@ -964,23 +969,20 @@ sub script_run {    # no:style:signatures
         }, ['timeout'], @_);
 
     bmwqemu::log_call(cmd => $cmd, %args);
-    my $die_on_timeout = delete $args{die_on_timeout};
+    my $die_on_timeout = delete $args{die_on_timeout} // 1;
     my $ret = $distri->script_run($cmd, %args);
     if ($args{timeout} > 0) {
-        if ($die_on_timeout > 0) {
-            croak("command '$cmd' timed out") if !defined($ret);
+        if ($die_on_timeout == 0) {
+            # This is to warn users of deprecated behaviour of script_run()
+            my ($package, $filename, $line) = caller;
+            my $casedir = testapi::get_var(CASEDIR => '');
+            $filename =~ s%^\Q$casedir\E/%%;
+            bmwqemu::fctwarn("DEPRECATED call of script_run() in $filename:$line " .
+                  'requested by `die_on_timeout => 0` or set
+                  $distri->{script_run_die_on_timeout}. Adapt the test code to work
+                  with the default. This workaround will be removed in the near future');
         } else {
-            # This is to warn users of script_run(), if they do not use
-            # die_on_timeout => 0 explicit.
-            if ($die_on_timeout < 0) {
-                my ($package, $filename, $line) = caller;
-                my $casedir = testapi::get_var(CASEDIR => '');
-                $filename =~ s%^\Q$casedir\E/%%;
-                bmwqemu::fctwarn("DEPRECATED call of script_run() in $filename:$line " .
-                      'add `die_on_timeout => ?` to the call or set
-                      $distri->{script_run_die_on_timeout} to avoid this
-                      warning');
-            }
+            croak("command '$cmd' timed out") if !defined($ret);
         }
     }
     return $ret;
@@ -1142,8 +1144,7 @@ This will return content of the file located in data/autoyast/autoinst.xml
 
 =cut
 
-sub get_test_data {
-    my ($path) = @_;
+sub get_test_data ($path) {
     defined $bmwqemu::vars{CASEDIR} or die 'Need variable CASEDIR';
     $path = "$bmwqemu::vars{CASEDIR}/data/$path";
     bmwqemu::log_call(path => $path);
@@ -1239,9 +1240,7 @@ I<The implementation is distribution specific and not always available.>
 
 =cut
 
-sub become_root {
-    return $distri->become_root;
-}
+sub become_root () { $distri->become_root }
 
 =head2 ensure_installed
 
@@ -1253,9 +1252,7 @@ I<The implementation is distribution specific and not always available.>
 
 =cut
 
-sub ensure_installed {
-    return $distri->ensure_installed(@_);
-}
+sub ensure_installed (@args) { $distri->ensure_installed(@args) }
 
 =head2 hashed_string
 
@@ -1293,9 +1290,7 @@ Special characters naming:
 =cut
 
 sub send_key {    # no:style:signatures
-    my $key = shift;
-    my %args = (@_ == 1) ? (do_wait => +shift()) : @_;
-    $args{do_wait} //= 0;
+    my ($key, %args) = @_;
     $args{wait_screen_change} //= 0;
     bmwqemu::log_call(key => $key, %args);
     if ($args{wait_screen_change}) {
@@ -1314,8 +1309,7 @@ Hold one C<$key> until release it
 
 =cut
 
-sub hold_key {
-    my ($key) = @_;
+sub hold_key ($key) {
     bmwqemu::log_call(key => $key);
     query_isotovideo('backend_hold_key', {key => $key});
 }
@@ -1328,8 +1322,7 @@ Release one C<$key> which is kept holding
 
 =cut
 
-sub release_key {
-    my $key = shift;
+sub release_key ($key) {
     bmwqemu::log_call(key => $key);
     query_isotovideo('backend_release_key', {key => $key});
 }
@@ -1346,9 +1339,7 @@ Throws C<FailedNeedle> exception if needle is not matched until C<$counter> is 0
 
 =cut
 
-sub send_key_until_needlematch {
-    my ($tag, $key, $counter, $timeout) = @_;
-
+sub send_key_until_needlematch ($tag, $key, $counter = undef, $timeout = undef) {
     $counter //= 20;
     $timeout //= 1;
 
@@ -1746,7 +1737,7 @@ if you did something to the system that affects the console (e.g. trigger reboot
 
 =cut
 
-sub reset_consoles {
+sub reset_consoles () {
     query_isotovideo('backend_reset_consoles');
     return;
 }
@@ -1775,22 +1766,20 @@ I<Only supported by qemu backend.>
 
 =cut
 
-sub start_audiocapture {
+sub start_audiocapture () {
     my $fn = $autotest::current_test->capture_filename;
     my $filename = join('/', bmwqemu::result_dir(), $fn);
     bmwqemu::log_call(filename => $filename);
     return query_isotovideo('backend_start_audiocapture', {filename => $filename});
 }
 
-sub _check_or_assert_sound {
-    my ($mustmatch, $check) = @_;
+sub _snd2png ($wavfile, $imgpath) { system("snd2png $wavfile $imgpath") }    # uncoverable statement
 
+sub _check_or_assert_sound ($mustmatch, $check = undef) {
     my $result = $autotest::current_test->stop_audiocapture();
     my $wavfile = join('/', bmwqemu::result_dir(), $result->{audio});
-    system("snd2png $wavfile $result->{audio}.png");
-
     my $imgpath = "$result->{audio}.png";
-
+    _snd2png($wavfile, $imgpath);
     return $autotest::current_test->verify_sound_image($imgpath, $mustmatch, $check);
 }
 
@@ -1805,8 +1794,7 @@ I<Only supported by QEMU backend.>
 
 =cut
 
-sub assert_recorded_sound {
-    my ($mustmatch) = @_;
+sub assert_recorded_sound ($mustmatch) {
     return _check_or_assert_sound $mustmatch;
 }
 
@@ -1821,8 +1809,7 @@ I<Only supported by QEMU backend.>
 
 =cut
 
-sub check_recorded_sound {
-    my ($mustmatch) = @_;
+sub check_recorded_sound ($mustmatch) {
     return _check_or_assert_sound $mustmatch, 1;
 }
 
@@ -1836,10 +1823,7 @@ Trigger backend specific power action, can be C<'on'>, C<'off'>, C<'acpi'> or C<
 
 =cut
 
-sub power {
-
-    # params: (on), off, acpi, reset
-    my ($action) = @_;
+sub power ($action) {
     bmwqemu::log_call(action => $action);
     query_isotovideo('backend_power', {action => $action});
 }
@@ -1936,8 +1920,7 @@ I<Currently only qemu backend is supported.>
 
 =cut
 
-sub save_memory_dump {
-    my %nargs = @_;
+sub save_memory_dump (%nargs) {
     $nargs{filename} ||= $autotest::current_test->{name};
 
     bmwqemu::log_call(%nargs);
@@ -1946,35 +1929,22 @@ sub save_memory_dump {
     query_isotovideo('backend_save_memory_dump', \%nargs);
 }
 
-=head2 save_storage_drives
+=head2 save_storage
 
-  save_storage_drives([$filename]);
+  save_storage(filename => undef);
 
-Saves all of the SUT drives using C<$filename> as part of the final filename,
-the default will be the current test's name. The disk number will be always present.
-
-This method must be called within a post_fail_hook.
+Saves all of the SUT volumes using C<$filename> as part of the final filename,
+the default will be the current test's name.
 
 I<Currently only qemu backend is supported.>
 
 =cut
 
-sub save_storage_drives {
-    my $filename ||= $autotest::current_test->{name};
-    die "save_storage_drives should be called within a post_fail_hook" unless ((caller(1))[3]) =~ /post_fail_hook/;
-
-    bmwqemu::log_call();
-    bmwqemu::diag("Trying to save machine drives");
-    bmwqemu::load_vars();
-
-    # Right now, we're saving all the disks
-    # sometimes we might not want to. This could be improved.
-    if (my $nd = $bmwqemu::vars{NUMDISKS}) {
-        for my $i (1 .. $nd) {
-            query_isotovideo('backend_save_storage_drives', {disk => $i, filename => $filename});
-        }
-    }
+sub save_storage (%nargs) {
+    $nargs{filename} ||= $autotest::current_test->{name};
+    query_isotovideo('backend_save_storage', \%nargs);
 }
+
 
 =head2 freeze_vm
 
@@ -1990,7 +1960,7 @@ I<Currently only qemu backend is supported.>
 
 =cut
 
-sub freeze_vm {
+sub freeze_vm () {
     # While it might be a good idea to allow the user to stop the vm within a test
     # we're not encouraging them to do that outside a post_fail_hook or at any point
     # in the test code.
@@ -2011,7 +1981,7 @@ I<Currently only qemu backend is supported.>
 
 =cut
 
-sub resume_vm {
+sub resume_vm () {
     bmwqemu::log_call();
     query_isotovideo('backend_cont_vm');
 }
@@ -2028,7 +1998,7 @@ file is then parsed as jUnit format and extra test results are created from it.
 =cut
 
 # XXX: To keep until tests are adapted
-sub parse_junit_log { return parse_extra_log('JUnit', shift) }
+sub parse_junit_log ($path) { return parse_extra_log('JUnit', $path) }
 
 =head2 parse_extra_log
 
@@ -2040,13 +2010,11 @@ Upload log file from SUT (calls upload_logs internally). The uploaded
 file is then parsed as the format supplied, that can be understood by OpenQA::Parser
  and extra test results are created from it.
 
- Formats currently supported are: JUnit, XUnit, LTP
+ Formats currently supported are: JUnit, XUnit, LTP, IPA, TAP
 
 =cut
 
-sub parse_extra_log {
-    my ($format, $file) = @_;
-
+sub parse_extra_log ($format, $file) {
     $file = upload_logs($file);
     my @tests;
 
@@ -2186,7 +2154,7 @@ sub upload_logs ($file, %args) {
     $cmd .= autoinst_url("/uploadlog/$basename");
     if ($failok) {
         # just use script_run so we don't care if the upload fails
-        script_run($cmd, $timeout, die_on_timeout => 1);
+        script_run($cmd, $timeout);
     }
     else {
         assert_script_run($cmd, $timeout);
@@ -2220,9 +2188,7 @@ C<$nocheck> parameter:
 
 =cut
 
-sub upload_asset {
-    my ($file, $public, $nocheck) = @_;
-
+sub upload_asset ($file, $public = undef, $nocheck = undef) {
     if (get_var('OFFLINE_SUT')) {
         record_info('upload skipped', "Skipped uploading asset '$file' as we are offline");
         return;

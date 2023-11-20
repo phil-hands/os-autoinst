@@ -7,6 +7,7 @@ use Mojo::Base -base, -signatures;
 use Mojo::URL;
 use Mojo::File qw(path);
 use JSON::Validator;
+use Cwd 'cwd';
 use YAML::XS;    # Required by JSON::Validator as a runtime dependency
 use YAML::PP;
 
@@ -37,9 +38,12 @@ sub calculate_git_hash ($git_repo_dir) {
     return $git_hash;
 }
 
-sub clone_git ($local_path, $clone_url, $clone_depth, $branch, $dir, $dir_variable) {
-    return bmwqemu::diag "Skipping to clone '$clone_url'; $local_path already exists" if -e $local_path;
-    bmwqemu::fctinfo "Cloning git URL '$clone_url'";
+sub clone_git ($local_path, $clone_url, $clone_depth, $branch, $dir, $dir_variable, $direct_fetch) {
+    if (-e $local_path) {
+        bmwqemu::diag "Skipping to clone '$clone_url'; $local_path already exists";
+        return 1;
+    }
+    bmwqemu::fctinfo "Cloning git URL '$clone_url' into '" . cwd . "'";
     my $branch_args = '';
     if ($branch) {
         bmwqemu::fctinfo "Checking out git refspec/branch '$branch'";
@@ -53,15 +57,23 @@ sub clone_git ($local_path, $clone_url, $clone_depth, $branch, $dir, $dir_variab
         return 1;
     };
     return $handle_output->($?, @out) unless ($branch && grep /warning: Could not find remote branch/, @out);
-    # maybe we misspelled or maybe someone gave a commit hash instead
-    # for which we need to take a different approach by downloading the
-    # repository in the necessary depth until we can reach the commit
-    # References:
+
+    # if cloning with `--branch=…` does not work, just clone the default branch instead and fetch and checkout the missing
+    # ref manually
+    @out = qx{$clone_cmd --depth=$clone_depth $clone_url 2>&1};
+    if ($direct_fetch) {
+        bmwqemu::diag "Fetching '$branch' from origin manually";
+        $handle_output->($?, @out);
+        @out = qx{git -C "$local_path" fetch origin "$branch" 2>&1 && git -C "$local_path" checkout FETCH_HEAD 2>&1};
+        return $handle_output->($?, @out) unless (grep /could(n't| not) find remote ref/, @out);
+    }
+
+    # if fetching the specified rev did not work, take yet another approach (maybe we just misspelled, though)
+    # note: This approach repeatedly fetches further commits with increasing depth until the referenced rev exists.
+    # references:
     # * https://stackoverflow.com/questions/18515488/how-to-check-if-the-commit-exists-in-a-git-repository-by-its-sha-1
     # * https://stackoverflow.com/questions/26135216/why-isnt-there-a-git-clone-specific-commit-option
     bmwqemu::diag "Fetching more remote objects to ensure availability of '$branch'";
-    @out = qx{$clone_cmd --depth=$clone_depth $clone_url 2>&1};
-    $handle_output->($?, @out);
     while (qx[git -C $local_path cat-file -e $branch^{commit} 2>&1] =~ /Not a valid object/) {
         $clone_depth *= 2;
         @out = qx[git -C $local_path fetch --progress --depth=$clone_depth 2>&1];
@@ -101,14 +113,20 @@ sub checkout_git_repo_and_branch ($dir_variable, %args) {
     my $clone_url = $url->fragment(undef)->to_string;
     my $local_path = $url->path->parts->[-1] =~ s/\.git$//r;
     my $tries = $args{retry_count};
-    while ($tries--) {
-        last unless clone_git $local_path, $clone_url, $args{clone_depth}, $branch, $dir, $dir_variable;
-        bmwqemu::diag "Clone failed, retries left: $tries of $args{retry_count}";
-        sleep($args{retry_interval} // 5);
-    }
+
     my $local_abs = path($local_path)->to_abs->to_string;
     $bmwqemu::vars{$dir_variable} = $local_abs unless $args{repo};
-    return $local_abs;
+
+    my $error;
+    do {
+        my $status;
+        eval { $status = clone_git($local_path, $clone_url, $args{clone_depth}, $branch, $dir, $dir_variable, $args{direct_fetch} // 1) };
+        $error = $@;
+        return $local_abs if $status;
+        bmwqemu::diag "Clone failed, retries left: $tries of $args{retry_count}";
+        sleep($args{retry_interval} // 5);
+    } while ($tries-- > 0);
+    die $error;
 }
 
 =head2 checkout_wheels
@@ -121,8 +139,8 @@ optional git refspec to checkout.
 If no wheels are configured the function returns early.
 
 =cut
-sub checkout_wheels ($dir) {
-    my $specfile = path($dir, 'wheels.yaml');
+sub checkout_wheels ($case_dir, $wheels_dir = undef) {
+    my $specfile = path($case_dir, 'wheels.yaml');
     return 1 unless -e $specfile;
 
     my $schema_file = "$bmwqemu::scriptdir/schema/Wheels-01.yaml";
@@ -133,15 +151,18 @@ sub checkout_wheels ($dir) {
     $validator->schema($schema_file);
     my $spec = YAML::PP->new->load_file($specfile);
     my @errors = $validator->validate($spec);
-    die 'Invalid YAML: ' . join(',', @errors) if @errors;
-    die 'Unsupported version: Version must be "v0.1"' if $spec->{version} ne 'v0.1';
+    die "Invalid YAML ($specfile): " . join(',', @errors) if @errors;
+    die "Unsupported version ($specfile): Version must be 'v0.1'" if $spec->{version} ne 'v0.1';
 
+    my $old_cwd = cwd;
+    chdir $wheels_dir if defined $wheels_dir;
     foreach my $repo (@{$spec->{wheels}}) {
         $repo = "https://github.com/$repo.git" unless $repo =~ qr/^http/;
         if (my $clone = checkout_git_repo_and_branch($specfile, repo => $repo)) {
             unshift @INC, "$clone/lib";
         }
     }
+    chdir $old_cwd;
     return 0;
 }
 
@@ -180,7 +201,7 @@ sub handle_generated_assets ($command_handler, $clean_shutdown) {
     # mark hard disks for upload if test finished
     return unless $bmwqemu::vars{BACKEND} =~ m/^(qemu|generalhw)$/;
     my @toextract;
-    my $nd = $bmwqemu::vars{NUMDISKS};
+    my $nd = $bmwqemu::vars{NUMDISKS} // 1;
     if ($command_handler->test_completed) {
         for my $i (1 .. $nd) {
             my $dir = 'assets_private';

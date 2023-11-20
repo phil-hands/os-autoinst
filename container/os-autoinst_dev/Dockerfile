@@ -1,5 +1,15 @@
-#!BuildTag: os-autoinst_dev
+# SPDX-License-Identifier: MIT
+#!BuildTag: os-autoinst_dev:latest opensuse/os-autoinst-dev:latest opensuse/os-autoinst-dev:%PKG_VERSION% opensuse/os-autoinst-dev:%PKG_VERSION%.%RELEASE%
 FROM opensuse/tumbleweed
+
+# labelprefix=org.opensuse.os-autoinst-dev
+LABEL org.opencontainers.image.title="os-autoinst test container"
+LABEL org.opencontainers.image.description="Container for CI testing os-autoinst"
+LABEL org.opencontainers.image.version="%PKG_VERSION%.%RELEASE%"
+LABEL org.opensuse.reference="registry.opensuse.org/opensuse/os-autoinst-dev:%PKG_VERSION%.%RELEASE%"
+LABEL org.openbuildservice.disturl="%DISTURL%"
+LABEL org.opencontainers.image.created="%BUILDTIME%"
+# endlabelprefix
 
 # Define environment variable
 ENV NAME openQA test environment
@@ -22,6 +32,7 @@ RUN zypper in -y -C \
        gcc-c++ \
        git-core \
        icewm \
+       ipxe-bootimgs \
        ninja \
        perl-base \
        pkg-config \
@@ -33,7 +44,9 @@ RUN zypper in -y -C \
        qemu \
        qemu-tools \
        qemu-x86 \
+       rsync \
        shadow \
+       sshpass \
        sudo \
        tesseract-ocr \
        tesseract-ocr-traineddata-english \
@@ -96,7 +109,7 @@ RUN zypper in -y -C \
        'perl(Net::SSH2)' \
        'perl(POSIX)' \
        'perl(Perl::Critic)' \
-       'perl(Perl::Critic::Freenode)' \
+       'perl(Perl::Critic::Community)' \
        'perl(Perl::Critic::Policy)' \
        'perl(Perl::Critic::Utils)' \
        'perl(Perl::Tidy)' \
@@ -147,8 +160,7 @@ ENV NORMAL_USER squamata
 
 # "nobody" can be used for testing as different user than '$NORMAL_USER'
 RUN echo "$NORMAL_USER ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers && \
-    useradd -r -d /home/$NORMAL_USER -m -g users --uid=1000 $NORMAL_USER && \
-    useradd -d /var/lib/nobody nobody
+    useradd -r -d /home/$NORMAL_USER -m -g users --uid=1000 $NORMAL_USER
 VOLUME [ "/opt/openqa" ]
 
 # explicitly set user/group IDs

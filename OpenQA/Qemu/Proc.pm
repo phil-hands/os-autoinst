@@ -95,7 +95,8 @@ sub configure_controllers ($self, $vars) {
     }
 
     if ($vars->{CDMODEL} eq 'scsi-cd' || $vars->{HDDMODEL} eq 'scsi-hd') {
-        $vars->{SCSICONTROLLER} ||= "virtio-scsi-pci";
+        my $is_s390x = ($vars->{ARCH} // '') eq 's390x';
+        $vars->{SCSICONTROLLER} ||= $is_s390x ? 'virtio-scsi' : 'virtio-scsi-pci';
     }
 
     my $scsi_con = $vars->{SCSICONTROLLER} || 0;
@@ -453,7 +454,7 @@ Save our object model of QEMU to a file.
 sub save_state ($self) {
     if ($self->has_state) {
         bmwqemu::fctinfo('Saving QEMU state to ' . STATE_FILE);
-        path(STATE_FILE)->spurt($self->serialise_state());
+        path(STATE_FILE)->spew($self->serialise_state());
     } else {
         bmwqemu::fctinfo('Refusing to save an empty state file to avoid overwriting a useful one');
     }

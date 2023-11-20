@@ -92,6 +92,9 @@ sub fake_read_json ($fd) {
     elsif ($cmd eq 'backend_wait_screen_change' || $cmd eq 'backend_wait_still_screen') {
         return {ret => {sim => $fake_similarity, elapsed => 5, timed_out => $fake_timeout}};
     }
+    elsif ($cmd eq 'backend_start_audiocapture') {
+        return {ret => 0};
+    }
     else {
         note "mock method not implemented \$cmd: $cmd\n";
     }
@@ -318,9 +321,9 @@ subtest 'script_run' => sub {
     is(script_run('false', die_on_timeout => 1, output => 'foo'), '1', 'script_run with no check of success and output, returns exit code');
     is(script_run('false', 0, die_on_timeout => 1), undef, 'script_run with no check of success, returns undef when not waiting');
     $fake_matched = 0;
-    throws_ok { script_run('sleep 13', timeout => 10, die_on_timeout => 1, quiet => 1) } qr/command.*timed out/, 'exception occured on script_run() timeout';
+    throws_ok { script_run('sleep 13', timeout => 10, die_on_timeout => 1, quiet => 1) } qr/command.*timed out/, 'exception occurred on script_run() timeout';
     $testapi::distri->{script_run_die_on_timeout} = 1;
-    throws_ok { script_run('sleep 13', timeout => 10, quiet => 1) } qr/command.*timed out/, 'exception occured on script_run() timeout';
+    throws_ok { script_run('sleep 13', timeout => 10, quiet => 1) } qr/command.*timed out/, 'exception occurred on script_run() timeout';
 
     throws_ok { assert_script_run('sleep 13', timeout => 10, quiet => 1) } qr/command.*timed out/, 'exception occurs on assert_script_run() timeout by default';
     my $autotest_mock = Test::MockModule->new('autotest');
@@ -335,9 +338,8 @@ subtest 'script_run' => sub {
     $fake_matched = 1;
 
 
-    stderr_like { script_run('true', quiet => 1) } qr/DEPRECATED/, 'DEPRECATED message appear if `die_on_timeout` is not given.';
-    stderr_unlike { script_run('true', die_on_timeout => 0, quiet => 1) } qr/DEPRECATED/, 'DEPRECATED does not appear, if `die_on_timeout=>0` is set.';
-    stderr_unlike { script_run('true', die_on_timeout => 1, quiet => 1) } qr/DEPRECATED/, 'DEPRECATED does not appear, if `die_on_timeout=>1` is set.';
+    stderr_unlike { script_run('true', quiet => 1) } qr/DEPRECATED/, 'DEPRECATED does not appear if `die_on_timeout` is not provided';
+    stderr_like { script_run('true', die_on_timeout => 0, quiet => 1) } qr/DEPRECATED/, 'DEPRECATED appears if `die_on_timeout` is used';
 
     $fake_matched = 1;
     $fake_exit = 1234;
@@ -347,7 +349,6 @@ subtest 'script_run' => sub {
 
 sub assert_script_sudo_test ($waittime, $is_serial_terminal) {
     my $mock_testapi = Test::MockModule->new('testapi');
-    $mock_testapi->redefine(_handle_found_needle => sub { return $_[0] });
     $mock_testapi->noop(qw(send_key enter_cmd));
     my $script_sudo = '';
     $mock_testapi->redefine(hashed_string => 'XXX');
@@ -531,7 +532,25 @@ subtest 'assert_and_click' => sub {
             cmd => 'backend_mouse_set',
             x => 61,
             y => 70,
-    }, 'assert_and_click clicks at the  click point specified as "center"') or diag explain $cmds;
+    }, 'assert_and_click clicks at the click point specified as "center"') or diag explain $cmds;
+
+    $cmds = [];
+    @areas = ({x => 50, y => 60, w => 22, h => 20, click_point => {xpos => 5, ypos => 7, id => 'first'}}, {x => 0, y => 0, w => 10, h => 10, click_point => {xpos => 5, ypos => 7, id => 'second'}});
+    ok(assert_and_click('foo', point_id => 'first'));
+    is_deeply($cmds->[1], {
+            cmd => 'backend_mouse_set',
+            x => 55,
+            y => 67,
+    }, 'assert_and_click clicks at the click point with ID "first"') or diag explain $cmds;
+
+    $cmds = [];
+    @areas = ({x => 50, y => 60, w => 22, h => 20, click_point => {xpos => 5, ypos => 7, id => 'first'}}, {x => 0, y => 0, w => 10, h => 10, click_point => {xpos => 5, ypos => 7, id => 'second'}});
+    ok(assert_and_click('foo', point_id => 'second'));
+    is_deeply($cmds->[1], {
+            cmd => 'backend_mouse_set',
+            x => 5,
+            y => 7,
+    }, 'assert_and_click clicks at the click point with ID "second"') or diag explain $cmds;
 
     is_deeply($cmds->[-1], {cmd => 'backend_mouse_set', x => 100, y => 100}, 'assert_and_click succeeds and move to old mouse set');
 
@@ -697,6 +716,10 @@ subtest 'test console::console argument settings' => sub {
     $console->set_args(tty => 43, foo => 'bar');
     is($console->{args}->{tty}, 43);
     is($console->{args}->{foo}, 'bar');
+};
+
+subtest 'test console::console::screen throws if not implemented' => sub {
+    throws_ok { consoles::console->new('dummy-console', {tty => 3})->screen } qr/needs to be implemented/, 'expected error message';
 };
 
 subtest 'check_assert_shutdown' => sub {
@@ -963,6 +986,12 @@ subtest init => sub {
     testapi::init;
     is $testapi::serialdev, 'hvc0', 'init sets serial device for OFW/PPC';
     set_var('OFW', 0);
+    set_var('ARCH', 's390x');
+    set_var('BACKEND', 'qemu');
+    testapi::init;
+    is $testapi::serialdev, 'ttysclp0', 'init sets serial device for s390x on QEMU backend';
+    set_var('ARCH', '');
+    set_var('BACKEND', '');
     set_var('SERIALDEV', 'foo');
     testapi::init;
     is $testapi::serialdev, 'foo', 'custom serial device can be set';
@@ -1047,16 +1076,34 @@ like(exception { ensure_installed }, qr/implement.*for your distri/, 'ensure_ins
 lives_ok { hold_key('ret') } 'hold_key can be called';
 lives_ok { release_key('ret') } 'release_key can be called';
 lives_ok { reset_consoles } 'reset_consoles can be called';
+
+subtest 'assert/check recorded sound' => sub {
+    $cmds = [];
+    lives_ok { start_audiocapture } 'start_audiocapture can be called';
+    like $cmds->[0]->{filename}, qr/captured\.wav/, 'audiocapture started with expected args' or diag explain $cmds;
+    my $mock_testapi = Test::MockModule->new('testapi');
+    $mock_testapi->noop('_snd2png');
+    $mock_basetest->noop('verify_sound_image');
+    ok assert_recorded_sound('foo'), 'assert_recorded_sound can be called';
+    ok check_recorded_sound('foo'), 'check_recorded_sound can be called';
+};
+
 lives_ok { power('on') } 'power can be called';
 lives_ok { save_memory_dump } 'save_memory_dump can be called';
-like(exception { save_storage_drives }, qr/should be called.*post_fail_hook/, 'save_storage_drives should be called special');
+lives_ok { save_storage } 'save_storage can be called';
 lives_ok { freeze_vm } 'freeze_vm can be called';
 lives_ok { resume_vm } 'resume_vm can be called';
 
-subtest 'upload_asset' => sub {
+subtest 'upload_asset and parse_junit_log' => sub {
     my $mock_testapi = Test::MockModule->new('testapi');
     $mock_testapi->noop('assert_script_run');
     ok upload_asset('foo'), 'upload_asset can be called';
+    $mock_testapi->redefine(upload_logs => sub { die 'foo' });
+    like(exception { parse_junit_log('foo') }, qr/foo/, 'parse_junit_log calls upload_logs');
 };
 
 done_testing;
+
+END {
+    unlink 'vars.json';
+}

@@ -196,6 +196,47 @@ sub qemu_cmdline (%args) {
 like qemu_cmdline(OFW => 1, XRES => 640, YRES => 480), qr/-g 640x480/, 'res is set for ppc/sparc';
 like qemu_cmdline(OFW => 1), qr/cap-cfpc=broken/, 'OFW workarounds applied';
 
+sub test_boot_options ($boot, $arch, $pxe, $expected) {
+    my $cmdline;
+    my $bootfrom_supported = 0;
+    if ($pxe) {
+        $cmdline = qemu_cmdline(PXEBOOT => $pxe, ARCH => $arch);
+    } else {
+        $cmdline = qemu_cmdline(BOOTFROM => $boot, ARCH => $arch);
+        $bootfrom_supported = $arch ne 'x86_64';
+    }
+    if ($bootfrom_supported) {
+        unlike $cmdline, $expected, "'-boot' option is ignored on $arch";
+    } else {
+        like $cmdline, $expected, '-boot gets correct parameter';
+    }
+}
+
+subtest 'qemu_net_boot' => sub {
+    subtest 'qemu_bootindex_default' => sub {
+        my $cmdline = qemu_cmdline(ARCH => 'x86_64');
+        like $cmdline, qr|mac=\d{2}:\d{2}:\d{2}:\d{2}:\d{2}:\d{2}\s|, 'device does not set bootindex by default on x86_64';
+        like $cmdline, qr|-boot once=d|, 'boot parameter is set to once';
+        $cmdline = qemu_cmdline(ARCH => 'aarch64');
+        like $cmdline, qr|mac=\d{2}:\d{2}:\d{2}:\d{2}:\d{2}:\d{2}\s|, 'device does not set bootindex by default on aarch64';
+        unlike $cmdline, qr|-boot once=d|, 'boot parameter is not set on aarch64';
+    };
+    subtest('Test boot with n on x86_64', \&test_boot_options, 'n', 'x86_64', undef, qr|-boot order=n|);
+    subtest('Test boot with net on x86_64', \&test_boot_options, 'net', 'x86_64', undef, qr|-boot order=n|);
+    subtest('Test boot with n on aarch64', \&test_boot_options, 'n', 'aarch64', undef, qr|-boot order=n|);
+    subtest('Test boot with net on aarch64', \&test_boot_options, 'net', 'aarch64', undef, qr|-boot order=n|);
+    $bmwqemu::vars{BOOTFROM} = 'nc';
+    throws_ok { $backend->start_qemu } qr{unsupported boot order: nc}, 'dies on multi boot order as os-autoinst doesnt supported';
+    delete $bmwqemu::vars{BOOTFROM};
+    delete $bmwqemu::vars{BOOT_MENU};
+    subtest('Test boot with n on x86_64', \&test_boot_options, 0, 'x86_64', 1, qr|mac=.*,bootindex=\d|);
+    subtest('Test boot with n on aarch64', \&test_boot_options, 0, 'aarch64', 1, qr|mac=.*,bootindex=\d|);
+    subtest('Test boot with n on s390x', \&test_boot_options, 0, 's390x', 1, qr|mac=.*,bootindex=\d|);
+    subtest('Test boot with n on ppc64le', \&test_boot_options, 0, 'ppc64le', 1, qr|mac=.*,bootindex=\d|);
+    delete $bmwqemu::vars{PXEBOOT};
+    delete $bmwqemu::vars{ARCH};
+};
+
 # test QEMU_HUGE_PAGES_PATH with different options
 subtest qemu_huge_pages_option => sub {
     my $cmdline = qemu_cmdline(QEMU_HUGE_PAGES_PATH => '/no/dev/hugepages/');
@@ -243,6 +284,17 @@ subtest qemu_tpm_option => sub {
     # call qemu with QEMUTPM=6, QEMU_TPM_VER=1.2 w/o creating a device beforehand
     $cmdline = qemu_cmdline(QEMUTPM => '6', QEMUTPM_VER => '1.2');
     like $runcmd, qr|swtpm socket --tpmstate dir=.*mytpm6 --ctrl type=unixio,path=.*mytpm6/swtpm-sock --log level=20 -d|, 'swtpm 1.2 device created';
+};
+
+subtest s390x_options => sub {
+    my $cmdline = qemu_cmdline(ARCH => 's390x', QEMU_VIDEO_DEVICE => 'virtio-gpu', OFW => 0);
+    like $cmdline, qr/-device virtio-gpu,edid=on/, '-device virtio-gpu,edid=on option added';
+    unlike $cmdline, qr/-boot.*/, '-boot options not added';
+    like $cmdline, qr/-device virtio-keyboard/, '-device virtio-keyboard option added';
+    unlike $cmdline, qr/(audiodev|soundhw)/, 'audio options not added';
+    unlike $cmdline, qr/isa-fdc.fdtypeA=none/, 'isa-fdc.fdtypeA=none option is not added';
+    like $cmdline, qr/-device virtio-rng/, '-device virtio-rng option added';
+    like $cmdline, qr/-device virtio-tablet/, '-device virtio-tablet option added';
 };
 
 subtest 'capturing audio' => sub {
@@ -362,15 +414,6 @@ subtest 'saving memory dump' => sub {
     is $runcmd, 'bzip2 -v6 ulogs/foo-vm-memory-dump', 'expected compression fallback command invoked';
 };
 
-subtest 'saving storage drives' => sub {
-    my @extract_args;
-    my @expected_args = ([$backend, {hdd_num => 42, name => 'foo-42-vm_disk_file.qcow2', dir => 'ulogs', format => 'qcow2'}]);
-    $backend_mock->redefine(do_extract_assets => sub (@args) { push @extract_args, \@args });
-    combined_like { $backend->save_storage_drives({disk => 42, filename => 'foo'}) }
-    qr/Attempting to extract disk #42.*Successfully extracted disk #42/s, 'extraction logged';
-    is_deeply \@extract_args, \@expected_args, 'expected assets extracted' or diag explain \@extract_args;
-};
-
 subtest '"balloon" handling' => sub {
     $fake_qmp_answer = {return => {actual => 1}};
     $$invoked_qmp_cmds = undef;
@@ -443,6 +486,67 @@ subtest 'snapshot handling' => sub {
     ], 'expected QMP commands invoked when loading snapshot' or diag explain $$invoked_qmp_cmds;
 };
 
+subtest 'save storage' => sub {
+    $bmwqemu::vars{QEMU_BALLOON_TARGET} = undef;
+    $bmwqemu::vars{NAME} = 'FAKE_TEST';
+    my $i = 0;
+    my %running = (return => {status => 'running'});
+    my %done = (return => []);
+    my @fake_qmp_answer = (\%running, \%done, \%done, \%done, \%done, \%done, \%done, \%done);
+    $backend_mock->unmock('handle_qmp_command');
+    $mock_bmwqemu->unmock('diag');
+    $backend_mock->redefine(handle_qmp_command => sub { push @{$called{handle_qmp_command}}, $_[1]; $fake_qmp_answer[$i++] });
+    $$invoked_qmp_cmds = undef;
+    combined_like { $backend->save_storage({filename => 'fakevm'}) } qr/Saving storage complete/i, 'completion logged (1)';
+    is_deeply $$invoked_qmp_cmds, [
+        {execute => 'query-status'},
+        {execute => 'stop'},
+        {arguments => {
+                driver => 'qcow2',
+                file => {
+                    driver => 'file',
+                    filename => 'assets_public/hd0-overlay2-fakevm-FAKE_TEST.qcow2'
+                },
+                'node-name' => 'hd0-overlay2-fakevm'
+            },
+            execute => 'blockdev-add'
+        },
+        {arguments => {
+                device => 'hd0-overlay2',
+                'job-id' => 'hd0-backup-fakevm',
+                sync => 'full',
+                target => 'hd0-overlay2-fakevm'
+            },
+            execute => 'blockdev-backup'
+        },
+        {execute => 'query-jobs'},
+        {arguments => {
+                driver => 'qcow2',
+                file => {
+                    driver => 'file',
+                    filename => 'assets_public/some-id-overlay2-fakevm-FAKE_TEST.qcow2'
+                },
+                'node-name' => 'some-id-overlay2-fakevm'
+            },
+            execute => 'blockdev-add'
+        },
+        {arguments => {
+                device => 'some-id-overlay2',
+                'job-id' => 'some-id-backup-fakevm',
+                sync => 'full',
+                target => 'some-id-overlay2-fakevm'
+            },
+            execute => 'blockdev-backup'},
+        {execute => 'query-jobs'},
+        {execute => 'cont'}], 'excepted QMP commands when saving storage' or diag explain $$invoked_qmp_cmds;
+    # timeout exceeded
+    $bmwqemu::vars{SAVE_STORAGE_TIMEOUT} = 2;
+    $i = 0;
+    my %working = (return => [{s => 'r'}]);
+    @fake_qmp_answer = (\%running, \%working, \%working, \%working, \%working, \%working, \%working, \%working);
+    combined_like { throws_ok { $backend->save_storage({filename => 'failvm'}) } qr/Saving volume hd0-overlay2 exceeded the timeout/, 'die on timeout exceeed' } qr/current VM state is running/, 'exception happended in save_storage sub';
+};
+
 subtest 'special cases when starting QEMU' => sub {
     # set certain variables to test special handling for them that is not otherwise tested
     $bmwqemu::scriptdir = "$Bin/..";    # for dmi data
@@ -470,7 +574,6 @@ subtest 'special cases when starting QEMU' => sub {
     $backend_mock->redefine(_child_process => sub ($self, $coderef) { ++$pid });
     $proc->redefine(load_state => sub ($self) { ++$load_state });
     $proc->redefine(static_param => sub ($self, @params) { push @qemu_params, @params });
-    $mock_bmwqemu->unmock('diag');
     $backend_mock->redefine(requires_audiodev => 0);
 
     my @invoked_cmds;
@@ -488,7 +591,7 @@ subtest 'special cases when starting QEMU' => sub {
     is $load_state, 1, 'load_state called once due to KEEPHDDS=1';
     my $qemu_params = Mojo::Collection->new(\@qemu_params)->flatten->join(' ');
     like $qemu_params, qr{smbios file=.*dmidata/hp_elitebook_820g1/smbios_type_1.bin}, 'smbios params present';
-    like $qemu_params, qr{kernel /usr/share/qemu/ipxe.lkrn}, 'ipxe kernel param for NBF=1 present';
+    like $qemu_params, qr{kernel /usr/share/.*/ipxe.lkrn}, 'ipxe kernel param for NBF=1 present';
     like $qemu_params, qr{menu=on,splash-time=\d+}, 'menu parameter present for BOOT_MENU=1';
     unlike $qemu_params, qr{order=}, 'order parameter not present despite BOOT_HDD_IMAGE=1 because UEFI=1';
     unlike $qemu_params, qr{\sbios}, 'bios parameter not present despite BIOS=1 because UEFI=1';
@@ -546,29 +649,32 @@ subtest 'special cases when starting QEMU' => sub {
     subtest 'various error cases' => sub {
         $bmwqemu::vars{NICTYPE} = 'foo';
         combined_like { throws_ok { $backend->start_qemu } qr/unknown NICTYPE foo/, 'dies on unknown NICTYPE' }
-        qr/qemu version.*Initializing block device images/si, 'expected logs until exception thrown (1)';
+          qr/qemu version.*Initializing block device images/si, 'expected logs until exception thrown (1)';
         $bmwqemu::vars{BOOTFROM} = 'punch-card';
         combined_like { throws_ok { $backend->start_qemu } qr{unsupported boot order: punch-card}, 'dies on unsupported boot order' }
-        qr/qemu version/si, 'expected logs until exception thrown (2)';
+          qr/qemu version/si, 'expected logs until exception thrown (2)';
         $bmwqemu::vars{LAPTOP} = '..';
         combined_like { throws_ok { $backend->start_qemu } qr{invalid characters in LAPTOP}, 'dies on invalid characters in LAPTOP' }
-        qr/qemu version/si, 'expected logs until exception thrown (3)';
+          qr/qemu version/si, 'expected logs until exception thrown (3)';
         $bmwqemu::vars{LAPTOP} = 'auslaufmoDELL';
         combined_like { throws_ok { $backend->start_qemu } qr{no dmi data for 'auslaufmoDELL'}, 'dies on unknown LAPTOP' }
-        qr/qemu version/si, 'expected logs until exception thrown (4)';
+          qr/qemu version/si, 'expected logs until exception thrown (4)';
         $bmwqemu::vars{KERNEL} = 'does-not-exist';
         combined_like { throws_ok { $backend->start_qemu } qr{'/.*/does-not-exist' missing, check KERNEL}, 'dies on non-existant BOOT/KERNEL/INITRD' }
-        qr/qemu version/si, 'expected logs until exception thrown (5)';
+          qr/qemu version/si, 'expected logs until exception thrown (5)';
         $bmwqemu::vars{UEFI_PFLASH} = 0;
         $bmwqemu::vars{UEFI} = 1;
         $bmwqemu::vars{UEFI_PFLASH_CODE} = 0;
         combined_like { throws_ok { $backend->start_qemu } qr{No UEFI firmware can be found}, 'dies if UEFI firmware not found' }
-        qr/qemu version/si, 'expected logs until exception thrown (6)';
+          qr/qemu version/si, 'expected logs until exception thrown (6)';
     };
 };
 
 subtest 'special cases when handling QMP command' => sub {
     my $create_virtio_console_fifo_called;
+    # uncoverable statement count:2
+    # uncoverable statement count:3
+    # uncoverable statement count:4
     $backend_mock->redefine(create_virtio_console_fifo => sub () { ++$create_virtio_console_fifo_called });
     $backend_mock->unmock('handle_qmp_command');
     $bmwqemu::vars{QEMU_ONLY_EXEC} = 1;

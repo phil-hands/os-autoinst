@@ -73,7 +73,7 @@ sub serialize_state (%state) {
     bmwqemu::fctwarn($state{msg}) if delete $state{error};
     bmwqemu::diag($state{msg}) if delete $state{log};
     return undef if -e STATE_FILE;
-    eval { path(STATE_FILE)->spurt(encode_json(\%state)) };
+    eval { path(STATE_FILE)->spew(encode_json(\%state)) };
     bmwqemu::diag("Unable to serialize fatal error: $@") if $@;
 }
 
@@ -158,6 +158,7 @@ sub ensure_valid_vars () {
 
     die "CASEDIR variable not set, unknown test case directory" if !defined $vars{CASEDIR};
     die "No scripts in CASEDIR '$vars{CASEDIR}'\n" unless -e $vars{CASEDIR};
+    die "WHEELS_DIR '$vars{WHEELS_DIR}' does not exist" if defined $vars{WHEELS_DIR} && !-d $vars{WHEELS_DIR};
     _check_publish_vars();
     save_vars();
 }
@@ -271,7 +272,11 @@ sub mydie ($cause_of_death) {
 # store the obj as json into the given filename
 sub save_json_file ($result, $fn) {
     open(my $fd, ">", "$fn.new");
-    my $json = Cpanel::JSON::XS->new->pretty->canonical->encode($result);
+    my $json = eval { Cpanel::JSON::XS->new->utf8->pretty->canonical->encode($result) };
+    if (my $err = $@) {
+        my $dump = Data::Dumper->Dump([$result], ['result']);
+        croak "Cannot encode input: $@\n$dump";
+    }
     print $fd $json;
     close($fd);
     return rename("$fn.new", $fn);

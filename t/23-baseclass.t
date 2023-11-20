@@ -83,7 +83,7 @@ subtest 'not implemented' => sub {
         [do_extract_assets => 23],
         [switch_network => 23],
         [save_memory_dump => 23],
-        [save_storage_drives => 23],
+        [save_storage => 23]
     );
     for my $test (@tests) {
         my ($m, @args) = @$test;
@@ -168,7 +168,7 @@ subtest 'SSH utilities' => sub {
                             $self->{cmd} = $cmd;
                             $self->{eof} = 0;
                             if ($cmd =~ /^(echo|test)/) {
-                                $self->{stdout} = `$cmd`;
+                                $self->{stdout} = qx{$cmd};
                                 $self->{exit_status} = $?;
                                 $self->{stderr} = '';
                             }
@@ -196,8 +196,8 @@ subtest 'SSH utilities' => sub {
     my ($ssh1, $ssh2, $ssh3, $ssh4, $ssh5, $ssh6, $ssh7, $ssh8, $ssh9);
     my %ssh_creds = (username => 'root', password => 'password', hostname => 'foo.bar');
     my $exp_log_new = qr/SSH connection to root\@foo\.bar established/;
-    my $exp_log_existing = qr/Use existing SSH connection/;
-    my $exp_log_renew = qr/Close broken SSH connection[\s\S]+SSH connection to root\@foo\.bar established/;
+    my $exp_log_existing = qr/Using existing SSH connection/;
+    my $exp_log_renew = qr/Closing broken SSH connection[\s\S]+SSH connection to root\@foo\.bar established/;
     my $default_logger = $log::logger;
     $log::logger = Mojo::Log->new(level => 'debug');
 
@@ -358,10 +358,10 @@ sub _prepare_video_encoder ($baseclass) {
         my $pipe = IO::Pipe->new;
         my $pid = fork;
         if ($pid) { $pipe->writer }
-        elsif (defined $pid) {    # uncoverable statement
-            $pipe->reader;    # uncoverable statement
-            my @lines = <$pipe>;    # uncoverable statement
-            exit;    # uncoverable statement
+        elsif (defined $pid) {
+            $pipe->reader;
+            my @lines = <$pipe>;
+            exit;
         }    # uncoverable statement
         else { die "Couldn't fork" }    # uncoverable statement
         push @pipes, [$pid => $pipe];
@@ -421,7 +421,7 @@ subtest 'wait_serial' => sub {
     $baseclass->{current_console} = $current_console;
 
     #mock content of serial0.txt
-    path($baseclass->{serialfile})->spurt(<<EOT);
+    path($baseclass->{serialfile})->spew(<<EOT);
 Just a simple text
 Just a simple another text that will disappear
 Welcome to GRUB2
@@ -460,12 +460,12 @@ BdsDxe: starting Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x8,0x0)'}, '
 subtest 'waiting for screen change or still screen' => sub {
     my @sent_json;
     my $rpc_mock = Test::MockModule->new('myjsonrpc')->redefine(send_json => sub (@args) { push @sent_json, [@args] });
-    my %expected_response = (json_cmd_token => 'faketoken', rsp => {sim => 10000, elapsed => 10, timed_out => !!0});
+    my %expected_response = (json_cmd_token => 'faketoken', rsp => {sim => 10_000, elapsed => 10, timed_out => !!0});
     $baseclass->{rsppipe} = 41;
     $baseclass->{_postponed_cmd_token} = 'faketoken';
 
     subtest 'enqueuing waiting for screen change' => sub {
-        is_deeply $baseclass->wait_screen_change({similarity_level => 10000, timeout => 10}), {postponed => 1}, 'reply is postponed';
+        is_deeply $baseclass->wait_screen_change({similarity_level => 10_000, timeout => 10}), {postponed => 1}, 'reply is postponed';
         is ref $baseclass->{_wait_screen_change}, 'HASH', 'check for screen change enqueued';
     };
     subtest 'screen has not changed and timeout has not been exceeded' => sub {
@@ -670,6 +670,16 @@ subtest 'corner cases of do_capture/run_capture_loop' => sub {
     is $io_select_timeout, 0.1, 'very low timeout used as select timeout for wait_screen_change with no_wait parameter';
 };
 
+subtest 'auto-detection of external video encoder' => sub {
+    ok defined backend::baseclass::_ffmpeg_banner, 'ffmpeg banner is always defined (might be an empty string, though)';
+    $baseclass_mock->redefine(_ffmpeg_banner => "--enable-encoder='libsvtav1,libvpx_vp9'");    # not supposed to match
+    ok !$baseclass->_start_external_video_encoder_if_configured, 'external video encoder not used if SVT-AV1/VP9 not available';
+    $baseclass_mock->redefine(_ffmpeg_banner => '--enable-libsvtav1 --enable-libvpx');
+    like $baseclass->_auto_detect_external_video_encoder, qr/^ffmpeg.*ppm.*yuv420p.*libsvtav1/, 'SVT-AV1 preferably used if available';
+    $baseclass_mock->redefine(_ffmpeg_banner => '--enable-libvpx');
+    like $baseclass->_auto_detect_external_video_encoder, qr/^ffmpeg.*ppm.*yuv420p.*libvpx-vp9/, 'VP9 used as 2nd option if available';
+};
+
 subtest 'starting external video encoder and enqueuing screenshot data for it' => sub {
     my $video_encoders = $baseclass->{video_encoders} = {};
     $bmwqemu::vars{EXTERNAL_VIDEO_ENCODER_CMD} = 'true -o %OUTPUT_FILE_NAME% "trailing arg"';
@@ -680,7 +690,7 @@ subtest 'starting external video encoder and enqueuing screenshot data for it' =
     my $launched_video_encoder = $video_encoders->{$video_encoder_pids[0]};
     subtest 'params passed as expected' => sub {
         is $launched_video_encoder->{name}, 'external video encoder', 'name set';
-        like $launched_video_encoder->{cmd}, qr/true -o .*\/video\.webm "trailing arg"/, 'command correct, %OUTPUT_FILE_NAME% substituted';
+        like $launched_video_encoder->{cmd}, qr/true -o video\.webm "trailing arg"/, 'command correct, %OUTPUT_FILE_NAME% substituted';
     } or diag explain $video_encoders;
 
     # launch again without %OUTPUT_FILE_NAME%
@@ -689,7 +699,7 @@ subtest 'starting external video encoder and enqueuing screenshot data for it' =
     ok $baseclass->_start_external_video_encoder_if_configured, 'video encoder started';
     @video_encoder_pids = keys %$video_encoders;
     is scalar @video_encoder_pids, 1, 'one video encoder started (without %OUTPUT_FILE_NAME%)';
-    like $video_encoders->{$video_encoder_pids[0]}->{cmd}, qr/true "trailing arg" .*\/video\.webm/, 'command correct, output file appended'
+    like $video_encoders->{$video_encoder_pids[0]}->{cmd}, qr/true "trailing arg" 'video\.webm'/, 'command correct, output file appended'
       or diag explain $video_encoders;
 
     # now enqueue image data
@@ -768,11 +778,11 @@ subtest 'reduce to biggest changes' => sub {
     );
     my @expected = (
         [$dummy_img, 'img 4', 8, 950, $dummy_img],    # images sorted by test time and similarity (as 2nd criteria) in descending order
-        [$dummy_img, 'img 3', 7, 1000000, $dummy_img],    # similarity of images (after the top one) recomputes (so we just get 1000000 for our dummies)
-        [$dummy_img, 'img 2', 6, 1000000, $dummy_img],
-        [$dummy_img, 'img 1', 5, 1000000, $dummy_img],    # first image preserved despite lowest similarity (so 2nd lowest is removed instead)
-        [$dummy_img, 'img 7', 3, 1000000, $dummy_img],
-        [$dummy_img, 'img 6', 2, 1000000, $dummy_img],
+        [$dummy_img, 'img 3', 7, 1_000_000, $dummy_img],    # similarity of images (after the top one) recomputes (so we just get 1000000 for our dummies)
+        [$dummy_img, 'img 2', 6, 1_000_000, $dummy_img],
+        [$dummy_img, 'img 1', 5, 1_000_000, $dummy_img],    # first image preserved despite lowest similarity (so 2nd lowest is removed instead)
+        [$dummy_img, 'img 7', 3, 1_000_000, $dummy_img],
+        [$dummy_img, 'img 6', 2, 1_000_000, $dummy_img],
     );
     backend::baseclass::_reduce_to_biggest_changes(\@imglist, 5);    # pass limit of 5, we actually keep 6 images as the first one doesn't count
     is_deeply \@imglist, \@expected, 'images reduced as expected' or diag explain \@imglist;
@@ -875,6 +885,8 @@ subtest 'check_asserted_screen takes too long' => sub {
 subtest 'child process handling' => sub {
     throws_ok { $baseclass->_child_process(undef) } qr/without code/, 'starting dies without specifying coderef';
     local $SIG{TERM} = 'DEFAULT';
+    # uncoverable statement count:2
+    # uncoverable statement count:3
     my $pid = $baseclass->_child_process(sub { pause; _exit 0 });
     ok $pid, 'started child, pid returned: ' . ($pid // '?');
     combined_like { $baseclass->_stop_children_processes } qr/waitpid for $pid returned/, 'stopped child again';

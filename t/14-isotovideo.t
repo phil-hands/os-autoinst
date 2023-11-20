@@ -7,7 +7,7 @@ use Test::Warnings ':report_warnings';
 use Test::MockModule;
 use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
-use OpenQA::Test::TimeLimit '20';
+use OpenQA::Test::TimeLimit '30';
 use autodie ':all';
 use IPC::System::Simple qw(system);
 use Test::Output qw(combined_like combined_from stderr_from);
@@ -17,7 +17,7 @@ use Cwd 'abs_path';
 use Mojo::File qw(tempdir path);
 use Mojo::JSON qw(decode_json);
 use Mojo::Util qw(scope_guard);
-use OpenQA::Isotovideo::Utils qw(checkout_wheels handle_generated_assets);
+use OpenQA::Isotovideo::Utils qw(checkout_wheels handle_generated_assets load_test_schedule);
 use OpenQA::Isotovideo::CommandHandler;
 
 my $dir = tempdir("/tmp/$FindBin::Script-XXXX");
@@ -38,8 +38,8 @@ sub isotovideo (%args) {
     note "Starting isotovideo with: @cmd";
     qx(cd $toplevel_dir && @cmd);
     my $res = $?;
-    return fail 'failed to execute isotovideo: ' . $! if $res == -1;    # uncoverable statement
-    return fail 'isotovideo died with signal ' . ($res & 127) if $res & 127;    # uncoverable statement
+    return fail 'failed to execute isotovideo: ' . $! if $res == -1;
+    return fail 'isotovideo died with signal ' . ($res & 127) if $res & 127;
     local $Test::Builder::Level = $Test::Builder::Level + 1;
     return is $res >> 8, $args{exit_code}, 'isotovideo exit code';
 }
@@ -54,16 +54,24 @@ subtest 'get the version number' => sub {
 subtest 'color output can be configured via the command-line' => sub {
     chdir($pool_dir);
     unlink('vars.json') if -e 'vars.json';
-    my $out = stderr_from { isotovideo(opts => "--color=yes casedir=$data_dir/tests schedule=foo,bar/baz _exit_after_schedule=1") };
+    my $out = stderr_from { isotovideo(opts => "--color=yes casedir=$data_dir/tests schedule=module1,bar/module2 _exit_after_schedule=1") };
     isnt($out, colorstrip($out), 'logs use colors when requested');
-    $out = stderr_from { isotovideo(opts => "--color=no casedir=$data_dir/tests schedule=foo,bar/baz _exit_after_schedule=1") };
+    $out = stderr_from { isotovideo(opts => "--color=no casedir=$data_dir/tests schedule=module1,bar/module2 _exit_after_schedule=1") };
     is($out, colorstrip($out), 'no colors in logs');
+};
+
+subtest 'standalone isotovideo without any parameters' => sub {
+    chdir $pool_dir;
+    unlink 'vars.json' if -e 'vars.json';
+    combined_like { isotovideo(opts => '') } qr{CASEDIR variable not set, unknown test case directory}, 'initialization error printed to user';
 };
 
 subtest 'standalone isotovideo without vars.json file and only command line parameters' => sub {
     chdir($pool_dir);
     unlink('vars.json') if -e 'vars.json';
-    combined_like { isotovideo(opts => "casedir=$data_dir/tests schedule=foo,bar/baz _exit_after_schedule=1") } qr{scheduling.+(foo|bar/baz)}, 'requested modules scheduled';
+    my $out = stderr_from { isotovideo(opts => "casedir=$data_dir/tests schedule=module1,bar/module2 _exit_after_schedule=1") };
+    like $out, qr{scheduling.+(module1)}, 'requested module module1 scheduled';
+    like $out, qr{scheduling.+(bar/module2)}, 'requested module bar/module2 scheduled';
 };
 
 subtest 'standard tests based on simple vars.json file' => sub {
@@ -120,49 +128,93 @@ subtest 'isotovideo with git refspec specified' => sub {
 subtest 'isotovideo with wheels' => sub {
     chdir($pool_dir);
     unlink('vars.json') if -e 'vars.json';
-
     $bmwqemu::scriptdir = "$Bin/..";
-    my $wheels_dir = "$data_dir";
-    my $specfile = path("$wheels_dir/wheels.yaml");
-    $specfile->spurt("wheels: [foo/bar]");
+    my $case_dir = "$data_dir/tests";
+    my $wheels_dir = "$data_dir/wheels_dir";
+    my $specfile = path($case_dir)->make_path->child('wheels.yaml');
+    $specfile->spew("wheels: [foo/bar]");
     throws_ok { checkout_wheels(
-            "$wheels_dir") } qr@Invalid.*Missing property@, 'invalid YAML causes error';
-    $specfile->spurt("version: v99\nwheels: [foo/bar]");
+            $case_dir, $wheels_dir) } qr@Invalid.*\Q$specfile\E.*Missing property@, 'invalid YAML causes error';
+    $specfile->spew("version: v99\nwheels: [foo/bar]");
     throws_ok { checkout_wheels(
-            "$wheels_dir") } qr@Unsupported version@, 'unsupported version';
-    $specfile->spurt("version: v0.1\nwheels: [https://github.com/foo/bar.git]");
+            $case_dir, $wheels_dir) } qr@Unsupported version.*\Q$specfile\E.*@, 'unsupported version';
+    $specfile->spew("version: v0.1\nwheels: [https://github.com/foo/bar.git]");
     my $utils_mock = Test::MockModule->new('OpenQA::Isotovideo::Utils');
+    my $bmwqemu_mock = Test::MockModule->new('bmwqemu');
     my @repos;
-    $utils_mock->redefine(checkout_git_repo_and_branch => sub ($dir_variable, %args) { push @repos, $args{repo} });
-    checkout_wheels("$wheels_dir");
-    is($repos[0], 'https://github.com/foo/bar.git', 'repo with full URL');
+    $utils_mock->redefine(clone_git => sub ($local_path, $clone_url, $clone_depth, $branch, $dir, $dir_variable, $direct_fetch) {
+            push @repos, [$clone_url, $branch];
+            return 1;
+    });
+    checkout_wheels($case_dir, $wheels_dir);
+    is($repos[0][0], 'https://github.com/foo/bar.git', 'repo with full URL');
     is(scalar @repos, 1, 'one wheel');
-    $specfile->spurt("version: v0.1\nwheels: [https://github.com/foo/bar.git#branch]");
-    checkout_wheels("$wheels_dir");
-    is($repos[1], 'https://github.com/foo/bar.git#branch', 'repo URL with branch');
+    $specfile->spew("version: v0.1\nwheels: [https://github.com/foo/bar.git#branch]");
+    checkout_wheels($case_dir, $wheels_dir);
+    is($repos[1][0], 'https://github.com/foo/bar.git', 'repo URL with branch');
+    is($repos[1][1], 'branch', 'repo URL with branch');
     is(scalar @repos, 2, 'one wheel');
-    $specfile->spurt("version: v0.1\nwheels: [foo/bar]");
-    checkout_wheels("$wheels_dir");
+    $specfile->spew("version: v0.1\nwheels: [foo/bar]");
+    checkout_wheels($case_dir, $wheels_dir);
     is(scalar @repos, 3, 'one wheel');
-    is($repos[2], 'https://github.com/foo/bar.git', 'only wheel');
-    $specfile->spurt("version: v0.1\nwheels: [foo/bar, spam/eggs]");
-    checkout_wheels("$wheels_dir");
-    is($repos[4], 'https://github.com/spam/eggs.git', 'second wheel');
+    is($repos[2][0], 'https://github.com/foo/bar.git', 'only wheel');
+    $specfile->spew("version: v0.1\nwheels: [foo/bar, spam/eggs]");
+    checkout_wheels($case_dir, $wheels_dir);
+    is($repos[4][0], 'https://github.com/spam/eggs.git', 'second wheel');
     is(scalar @repos, 5, 'two wheels');
     $specfile->remove;
-    is(checkout_wheels("$wheels_dir"), 1, 'no wheels');
+    is(checkout_wheels($case_dir, $wheels_dir), 1, 'no wheels');
     is(scalar @repos, 5, 'git never called');
 
     # also verify that isotovideo invokes the wheel code correctly
-    $bmwqemu::vars{CASEDIR} = "$data_dir/tests";
-    $specfile->spurt("version: v0.1\nwheels: [copy/writer]");
-    path($pool_dir, 'writer', 'lib', 'Copy', 'Writer')->make_path->child('Content.pm')->spurt("package Copy::Writer::Content; use Mojo::Base 'Exporter'; our \@EXPORT_OK = qw(write); sub write {}; 1");
-    path($pool_dir, 'writer', 'tests', 'pen')->make_path->child('ink.pm')->spurt("use Mojo::Base 'basetest'; use Copy::Writer::Content 'write'; sub run {}; 1");
-    my $log = combined_from { isotovideo(
-            opts => "wheels_dir=$wheels_dir casedir=$data_dir/tests schedule=pen/ink _exit_after_schedule=1") };
-    like $log, qr@Skipping to clone.+copy/writer@, 'already cloned wheel picked up';
-    like $log, qr/scheduling ink/, 'module from the wheel scheduled';
-    rmtree "$pool_dir/writer";
+    $specfile->spew("version: v0.1\nwheels: [copy/writer]");
+
+    my @warnings;
+    my @infos;
+    my @diags;
+    $bmwqemu_mock->redefine(fctwarn => sub { push @warnings, $_[0] });
+    $bmwqemu_mock->redefine(fctinfo => sub { push @infos, $_[0] });
+    $bmwqemu_mock->redefine(diag => sub { push @diags, $_[0] });
+
+    my @tests = ("$data_dir/wheels_dir", undef);
+    for my $i (0 .. $#tests) {
+        my $dir = $tests[$i];
+        chdir $pool_dir;
+        $wheels_dir = $dir // $pool_dir;
+        $bmwqemu::vars{CASEDIR} = $case_dir;
+        $bmwqemu::vars{PRODUCTDIR} = $pool_dir;
+        $bmwqemu::vars{SCHEDULE} = "pen/ink$i";
+        $bmwqemu::vars{WHEELS_DIR} = $dir;
+
+        subtest "wheels in $wheels_dir" => sub {
+            @diags = ();
+            path($wheels_dir, 'writer', 'lib', 'Copy', 'Writer')->make_path->child("Content$i.pm")->spew(<<~"EOM");
+            package Copy::Writer::Content$i;
+            use Mojo::Base 'Exporter';
+            our \@EXPORT_OK = qw(write);
+            sub write { "val$i"};
+            1;
+            EOM
+            path($wheels_dir, 'writer', 'tests', 'pen')->make_path->child("ink$i.pm")->spew("use Mojo::Base 'basetest'; use Copy::Writer::Content$i 'write'; sub run {}; 1");
+            is(0, checkout_wheels($case_dir, $wheels_dir), 'wheels checkout out');
+            load_test_schedule;
+            like $diags[0], qr/scheduling ink$i/, 'module from the wheel scheduled';
+            my $ret = eval "Copy::Writer::Content${i}::write()";
+            is $ret, "val$i", 'called function in wheel library returns expected value';
+            rmtree "$wheels_dir/writer";
+        };
+    }
+    $specfile->remove;
+
+    subtest 'non-existant WHEELS_DIR' => sub {
+        my $runner_mock = Test::MockModule->new('OpenQA::Isotovideo::Runner');
+        $runner_mock->redefine(checkout_wheels => sub { 1 });
+        $runner_mock->redefine(checkout_git_repo_and_branch => sub { 1 });
+        $runner_mock->redefine(checkout_git_refspec => sub { 1 });
+        my $wheels_dir = '/does/not/exist';
+        $bmwqemu::vars{WHEELS_DIR} = $wheels_dir;
+        throws_ok { OpenQA::Isotovideo::Runner->checkout_code } qr{WHEELS_DIR '$wheels_dir' does not exist}, "Invalid WHEELS_DIR dies";
+    };
 };
 
 subtest 'productdir variable relative/absolute' => sub {
@@ -228,7 +280,6 @@ subtest 'load test success when casedir and productdir are relative path' => sub
 
 subtest 'publish assets' => sub {
     $bmwqemu::vars{BACKEND} = 'qemu';
-    $bmwqemu::vars{NUMDISKS} = 1;
     $bmwqemu::backend = FakeBackendDriver->new('qemu');
     my $publish_asset = $pool_dir . '/assets_public/publish_test.qcow2';
 
@@ -303,5 +354,7 @@ done_testing();
 
 END {
     rmtree "$Bin/data/tests/product";
-    unlink("$data_dir/wheels.yaml") if -e "$data_dir/wheels.yaml";
+    rmtree "$data_dir/wheels_dir/writer";
+    rmtree "$pool_dir/writer";
+    unlink("$data_dir/tests/wheels.yaml") if -e "$data_dir/tests/wheels.yaml";
 }

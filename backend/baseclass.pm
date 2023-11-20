@@ -35,6 +35,7 @@ use OpenQA::NamedIOSelect;
 
 use constant FULL_SCREEN_SEARCH_FREQUENCY => $ENV{OS_AUTOINST_FULL_SCREEN_SEARCH_FREQUENCY} // 5;
 use constant FULL_UPDATE_REQUEST_FREQUENCY => $ENV{OS_AUTOINST_FULL_UPDATE_REQUEST_FREQUENCY} // 5;
+use constant DEFAULT_FFMPEG_CMD => 'ffmpeg -hide_banner -nostats -r 24 -f image2pipe -vcodec ppm -i - -pix_fmt yuv420p';
 
 # should be a singleton - and only useful in backend process
 our $backend;
@@ -56,8 +57,8 @@ sub new ($class) {
     $self->{video_frame_number} = 0;
     $self->{video_encoders} = {};
     $self->{external_video_encoder_image_data} = [];
-    $self->{min_image_similarity} = 10000;
-    $self->{min_video_similarity} = 10000;
+    $self->{min_image_similarity} = 10_000;
+    $self->{min_video_similarity} = 10_000;
     $self->{children} = [];
     $self->{ssh_connections} = {};
     $self->{xres} = $bmwqemu::vars{XRES} // 1024;
@@ -342,12 +343,20 @@ sub _invoke_video_encoder ($self, $pipe_name, $display_name, @cmd) {
     $pipe->blocking(!!$bmwqemu::vars{VIDEO_ENCODER_BLOCKING_PIPE});
 }
 
+sub _ffmpeg_banner () { qx{ffmpeg 2>&1} // '' }
+
+sub _auto_detect_external_video_encoder ($self) {
+    my $ffmpeg_banner = _ffmpeg_banner;
+    return DEFAULT_FFMPEG_CMD . ' -c:v libsvtav1 -crf 50 -preset 7' if $ffmpeg_banner =~ qr/--enable-libsvtav1(\s|$)/;
+    return DEFAULT_FFMPEG_CMD . ' -c:v libvpx-vp9 -crf 35 -b:v 1500k -cpu-used 1' if $ffmpeg_banner =~ qr/--enable-libvpx(\s|$)/;
+}
+
 sub _start_external_video_encoder_if_configured ($self) {
     return 0 if $bmwqemu::vars{NOVIDEO};
 
-    my $cmd = $bmwqemu::vars{EXTERNAL_VIDEO_ENCODER_CMD} or return 0;
+    my $cmd = $bmwqemu::vars{EXTERNAL_VIDEO_ENCODER_CMD} // $self->_auto_detect_external_video_encoder or return 0;
     my $output_file_name = $bmwqemu::vars{EXTERNAL_VIDEO_ENCODER_OUTPUT_FILE_EXTENSION} // 'webm';
-    my $output_file_path = Cwd::getcwd . "/video.$output_file_name";
+    my $output_file_path = "video.$output_file_name";
     $cmd .= " '$output_file_path'" unless $cmd =~ s/%OUTPUT_FILE_NAME%/$output_file_path/;
 
     bmwqemu::diag "Launching external video encoder: $cmd";
@@ -479,7 +488,7 @@ sub switch_network ($self, $args) { $self->notimplemented }
 
 sub save_memory_dump ($self, $args) { $self->notimplemented }
 
-sub save_storage_drives ($self, $args) { $self->notimplemented }
+sub save_storage ($self, $args) { $self->notimplemented }
 
 ## MAY be overwritten:
 
@@ -530,7 +539,7 @@ sub enqueue_screenshot ($self, $image) {
     # into the video
     if ($self->{min_image_similarity} <= 54) {
         $self->last_image($image);
-        $self->{min_image_similarity} = 10000;
+        $self->{min_image_similarity} = 10_000;
     }
 
     my $external_video_encoder_cmd_pipe = $self->{external_video_encoder_cmd_pipe};
@@ -544,7 +553,7 @@ sub enqueue_screenshot ($self, $image) {
         $watch->lap("convert ppm data");
         push(@{$self->{video_frame_data}}, 'E ' . length($imgdata) . "\n");
         push(@{$self->{video_frame_data}}, $imgdata);
-        $self->{min_video_similarity} = 10000;
+        $self->{min_video_similarity} = 10_000;
         push(@{$self->{external_video_encoder_image_data}}, $imgdata)
           if defined $external_video_encoder_cmd_pipe;
     }
@@ -860,8 +869,7 @@ sub wait_serial ($self, $args) {
     my $matched = 0;
     my $str;
 
-    confess '\'current_console\' is not set' unless $self->{current_console};
-    if ($self->{current_console}->is_serial_terminal) {
+    if ($self->{current_console} && $self->{current_console}->is_serial_terminal) {
         return $self->{current_screen}->read_until($regexp, $timeout, %$args);
     }
 
@@ -899,7 +907,7 @@ sub set_reference_screenshot ($self, $args) {
 }
 
 sub similiarity_to_reference ($self, $args) {
-    return {sim => 10000} if (!$self->reference_screenshot || !$self->last_image);
+    return {sim => 10_000} if (!$self->reference_screenshot || !$self->last_image);
     return {sim => $self->reference_screenshot->similarity($self->last_image)};
 }
 
@@ -1185,10 +1193,10 @@ sub new_ssh_connection ($self, %args) {
             # Check if we still can create channels on that connection
             if (my $tmp_chan = $con->channel()) {
                 $tmp_chan->close();
-                bmwqemu::diag "Use existing SSH connection (key:$connection_key)";
+                bmwqemu::diag "Using existing SSH connection (key:$connection_key)";
                 return $con;
             } else {
-                bmwqemu::diag "Close broken SSH connection (key:$connection_key)";
+                bmwqemu::diag "Closing broken SSH connection (key:$connection_key)";
                 $con->disconnect();
                 delete $self->{ssh_connections}->{$connection_key};
             }
@@ -1294,7 +1302,7 @@ sub run_ssh_cmd ($self, $cmd, %args) {
     my ($ssh, $chan) = $self->run_ssh($cmd, %args);
     $chan->send_eof;
 
-    while (!$chan->eof) {
+    until ($chan->eof) {
         if (my ($o, $e) = $chan->read2) {
             $stdout .= $o;
             $stderr .= $e;
@@ -1305,7 +1313,7 @@ sub run_ssh_cmd ($self, $cmd, %args) {
     bmwqemu::diag("[run_ssh_cmd($cmd)] stderr:$/$stderr") if length($stderr);
     my $ret = $chan->exit_status();
     bmwqemu::diag("[run_ssh_cmd($cmd)] exit-code: $ret");
-    $ssh->disconnect() unless ($args{keep_open});
+    $ssh->disconnect() unless $args{keep_open};
 
     return $args{wantarray} ? ($ret, $stdout, $stderr) : $ret;
 }
@@ -1340,7 +1348,7 @@ sub stop_ssh_serial ($self) {
 }
 
 sub hide_password ($self, %args) {
-    $args{password} = 'SECRET' if ($args{password});
+    $args{password} = 'SECRET' if $args{password};
     return \%args;
 }
 

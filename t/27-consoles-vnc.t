@@ -43,27 +43,30 @@ is_deeply \@printed, ['RFB 003.006', pack('C', 1)], 'protocol version and securi
 
 # ensure endian conversion is setup correctly (despite initially mocking _server_initialization)
 my $machine_is_big_endian = unpack('h*', pack('s', 1)) =~ /01/ ? 1 : 0;
+my %normal_update_request = (x => 0, y => 0, width => 1024, height => 512, incremental => 0);
 
 subtest 'send update request' => sub {
-    $c->width(1024);
-    $c->height(512);
-    $c->send_update_request;
-    my %expected_msg = (x => 0, y => 0, width => 1024, height => 512, incremental => 0);
-    is_deeply \@sent, [\%expected_msg], 'update sent' or diag explain \@sent;
+    $c->width(1024)->height(512)->send_update_request;
+    is_deeply \@sent, [\%normal_update_request], 'update sent' or diag explain \@sent;
+};
+
+subtest 'send forced update request' => sub {
+    @sent = ();
+    $c->width(1024)->height(512)->_last_update_received(0)->_framebuffer(1)->check_vnc_stalls(1)->send_update_request;
+    my %forced_update_request = (x => 0, y => 0, width => 16, height => 16, incremental => 0);
+    is_deeply \@sent, [\%forced_update_request, \%normal_update_request], 'update sent' or diag explain \@sent;
 };
 
 subtest 'handling VNC stall, malformed RFB protocol on re-connect' => sub {
-    $c->check_vnc_stalls(1);
-    $c->_framebuffer(1);
-    $c->_vnc_stalled(1);
-    $c->_last_update_received(-1000);
+    @sent = ();
+    $c->check_vnc_stalls(1)->_framebuffer(1)->_vnc_stalled(1)->_last_update_received(-1000);
     $s->set_series('mocked_read', 'REB 003.006', pack('N', 1));
     combined_like {
         throws_ok {
             $c->send_update_request;
         } qr/Malformed RFB protocol: REB 003\.006/, 'dies on malformed RFB protocol';
     } qr/considering VNC stalled/, 'VNC stall logged';
-    is scalar @sent, 1, 'no further message sent' or diag explain \@sent;
+    is scalar @sent, 0, 'no further message sent' or diag explain \@sent;
 };
 
 subtest 'repeating handshake with max. version' => sub {
@@ -81,7 +84,7 @@ subtest 'setting socket timeout' => sub {
     $inet_mock->redefine(new => sub ($class, @args) { %socket_args = @args; $s });
     $c->hostname('10.161.145.95');
     combined_like { throws_ok { $c->login } qr/unexpected end of data/, 'login dies on unexpected end of data' }
-    qr/warn.*login.*Unable to set VNC socket timeout: .+/, 'timeout would have been passed to socket';
+      qr/warn.*login.*Unable to set VNC socket timeout: .+/, 'timeout would have been passed to socket';
     is $socket_args{Timeout}, 6, 'remote timeout passed to socket constructor' or diag explain \%socket_args;
     @printed = ();
 };
@@ -96,7 +99,7 @@ subtest 'handling connect timeout' => sub {
     _setup_rfb_magic;
     combined_like {
         throws_ok { $c->login } 'OpenQA::Exception::VNCSetupError', 'dies on connect timeout' }
-    qr/.*Error connecting to.*/, 'error logged';
+      qr/.*Error connecting to.*/, 'error logged';
     is $attempts, 7, 'login attempts for local hostname';
     $attempts = 0;
     $c->hostname('10.161.145.95');
@@ -130,7 +133,7 @@ subtest 'sending key events' => sub {
     @printed = ();
     $c->keymap(undef);
     $c->ikvm(1);
-    throws_ok { $c->map_and_send_key('ä', 1, 0.0001) } qr/No map for/, 'dies on missing key mapping';
+    throws_ok { $c->map_and_send_key('ä', 1, 0.0001) } qr/No map for 'ä'/, 'dies on missing key mapping';
     $c->map_and_send_key('a', 1, 0.0001);
     $c->ikvm(0);
     $c->keymap(undef);
@@ -354,7 +357,7 @@ subtest 'server initialization' => sub {
     $red_shift = 10;
     $green_shift = 5;
     $blue_shift = 0;
-    my @params = ($bits_per_pixel, $depth, $server_is_big_endian != $machine_is_big_endian, $true_colour_flag, $red_max, $green_max, $blue_max, $red_shift, $green_shift, $blue_shift);
+    my @params = ($bits_per_pixel, $depth, ($server_is_big_endian && $machine_is_big_endian), $true_colour_flag, $red_max, $green_max, $blue_max, $red_shift, $green_shift, $blue_shift);
     my @expected = (
         pack(CCCCCCCCnnnCCCCCC => 0, 0, 0, 0, @params, 0, 0, 0),    # setpixelformat
         pack(CCn => 2, 0, 5),    # five supported encodings (no ZRLE due to dell flag)
