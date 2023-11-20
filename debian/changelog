@@ -1,6 +1,6 @@
 os-autoinst (4.6.1699947509.970d0609-1) UNRELEASED; urgency=medium
 
-  * Update to new upstream version 4.6.1699947509.970d0609.
+  * Update to new upstream version 4.6.1699947509.970d0609. (Closes: #1054776)
 
  -- Philip Hands <phil@hands.com>  Mon, 20 Nov 2023 14:08:32 +0100
 
