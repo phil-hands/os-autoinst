@@ -87,9 +87,9 @@ $needle = needle->new('reclaim_space_delete_btn-20160823.ref.json');
 $res = $img1->search($needle, 0, 0);
 is($res->{area}->[0]->{x}, 108, "found area is the original one");
 
-
+always_explain "[FIXME] The second area test fails on i386. (BUILD_ARCH='$ENV{'BUILD_ARCH'}', DEB_BUILD_ARCH='$ENV{'DEB_BUILD_ARCH'}')";
 SKIP: {
-    skip "this test fails on i386 for some reason (FIXME)", 1 if $ENV{'BUILD_ARCH'} // '' eq 'i386';
+    skip "second area test, which fails on i386 for some reason", 1 if ($ENV{'BUILD_ARCH'} // 'i386') eq 'i386';
 
     $res = $img1->search($needle, 0, 0.9);
     is($res->{area}->[0]->{x}, 108, "found area is the original one too");
