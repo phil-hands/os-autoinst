@@ -1,3 +1,10 @@
+os-autoinst (4.6.1699947509.970d0609-3) unstable; urgency=medium
+
+  * skip tests that depend on git if not in a repo.
+  * deal with $BUILD_ARCH being unset
+
+ -- Philip Hands <phil@hands.com>  Mon, 15 Jan 2024 17:34:32 +0100
+
 os-autoinst (4.6.1699947509.970d0609-2) unstable; urgency=medium
 
   * really skip the failing i386 test (Closes: #1060653)
