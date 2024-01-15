@@ -1,0 +1,21 @@
+From: Philip Hands <phil@hands.com>
+Date: Mon, 15 Jan 2024 12:24:46 +0100
+Subject: deal with BUILD_ARCH being unset
+
+---
+ t/01-test_needle.t | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/t/01-test_needle.t b/t/01-test_needle.t
+index 01a37e4..5eea49d 100755
+--- a/t/01-test_needle.t
++++ b/t/01-test_needle.t
+@@ -87,7 +87,7 @@ $needle = needle->new('reclaim_space_delete_btn-20160823.ref.json');
+ $res = $img1->search($needle, 0, 0);
+ is($res->{area}->[0]->{x}, 108, "found area is the original one");
+ 
+-always_explain "[FIXME] The second area test fails on i386. (BUILD_ARCH='$ENV{'BUILD_ARCH'}', DEB_BUILD_ARCH='$ENV{'DEB_BUILD_ARCH'}')";
++always_explain '[FIXME] The second area test fails on i386. (BUILD_ARCH="' . $ENV{'BUILD_ARCH'} // '' . '", DEB_BUILD_ARCH="' . $ENV{'DEB_BUILD_ARCH'} // '' . '")'';
+ SKIP: {
+     skip "second area test, which fails on i386 for some reason", 1 if ($ENV{'BUILD_ARCH'} // 'i386') eq 'i386';
+ 

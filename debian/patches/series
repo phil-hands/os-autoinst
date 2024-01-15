@@ -6,3 +6,5 @@
 0006-cope-with-a-test-env.-that-has-echo-in-bin-closes-10.patch
 0007-disable-failing-needle-comparison-on-i386.patch
 0008-fix-i386-test-conditional-missing-parens.patch
+0009-skip-tests-that-depend-on-git-if-not-in-a-repo.patch
+0010-deal-with-BUILD_ARCH-being-unset.patch
