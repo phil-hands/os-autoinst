@@ -8,3 +8,4 @@
 0008-fix-i386-test-conditional-missing-parens.patch
 0009-skip-tests-that-depend-on-git-if-not-in-a-repo.patch
 0010-deal-with-BUILD_ARCH-being-unset.patch
+0011-fixup-deal-with-BUILD_ARCH-being-unset.patch
