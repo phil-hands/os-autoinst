@@ -1,3 +1,9 @@
+os-autoinst (4.6.1699947509.970d0609-5) unstable; urgency=medium
+
+  * also give riscv64 extra time for running tests
+
+ -- Philip Hands <phil@hands.com>  Wed, 17 Jan 2024 16:49:43 +0100
+
 os-autoinst (4.6.1699947509.970d0609-4) unstable; urgency=medium
 
   * add mips64el to archs that need longer for tests.
