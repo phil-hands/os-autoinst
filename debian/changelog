@@ -1,3 +1,9 @@
+os-autoinst (4.6.1699947509.970d0609-4) unstable; urgency=medium
+
+  * add mips64el to archs that need longer for tests.
+
+ -- Philip Hands <phil@hands.com>  Wed, 17 Jan 2024 09:57:36 +0100
+
 os-autoinst (4.6.1699947509.970d0609-3) unstable; urgency=medium
 
   * skip tests that depend on git if not in a repo.
