@@ -14,7 +14,7 @@ tests_excl += xt/30-make.t
 tests_excl += xt/00-tidy.t
 # these fail on single CPU builds (and perhaps some particular archs)
 tests_excl += t/10-virtio_terminal.t t/29-backend-generalhw.t
-ifneq (,$(filter $(DEB_BUILD_ARCH), armel mipsel mips64el))
+ifneq (,$(filter $(DEB_BUILD_ARCH), armel mipsel mips64el riscv64))
   tests_extra_settings = OPENQA_TEST_TIMEOUT_SCALE_CI=10
 endif
 ifneq (,$(filter $(DEB_BUILD_ARCH), mips64el))
