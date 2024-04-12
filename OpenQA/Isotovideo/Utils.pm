@@ -2,10 +2,14 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 package OpenQA::Isotovideo::Utils;
+use Fcntl qw(:flock);
 use IPC::Run;
 use Mojo::Base -base, -signatures;
 use Mojo::URL;
 use Mojo::File qw(path);
+use Mojo::Util qw(scope_guard);
+use Mojo::JSON qw(decode_json encode_json);
+use Scalar::Util qw(looks_like_number);
 use JSON::Validator;
 use Cwd 'cwd';
 use YAML::XS;    # Required by JSON::Validator as a runtime dependency
@@ -17,25 +21,122 @@ use autotest;
 use Try::Tiny;
 
 our @EXPORT_OK = qw(git_rev_parse checkout_git_repo_and_branch
+  limit_git_cache_dir
   spawn_debuggers
   checkout_wheels
-  checkout_git_refspec handle_generated_assets load_test_schedule);
+  checkout_git_refspec git_remote_url
+  handle_generated_assets load_test_schedule);
+
+use constant GIT_CLONE_DEPTH => $ENV{OS_AUTOINST_GIT_CLONE_DEPTH} // 1;
+use constant GIT_RETRY_COUNT => $ENV{OS_AUTOINST_GIT_RETRY_COUNT} // 2;
+use constant GIT_RETRY_INTERVAL => $ENV{OS_AUTOINST_GIT_RETRY_INTERVAL} // 5;
 
 sub git_rev_parse ($dirname, $cmd_prefix = '') {
     $dirname = path($dirname)->realpath;
     chomp(my $version = qx{$cmd_prefix git -C "$dirname" rev-parse HEAD 2>&1});
     return $version if $? == 0;
     return 'UNKNOWN' unless $version =~ /(git config.*safe.directory.*$)/;
-    my $addsafe = 'TMPDIR=$(mktemp -d --tmpdir os-autoinst-git.XXXXX) && HOME=$TMPDIR && ' . $1;
-    $version = qx{$addsafe && git -C "$dirname" rev-parse HEAD && rm -r \$TMPDIR} || '(unreadable git hash)';
-    chomp($version);
-    return $version;
+    my $addsafe = 'TMPDIR=$(mktemp -d --tmpdir os-autoinst-git.XXXXX) && HOME=$TMPDIR && ' . $1;    # uncoverable statement
+    $version = qx{$addsafe && git -C "$dirname" rev-parse HEAD && rm -r \$TMPDIR} || '(unreadable git hash)';    # uncoverable statement
+    chomp($version);    # uncoverable statement
+    return $version;    # uncoverable statement
 }
 
 sub calculate_git_hash ($git_repo_dir) {
     my $git_hash = git_rev_parse($git_repo_dir);
-    bmwqemu::diag "git hash in $git_repo_dir: $git_hash";
+    bmwqemu::diag "git hash in '$git_repo_dir': $git_hash";
     return $git_hash;
+}
+
+sub git_remote_url ($git_repo_dir, $fallback = undef) {
+    my $is_working_tree_or_bare_repo = -e "$git_repo_dir/.git" || -e "$git_repo_dir/FETCH_HEAD";
+    return $fallback // 'UNKNOWN (no .git found)' unless $is_working_tree_or_bare_repo;
+    chomp(my @remotes = qx{git -C "$git_repo_dir" remote});
+    return $fallback // 'UNKNOWN (origin remote not found)' unless grep { $_ eq 'origin' } @remotes;
+    chomp(my $url = qx{git -C "$git_repo_dir" remote get-url origin 2>&1});
+    return git_remote_url($url, $url) if $? == 0;    # recursive lookup to handle caching
+    bmwqemu::diag("Could not retrieve remote url of $git_repo_dir: '$url'");    # uncoverable statement
+    return $fallback // 'UNKNOWN (error on git remote call)';    # uncoverable statement
+}
+
+sub _lock_cache_directory ($cache_dir) {
+    my $lock_file = "$cache_dir.lock";
+    open(my $lock, '>', $lock_file) or die "Unable to open lock file '$lock_file' for Git caching: $!\n";
+    flock($lock, LOCK_EX) or die "Unable to lock '$lock_file' for Git caching: $!\n";
+    return scope_guard sub {
+        flock($lock, LOCK_UN) or die "Unable to unlock '$lock_file' after Git caching: $!\n";
+        close($lock);
+    };
+}
+
+sub _clone_bare_repo ($clone_url, $clone_depth, $clone_cmd, $cache_dir, $handle_output) {
+    return undef if -e $cache_dir;
+    bmwqemu::fctinfo "Creating bare repository for caching '$clone_url' under '$cache_dir'";
+    $handle_output->($?, qx{$clone_cmd --bare --depth='$clone_depth' '$clone_url' '$cache_dir' 2>&1});
+}
+
+sub _fetch_new_refs ($clone_url, $cache_dir, $branch_args, $handle_output) {
+    bmwqemu::fctinfo "Updating Git cache for '$clone_url' under '$cache_dir'";
+    $handle_output->($?, qx{git -C "$cache_dir" fetch origin $branch_args 2>&1 2>&1});
+    $handle_output->($?, qx{git -C "$cache_dir" branch --force $branch_args FETCH_HEAD 2>&1 2>&1}) if $branch_args;
+}
+
+sub _open_cache_index ($root_cache_dir, $index_file) {
+    my $index = -e $index_file ? decode_json($index_file->slurp) : {};
+    die "root is not an object\n" unless ref $index eq 'HASH';
+    for my $repo_path (keys %$index) {
+        my $repo = $index->{$repo_path};
+        die "entry '$repo' is invalid\n" unless looks_like_number($repo->{size}) && looks_like_number($repo->{last_use});
+        delete $index->{$repo} unless -e path($root_cache_dir, $repo_path);
+    }
+    return $index;
+}
+
+sub _determine_size ($dir, $handle_output) {
+    $handle_output->($?, my $du = qx{du -s "$dir"});
+    die "Unable to determine size of Git directory under '$dir': du returned '$du'\n" unless $du =~ /(\d+).*/;
+    return int($1);
+}
+
+sub limit_git_cache_dir ($root_cache_dir, $current_cache_dir, $current_relative_cache_dir, $handle_output) {
+    my $cache_dir_size = _determine_size($current_cache_dir, $handle_output);
+    my $index_file = path($root_cache_dir, 'index.json');
+    my $index_lock = _lock_cache_directory($index_file);
+    my $index = eval { _open_cache_index($root_cache_dir, $index_file) };
+    die "Unable to open index for Git caching under '$index_file': $@" if $@;
+    $index->{$current_relative_cache_dir} = {size => $cache_dir_size, last_use => time};
+    my $index_guard = scope_guard sub { $index_file->spew(encode_json($index)) };
+    return undef unless looks_like_number(my $limit = $bmwqemu::vars{GIT_CACHE_DIR_LIMIT});
+
+    my $total_size = 0;
+    $total_size += $index->{$_}->{size} for my @repos = keys %$index;
+    return undef if $total_size <= $limit;
+
+    my @repos_by_last_use = sort { $index->{$a}->{last_use} <=> $index->{$b}->{last_use} } @repos;
+    for my $repo (@repos_by_last_use) {
+        last if $total_size <= $limit;
+        next if $repo eq $current_relative_cache_dir;
+        my $repo_path = path($root_cache_dir, $repo);
+        bmwqemu::fctinfo "Removing '$repo_path' to stay within configured Git cache limit '$limit'";
+        $repo_path->remove_tree if -e $repo_path;
+        my $entry = delete $index->{$repo};
+        $total_size -= $entry->{size};
+    }
+}
+
+sub _handle_caching ($clone_url, $clone_depth, $branch, $clone_cmd, $handle_output) {
+    # determine cache directory and ensure its parent directory exists
+    return undef unless my $git_cache_dir = $bmwqemu::vars{GIT_CACHE_DIR};
+    my $relative_cache_dir = $clone_url->path;
+    my $cache_dir = path($git_cache_dir, $relative_cache_dir);
+    path($git_cache_dir, $relative_cache_dir->to_dir)->make_path;
+
+    # ensure bare repo for caching exists and fetch new/required refs
+    my $lock_guard = _lock_cache_directory($cache_dir);
+    _clone_bare_repo($clone_url, $clone_depth, $clone_cmd, $cache_dir, $handle_output);
+    _fetch_new_refs($clone_url, $cache_dir, $branch ? "'$branch'" : '', $handle_output);
+    limit_git_cache_dir($git_cache_dir, $cache_dir, $relative_cache_dir, $handle_output);
+    return $cache_dir;
 }
 
 sub clone_git ($local_path, $clone_url, $clone_depth, $branch, $dir, $dir_variable, $direct_fetch) {
@@ -49,21 +150,30 @@ sub clone_git ($local_path, $clone_url, $clone_depth, $branch, $dir, $dir_variab
         bmwqemu::fctinfo "Checking out git refspec/branch '$branch'";
         $branch_args = " --branch $branch";
     }
+
     my $clone_cmd = 'env GIT_SSH_COMMAND="ssh -oBatchMode=yes" git clone';
-    my @out = qx{$clone_cmd --depth=$clone_depth $branch_args $clone_url 2>&1};
     my $handle_output = sub ($return_value, @out) {
         bmwqemu::diag "@out" if @out;
         die "Unable to clone Git repository '$dir' specified via $dir_variable (see log for details)" unless $return_value == 0;
         return 1;
     };
-    return $handle_output->($?, @out) unless ($branch && grep /warning: Could not find remote branch/, @out);
+
+    my $cache_dir = _handle_caching($clone_url, $clone_depth, $branch, $clone_cmd, $handle_output);
+    my $source_url = $cache_dir // $clone_url;
+
+    # attempt to clone with `--branch`
+    my $depth_args = $cache_dir ? '' : "--depth='$clone_depth'";    # cannot use `--depth` with $cache_dir
+    if (!$cache_dir) {    # cannot use `--branch` with $cache_dir so just move to fallback directly
+        my @out = qx{$clone_cmd $depth_args $branch_args $source_url 2>&1};
+        return $handle_output->($?, @out) unless ($branch && grep /warning: Could not find remote branch/, @out);
+    }
 
     # if cloning with `--branch=…` does not work, just clone the default branch instead and fetch and checkout the missing
     # ref manually
-    @out = qx{$clone_cmd --depth=$clone_depth $clone_url 2>&1};
+    $handle_output->($?, my @out = qx{$clone_cmd $depth_args $source_url 2>&1});
+    return 1 unless $branch;
     if ($direct_fetch) {
         bmwqemu::diag "Fetching '$branch' from origin manually";
-        $handle_output->($?, @out);
         @out = qx{git -C "$local_path" fetch origin "$branch" 2>&1 && git -C "$local_path" checkout FETCH_HEAD 2>&1};
         return $handle_output->($?, @out) unless (grep /could(n't| not) find remote ref/, @out);
     }
@@ -106,13 +216,14 @@ sub checkout_git_repo_and_branch ($dir_variable, %args) {
     my $url = Mojo::URL->new($dir);
     return undef unless $url->scheme;    # assume we have a remote git URL to clone only if this looks like a remote URL
 
-    $args{clone_depth} //= 1;
-    $args{retry_count} //= 2;
+    my $clone_depth = $args{clone_depth} // GIT_CLONE_DEPTH;
+    my $retry_count = $args{retry_count} // GIT_RETRY_COUNT;
+    my $retry_interval = $args{retry_interval} // GIT_RETRY_INTERVAL;
 
     my $branch = $url->fragment;
-    my $clone_url = $url->fragment(undef)->to_string;
+    my $clone_url = $url->fragment(undef);
     my $local_path = $url->path->parts->[-1] =~ s/\.git$//r;
-    my $tries = $args{retry_count};
+    my $tries = $retry_count;
 
     my $local_abs = path($local_path)->to_abs->to_string;
     $bmwqemu::vars{$dir_variable} = $local_abs unless $args{repo};
@@ -120,11 +231,11 @@ sub checkout_git_repo_and_branch ($dir_variable, %args) {
     my $error;
     do {
         my $status;
-        eval { $status = clone_git($local_path, $clone_url, $args{clone_depth}, $branch, $dir, $dir_variable, $args{direct_fetch} // 1) };
+        eval { $status = clone_git($local_path, $clone_url, $clone_depth, $branch, $dir, $dir_variable, $args{direct_fetch} // 1) };
         $error = $@;
         return $local_abs if $status;
-        bmwqemu::diag "Clone failed, retries left: $tries of $args{retry_count}";
-        sleep($args{retry_interval} // 5);
+        bmwqemu::diag "Clone failed, retries left: $tries of $retry_count";
+        sleep $retry_interval if $tries;
     } while ($tries-- > 0);
     die $error;
 }
@@ -186,7 +297,10 @@ sub checkout_git_refspec ($dir, $refspec_variable) {
         qx{env git -C $dir checkout -q $refspec};
         die "Failed to checkout '$refspec' in '$dir'\n" unless $? == 0;
     }
-    calculate_git_hash($dir);
+    my $hash = calculate_git_hash($dir);
+    my $url = git_remote_url($dir);
+    bmwqemu::diag "git url in '$dir': $url";
+    return ($url, $hash);
 }
 
 =head2 handle_generated_assets
@@ -208,6 +322,10 @@ sub handle_generated_assets ($command_handler, $clean_shutdown) {
             my $name = $bmwqemu::vars{"STORE_HDD_$i"} || undef;
             unless ($name) {
                 $name = $bmwqemu::vars{"PUBLISH_HDD_$i"} || undef;
+                if ($name =~ /none/i) {
+                    bmwqemu::log_call("Asset upload is skipped for PUBLISH_HDD_$i=$name");
+                    next;
+                }
                 $dir = 'assets_public';
             }
             next unless $name;

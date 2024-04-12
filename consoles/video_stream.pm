@@ -7,10 +7,12 @@ package consoles::video_stream;
 use Mojo::Base 'consoles::video_base', -signatures;
 use Mojo::UserAgent;
 use Mojo::URL;
+use Mojo::Util 'scope_guard';
 
 use List::Util 'max';
-use Time::HiRes qw(usleep);
+use Time::HiRes qw(usleep clock_gettime CLOCK_MONOTONIC);
 use Fcntl;
+use File::Map qw(map_handle unmap);
 
 use Try::Tiny;
 use bmwqemu;
@@ -33,15 +35,18 @@ sub screen ($self, @) {
     return $self;
 }
 
+sub _stop_process ($self, $name) {
+    return undef unless my $pipe = delete $self->{$name};
+    my $pid = delete $self->{"${name}pid"};
+    kill(TERM => $pid);
+    close($pipe);
+    return waitpid($pid, 0);
+}
+
 sub disable_video ($self) {
     my $ret = 0;
-    if ($self->{ffmpeg}) {
-        kill(TERM => $self->{ffmpegpid});
-        close($self->{ffmpeg});
-        $self->{ffmpeg} = undef;
-        $ret = waitpid($self->{ffmpegpid}, 0);
-        $self->{ffmpegpid} = undef;
-    }
+    $ret ||= $self->_stop_process('ffmpeg');
+    $ret ||= $self->_stop_process('ustreamer');
     return $ret;
 }
 
@@ -54,20 +59,28 @@ sub disable ($self, @) {
     return $ret;
 }
 
-sub _v4l2_ctl ($device, $cmd) {
-    my @cmd = ("v4l2-ctl", "--device", $device, "--concise");
-    push(@cmd, split(/ /, $cmd));
+# uncoverable statement count:1..5 note:the function is redefined in tests
+sub _v4l2_ctl ($device, $cmd_prefix, $cmd) {
+    my @cmd = split(/ /, $cmd_prefix // '');    # uncoverable statement
+    push(@cmd, ("v4l2-ctl", "--device", $device, "--concise"));    # uncoverable statement
+    push(@cmd, split(/ /, $cmd));    # uncoverable statement
+
+    # uncoverable statement
     my $pipe;
+    # uncoverable statement
     my $pid = open($pipe, '-|', @cmd) or return undef;
+    # uncoverable statement
     $pipe->read(my $str, 50);
+    # uncoverable statement
     my $ret = waitpid($pid, 0);
+    # uncoverable statement
     if ($ret > 0 && $? == 0) {
         # remove header and whitespaces
-        $str =~ s/DV timings://;
-        $str =~ s/^\s+|\s+$//g;
-        return $str;
+        $str =~ s/DV timings://;    # uncoverable statement
+        $str =~ s/^\s+|\s+$//g;    # uncoverable statement
+        return $str;    # uncoverable statement
     }
-    return undef;
+    return undef;    # uncoverable statement
 }
 
 sub connect_remote ($self, $args) {
@@ -75,11 +88,11 @@ sub connect_remote ($self, $args) {
 
     if ($args->{url} =~ m/^\/dev\/video/) {
         if ($args->{edid}) {
-            my $ret = _v4l2_ctl($args->{url}, "--set-edid $args->{edid}");
+            my $ret = _v4l2_ctl($args->{url}, $args->{video_cmd_prefix}, "--set-edid $args->{edid}");
             die "Failed to set EDID" unless defined $ret;
         }
 
-        my $timings = _v4l2_ctl($args->{url}, '--get-dv-timings');
+        my $timings = _v4l2_ctl($args->{url}, $args->{video_cmd_prefix}, '--get-dv-timings');
         if ($timings) {
             if ($timings ne "0x0pnan") {
                 $self->{dv_timings} = $timings;
@@ -94,7 +107,7 @@ sub connect_remote ($self, $args) {
             bmwqemu::diag "DV timings not supported";
         }
     } else {
-        # applies to v4l only
+        # applies to v4l via ffmpeg only
         $self->{dv_timings_supported} = 0;
     }
 
@@ -104,31 +117,62 @@ sub connect_remote ($self, $args) {
     $self->connect_remote_input($args->{input_cmd}) if $args->{input_cmd};
 }
 
+# uncoverable statement count:1..4 note:the function is redefined in tests
 sub _get_ffmpeg_cmd ($self, $url) {
-    my @cmd = ('ffmpeg', '-loglevel', 'fatal', '-i', $url);
-    push(@cmd, ('-vcodec', 'ppm', '-f', 'rawvideo', '-r', '2', '-'));
-    return \@cmd;
+    my @cmd = split(/ /, $self->{args}->{video_cmd_prefix});    # uncoverable statement
+    push(@cmd, ('ffmpeg', '-loglevel', 'fatal', '-i', $url));    # uncoverable statement
+    push(@cmd, ('-vcodec', 'ppm', '-f', 'rawvideo', '-r', '4', '-'));    # uncoverable statement
+    return \@cmd;    # uncoverable statement
+}
+
+sub _get_ustreamer_cmd ($self, $url, $sink_name) {
+    return [
+        'ustreamer', '--device', $url, '-f', '5',
+        '-m', 'UYVY',    # specify preferred format
+        '-c', 'NOOP',    # do not produce JPEG stream
+        '--raw-sink', $sink_name, '--raw-sink-rm',    # raw memsink
+        '--dv-timings',    # enable using DV timings (getting resolution, and reacting to changes)
+    ];
 }
 
 sub connect_remote_video ($self, $url) {
     if ($self->{dv_timings_supported}) {
-        if (!_v4l2_ctl($url, '--set-dv-bt-timings query')) {
+        if (!_v4l2_ctl($url, $self->{args}->{video_cmd_prefix}, '--set-dv-bt-timings query')) {
             bmwqemu::diag("No video signal");
             $self->{dv_timings} = '';
             return;
         }
-        $self->{dv_timings} = _v4l2_ctl($url, '--get-dv-timings');
+        $self->{dv_timings} = _v4l2_ctl($url, $self->{args}->{video_cmd_prefix}, '--get-dv-timings');
     }
 
-    my $cmd = $self->_get_ffmpeg_cmd($url);
-    my $ffmpeg;
-    $self->{ffmpegpid} = open($ffmpeg, '-|', @$cmd)
-      or die "Failed to start ffmpeg for video stream at $url";
-    # make the pipe size large enough to hold full frame and a bit
-    my $frame_size = $bmwqemu::vars{VIDEO_STREAM_PIPE_BUFFER_SIZE} // DEFAULT_VIDEO_STREAM_PIPE_BUFFER_SIZE;
-    fcntl($ffmpeg, Fcntl::F_SETPIPE_SZ, $frame_size);
-    $self->{ffmpeg} = $ffmpeg;
-    $ffmpeg->blocking(0);
+    if ($url =~ m^ustreamer://^) {
+        my $dev = ($url =~ m^ustreamer://(.*)^)[0];
+        my $sink_name = "raw-sink$dev";
+        $sink_name =~ s^/^-^g;
+        my $cmd = $self->_get_ustreamer_cmd($dev, $sink_name);
+        my $ffmpeg;
+        $self->{ustreamerpid} = open($ffmpeg, '-|', @$cmd)
+          or die "Failed to start ustreamer for video stream at $url";
+        $self->{ustreamer_pipe} = $ffmpeg;
+        my $timeout = 100;
+        while ($timeout && !-f "/dev/shm/$sink_name") {
+            usleep(100_000);    # uncoverable statement
+            $timeout -= 1;    # uncoverable statement
+        }
+        die "ustreamer startup timeout" if $timeout <= 0;
+        open($self->{ustreamer}, "+<", "/dev/shm/$sink_name")
+          or die "Failed to open ustreamer memsink";
+    } else {
+        my $cmd = $self->_get_ffmpeg_cmd($url);
+        my $ffmpeg;
+        $self->{ffmpegpid} = open($ffmpeg, '-|', @$cmd)
+          or die "Failed to start ffmpeg for video stream at $url";
+        # make the pipe size large enough to hold full frame and a bit
+        my $frame_size = $bmwqemu::vars{VIDEO_STREAM_PIPE_BUFFER_SIZE} // DEFAULT_VIDEO_STREAM_PIPE_BUFFER_SIZE;
+        fcntl($ffmpeg, Fcntl::F_SETPIPE_SZ, $frame_size);
+        $self->{ffmpeg} = $ffmpeg;
+        $ffmpeg->blocking(0);
+    }
 
     $self->{_last_update_received} = time;
 
@@ -150,7 +194,7 @@ sub connect_remote_input ($self, $cmd) {
 }
 
 
-sub _receive_frame ($self) {
+sub _receive_frame_ffmpeg ($self) {
     my $ffmpeg = $self->{ffmpeg};
     $ffmpeg or die 'ffmpeg is not running. Probably your backend instance could not start or died.';
     $ffmpeg->blocking(0);
@@ -172,7 +216,11 @@ sub _receive_frame ($self) {
     my $frame_len = $width * $height * 3 * $bytes_per_pixel;
     my $remaining_len = $header_len + $frame_len - $ret;
     $ret = $ffmpeg->read(my $frame_data, $remaining_len);
-    die "Incomplete frame (got $ret instead of $remaining_len)" if $ret != $remaining_len;
+    if ($ret != $remaining_len) {
+        bmwqemu::diag "Incomplete frame (got $ret instead of $remaining_len)";
+        return undef;
+    }
+
     my $img = tinycv::from_ppm($header . $frame_data);
     $self->{_framebuffer} = $img;
     $self->{width} = $width;
@@ -181,11 +229,90 @@ sub _receive_frame ($self) {
     return $img;
 }
 
+sub _receive_frame_ustreamer ($self) {
+    die 'ustreamer is not running. Probably your backend instance could not start or died.'
+      unless my $ustreamer = $self->{ustreamer};
+
+    flock($self->{ustreamer}, Fcntl::LOCK_EX);
+    my $ustreamer_map;
+    map_handle($ustreamer_map, $ustreamer, "+<");
+    {
+        my $unlock = scope_guard sub {
+            unmap($ustreamer_map);
+            flock($ustreamer, Fcntl::LOCK_UN);
+        };
+
+        # us_memsink_shared_s struct defined in https://github.com/pikvm/ustreamer/blob/master/src/libs/memsinksh.h
+        # #define US_MEMSINK_MAGIC    ((uint64_t)0xCAFEBABECAFEBABE)
+        # #define US_MEMSINK_VERSION  ((uint32_t)4)
+        # typedef struct {
+        #     uint64_t    magic;
+        #     uint32_t    version;
+        #     // pad
+        #     uint64_t    id;
+        #
+        #     size_t      used;
+        #     unsigned    width;
+        #     unsigned    height;
+        #     unsigned    format;
+        #     unsigned    stride;
+        #     bool        online;
+        #     bool        key;
+        #     // pad
+        #     unsigned    gop;
+        #     // 56
+        #     long double grab_ts;
+        #     long double encode_begin_ts;
+        #     long double encode_end_ts;
+        #     // 112
+        #     long double last_client_ts;
+        #     bool        key_requested;
+        #
+        #     // 192
+        #     uint8_t     data[US_MEMSINK_MAX_DATA];
+        # } us_memsink_shared_s;
+
+        my ($magic, $version, $id, $used, $width, $height, $format, $stride, $online, $key, $gop) =
+          unpack("QLx4QQIIa4ICCxxI", $ustreamer_map);
+        # This is US_MEMSINK_MAGIC, but perl considers hex literals over 32bits non-portable
+        if ($magic != 14627333968358193854) {
+            bmwqemu::diag "Invalid ustreamer magic: $magic";
+            return undef;
+        }
+        die "Unsupported ustreamer version '$version' (only version 4 supported)" if $version != 4;
+
+        # tell ustreamer we are reading, otherwise it won't write new frames
+        my $clock = clock_gettime(CLOCK_MONOTONIC);
+        substr($ustreamer_map, 112, 16) = pack("D", $clock);
+        # no new frame
+        return undef if $self->{ustreamer_last_id} && $id == $self->{ustreamer_last_id};
+        $self->{ustreamer_last_id} = $id;
+        # empty frame
+        return undef unless $used;
+
+        my $img;
+        if ($format eq 'JPEG') {
+            # tinycv::from_ppm in fact handles a bunch of formats, including JPEG
+            $img = tinycv::from_ppm(substr($ustreamer_map, 129, $used));
+        } elsif ($format eq 'UYVY') {
+            $img = tinycv::new($width, $height);
+            $img->map_raw_data_uyvy(substr($ustreamer_map, 129, $used));
+        } else {
+            die "Unsupported video format '$format'";    # uncoverable statement
+        }
+        $self->{_framebuffer} = $img;
+        $self->{width} = $width;
+        $self->{height} = $height;
+        $self->{_last_update_received} = time;
+        return $img;
+    }
+}
+
 sub update_framebuffer ($self) {
     if ($self->{dv_timings_supported}) {
         # periodically check if DV timings needs update due to resolution change
         if (time - $self->{dv_timings_last_check} >= DV_TIMINGS_CHECK_INTERVAL) {
-            my $current_timings = _v4l2_ctl($self->{args}->{url}, '--query-dv-timings');
+            my $current_timings = _v4l2_ctl($self->{args}->{url}, $self->{args}->{video_cmd_prefix}, '--query-dv-timings');
             if ($current_timings && $current_timings ne $self->{dv_timings}) {
                 bmwqemu::diag "Updating DV timings, new: $current_timings";
                 # yes, there is need to update DV timings, restart ffmpeg,
@@ -202,13 +329,21 @@ sub update_framebuffer ($self) {
     }
 
     # no video connected, don't read anything
-    return 0 unless $self->{ffmpeg};
+    return 0 unless $self->{ffmpeg} or $self->{ustreamer};
 
-    my $have_recieved_update = 0;
-    while ($self->_receive_frame()) {
-        $have_recieved_update = 1;
+    my $have_received_update = 0;
+    if ($self->{ffmpeg}) {
+        while ($self->_receive_frame_ffmpeg()) {
+            $have_received_update = 1;
+        }
+    } elsif ($self->{ustreamer}) {
+        # shared-memory interface "discards" older frames implicitly,
+        # no need to loop
+        if ($self->_receive_frame_ustreamer()) {
+            $have_received_update = 1;
+        }
     }
-    return $have_recieved_update;
+    return $have_received_update;
 }
 
 sub current_screen ($self) {

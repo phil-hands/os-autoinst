@@ -544,12 +544,6 @@ sub qemu_params_ofw ($self) {
     $vars->{QEMUMACHINE} //= "usb=off";
     # set the initial resolution on PCC and SPARC
     sp('g', "$self->{xres}x$self->{yres}");
-    # newer qemu needs safe cache capability level quirk settings
-    # https://progress.opensuse.org/issues/75259
-    my $caps = ',cap-cfpc=broken,cap-sbbc=broken,cap-ibs=broken';
-    $vars->{QEMUMACHINE} .= $caps if $vars->{QEMUMACHINE} !~ /$caps/;
-    $caps = ',cap-ccf-assist=off';
-    $vars->{QEMUMACHINE} .= $caps if $self->{qemu_version} >= version->declare(5) && $vars->{QEMUMACHINE} !~ /$caps/;
     return 1;
 }
 
@@ -671,7 +665,7 @@ sub start_qemu ($self) {
     }
     elsif ($vars->{UEFI} && (($vars->{ARCH} // '') eq 'x86_64')) {
         $vars->{UEFI_PFLASH_CODE} //= find_ovmf;
-        $vars->{UEFI_PFLASH_VARS} //= $vars->{UEFI_PFLASH_CODE} =~ s/code/vars/r;
+        $vars->{UEFI_PFLASH_VARS} //= $vars->{UEFI_PFLASH_CODE} =~ s/code/$&=~tr,CcOoDdEe,VvAaRrSs,r/eir;
         die "No UEFI firmware can be found! Please specify UEFI_PFLASH_CODE/UEFI_PFLASH_VARS or BIOS or UEFI_BIOS or install an appropriate package" unless $vars->{UEFI_PFLASH_CODE};
     }
     if ($vars->{UEFI_PFLASH} || $vars->{BIOS}) {
@@ -745,7 +739,10 @@ sub start_qemu ($self) {
     my $arch = $vars->{ARCH} // '';
     $arch = 'arm' if ($arch =~ /armv6|armv7/);
     my $is_arm = $arch eq 'aarch64' || $arch eq 'arm';
+    my $is_ppc = $arch =~ /ppc/;
+    my $is_riscv = $arch eq 'riscv64';
     my $is_s390x = $arch eq 's390x';
+    my $is_x86 = $arch eq 'i586' || $arch eq 'x86_64';
 
     $self->_set_graphics_backend($is_arm);
 
@@ -754,7 +751,7 @@ sub start_qemu ($self) {
     my $use_usb_kbd;
     my $use_virtio_kbd;
 
-    if ($is_arm) {
+    if ($is_arm || $is_riscv) {
         $arch_supports_boot_order = 0;
         $use_usb_kbd = 1;
     }
@@ -868,8 +865,8 @@ sub start_qemu ($self) {
         }
     }
     {
-        # Remove floppy drive device on architectures
-        sp('global', 'isa-fdc.fdtypeA=none') unless ($is_arm || $is_s390x || $vars->{QEMU_NO_FDC_SET});
+        # Remove floppy drive device on architectures which have it
+        sp('global', 'isa-fdc.fdtypeA=none') if (($is_ppc || $is_x86) && !$vars->{QEMU_NO_FDC_SET});
 
         sp('m', $vars->{QEMURAM}) if $vars->{QEMURAM};
         sp('machine', $vars->{QEMUMACHINE}) if $vars->{QEMUMACHINE};
@@ -897,7 +894,7 @@ sub start_qemu ($self) {
             else {
                 die "unknown NICTYPE $vars->{NICTYPE}\n";
             }
-            my $bootorder = $vars->{PXEBOOT} ? "bootindex=$i" : '';
+            my $bootorder = $vars->{PXEBOOT} ? "bootindex=" . ($i + 1) : '';
             sp('device', [qv "$vars->{NICMODEL} netdev=qanet$i mac=$nicmac[$i] $bootorder"]);
         }
 
@@ -958,6 +955,8 @@ sub start_qemu ($self) {
 
         sp('device', 'usb-kbd') if $use_usb_kbd;
         sp('device', 'virtio-keyboard') if $use_virtio_kbd;
+
+        sp("device", "canokey,file=canokey") if $vars->{FIDO2};
 
         my $smp_config = [$vars->{QEMUCPUS}];
         for my $key (qw(QEMUSOCKETS QEMUDIES QEMUCLUSTERS QEMUCORES QEMUTHREADS)) {
@@ -1028,7 +1027,8 @@ sub start_qemu ($self) {
             description => "QEMU's VNC"});
 
     $vnc->backend($self);
-    $self->select_console({testapi_console => 'sut'});
+    my $ret = $self->select_console({testapi_console => 'sut'});
+    die $ret->{error} if $ret->{error};
 
     if ($vars->{NICTYPE} eq "tap") {
         $self->{allocated_networks} = $num_networks;

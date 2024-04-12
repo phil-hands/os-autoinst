@@ -46,6 +46,7 @@ RUN zypper in -y -C \
        qemu-x86 \
        rsync \
        shadow \
+       shfmt \
        sshpass \
        sudo \
        tesseract-ocr \
@@ -76,6 +77,7 @@ RUN zypper in -y -C \
        'perl(Fcntl)' \
        'perl(File::Basename)' \
        'perl(File::Find)' \
+       'perl(File::Map)' \
        'perl(File::Path)' \
        'perl(File::Temp)' \
        'perl(File::Touch)' \
@@ -95,6 +97,7 @@ RUN zypper in -y -C \
        'perl(JSON::Validator)' \
        'perl(List::MoreUtils)' \
        'perl(List::Util)' \
+       'perl(Module::CPANfile)' \
        'perl(Mojo::IOLoop::ReadWriteProcess)' \
        'perl(Mojo::JSON)' \
        'perl(Mojo::Log)' \

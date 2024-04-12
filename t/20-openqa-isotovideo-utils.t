@@ -3,7 +3,7 @@
 use Test::Most;
 use Test::Warnings qw(warning :report_warnings);
 use autodie ':all';
-use Test::Output qw(combined_like stderr_like);
+use Test::Output qw(combined_like combined_from stderr_like);
 use File::Path qw(remove_tree rmtree);
 use Cwd 'abs_path';
 use Mojo::File qw(tempdir path);
@@ -12,7 +12,10 @@ use Mojo::Util qw(scope_guard);
 use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
 use OpenQA::Test::TimeLimit '10';
-use OpenQA::Isotovideo::Utils qw(git_rev_parse checkout_git_refspec load_test_schedule);
+use OpenQA::Isotovideo::Utils qw(git_rev_parse checkout_git_refspec
+  handle_generated_assets
+  git_remote_url load_test_schedule);
+use OpenQA::Isotovideo::CommandHandler;
 
 my $dir = tempdir("/tmp/$FindBin::Script-XXXX");
 my $pool_dir = "$dir/pool";
@@ -28,8 +31,9 @@ my $toplevel_dir = "$Bin/..";
 my $version = -e "$toplevel_dir/.git" ? qr/[a-f0-9]+/ : qr/UNKNOWN/;
 like git_rev_parse($toplevel_dir), $version, 'can parse working copy version (if it is git)';
 note 'call again git_rev_parse under different user (if available)';
-qx{command -v sudo >/dev/null && sudo -u nobody true};
-like git_rev_parse($toplevel_dir, 'sudo -u nobody'), $version, 'can parse git version as different user' if $? == 0;
+my $sudo_user = $ENV{OS_AUTOINST_TEST_SECOND_USER} // 'nobody';
+qx{command -v sudo >/dev/null && sudo --non-interactive -u $sudo_user true};
+like git_rev_parse($toplevel_dir, "sudo -u $sudo_user"), $version, 'can parse git version as different user' if $? == 0;    # uncoverable statement
 
 subtest 'error handling when loading test schedule' => sub {
     chdir($dir);
@@ -64,6 +68,33 @@ subtest 'error handling when loading test schedule' => sub {
     };
 };
 
+subtest 'prevent upload assets when publish_hdd is none with case-insensitive' => sub {
+    my $command_handler = OpenQA::Isotovideo::CommandHandler->new();
+    my @possible_values = qw(none None NONE);
+    $bmwqemu::vars{BACKEND} = 'qemu';
+    for my $v (@possible_values) {
+        $bmwqemu::vars{PUBLISH_HDD_1} = $v;
+        $command_handler->test_completed(1);
+        my $return_code;
+        my $log = combined_from { $return_code = handle_generated_assets($command_handler, 1) };
+        like $log, qr/Asset upload is skipped for PUBLISH_HDD/, "Upload is skipped when PUBLISH_HDD_1 is $v";
+    }
+};
+
 is_deeply OpenQA::Isotovideo::Utils::_store_asset(0, 'foo.qcow2', 'bar'), {hdd_num => 0, name => 'foo.qcow2', dir => 'bar', format => 'qcow2'}, '_store_asset returns correct parameters';
+
+subtest 'git repo url' => sub {
+    my $gitrepo = "$dir/git";
+    mkdir "$dir/git";
+    qx{git -C "$gitrepo" init >/dev/null 2>&1};
+    qx{git -C "$gitrepo" remote add origin foo >/dev/null};
+    my $url = git_remote_url($gitrepo);
+    is $url, 'foo', 'git_remote_url works correctly';
+    qx{git -C "$gitrepo" remote rm origin >/dev/null};
+    $url = git_remote_url($gitrepo);
+    is $url, 'UNKNOWN (origin remote not found)', 'git_remote_url with no "origin" remote';
+    $url = git_remote_url($dir);
+    is $url, 'UNKNOWN (no .git found)', 'git_remote_url for a non-git dir';
+};
 
 done_testing;

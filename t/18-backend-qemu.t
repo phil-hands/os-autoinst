@@ -194,7 +194,6 @@ sub qemu_cmdline (%args) {
 }
 
 like qemu_cmdline(OFW => 1, XRES => 640, YRES => 480), qr/-g 640x480/, 'res is set for ppc/sparc';
-like qemu_cmdline(OFW => 1), qr/cap-cfpc=broken/, 'OFW workarounds applied';
 
 sub test_boot_options ($boot, $arch, $pxe, $expected) {
     my $cmdline;
@@ -229,10 +228,14 @@ subtest 'qemu_net_boot' => sub {
     throws_ok { $backend->start_qemu } qr{unsupported boot order: nc}, 'dies on multi boot order as os-autoinst doesnt supported';
     delete $bmwqemu::vars{BOOTFROM};
     delete $bmwqemu::vars{BOOT_MENU};
-    subtest('Test boot with n on x86_64', \&test_boot_options, 0, 'x86_64', 1, qr|mac=.*,bootindex=\d|);
-    subtest('Test boot with n on aarch64', \&test_boot_options, 0, 'aarch64', 1, qr|mac=.*,bootindex=\d|);
-    subtest('Test boot with n on s390x', \&test_boot_options, 0, 's390x', 1, qr|mac=.*,bootindex=\d|);
-    subtest('Test boot with n on ppc64le', \&test_boot_options, 0, 'ppc64le', 1, qr|mac=.*,bootindex=\d|);
+    subtest('Test boot with n on x86_64', \&test_boot_options, 0, 'x86_64', 1, qr|mac=52:54:00:12:34:56,bootindex=1|);
+    subtest('Test boot with set c to bootindex=0 on x86_64', \&test_boot_options, 0, 'x86_64', 1, qr|drive=hd0,bootindex=0|);
+    subtest('Test boot with n on aarch64', \&test_boot_options, 0, 'aarch64', 1, qr|mac=52:54:00:12:34:56,bootindex=1|);
+    subtest('Test boot with set c to bootindex=0 on aarch64', \&test_boot_options, 0, 'aarch64', 1, qr|drive=hd0,bootindex=0|);
+    subtest('Test boot with n on s390x', \&test_boot_options, 0, 's390x', 1, qr|mac=52:54:00:12:34:56,bootindex=1|);
+    subtest('Test boot with set c to bootindex=0 on s390x', \&test_boot_options, 0, 's390x', 1, qr|drive=hd0,bootindex=0|);
+    subtest('Test boot with n on ppc64le', \&test_boot_options, 0, 'ppc64le', 1, qr|mac=52:54:00:12:34:56,bootindex=1|);
+    subtest('Test boot with set c to bootindex=0 on ppc64le', \&test_boot_options, 0, 'ppc64le', 1, qr|drive=hd0,bootindex=0|);
     delete $bmwqemu::vars{PXEBOOT};
     delete $bmwqemu::vars{ARCH};
 };
@@ -609,6 +612,7 @@ subtest 'special cases when starting QEMU' => sub {
     $bmwqemu::vars{OVS_DEBUG} = 1;
     $bmwqemu::vars{WORKER_CLASS} = '';
     $bmwqemu::vars{BOOTFROM} = 'cdrom';
+    $bmwqemu::vars{FIDO2} = '1';
 
     my $process_mock = Test::MockObject->new;
     my %callbacks;
@@ -625,6 +629,7 @@ subtest 'special cases when starting QEMU' => sub {
     like $qemu_params, qr{order=}, 'order parameter present due to BOOT_HDD_IMAGE=1 and UEFI=0';
     like $qemu_params, qr{\sbios}, 'bios parameter present due to BIOS=1 and UEFI=0';
     is $bmwqemu::vars{BOOTFROM}, 'd', 'BOOTFROM set to "d" for "cdrom"';
+    like $qemu_params, qr{canokey,file=canokey}, 'canokey parameter present due to FIDO2=1';
     is scalar @dbus_invocations, 2, 'two D-Bus invocatios made';
     is_deeply $dbus_invocations[0], [$backend, set_vlan => 'tap2', 'foovlan'], 'vlan set for tap device via D-Bus call' or diag explain \@dbus_invocations;
     is_deeply $dbus_invocations[1], [$backend, 'show'], 'networking status shown for OVS_DEBUG=1' or diag explain \@dbus_invocations;
@@ -647,6 +652,7 @@ subtest 'special cases when starting QEMU' => sub {
     like $qemu_params, qr{once=n}, 'once=n parameter present due to PXEBOOT';
 
     subtest 'various error cases' => sub {
+        my %initial_vars = %bmwqemu::vars;
         $bmwqemu::vars{NICTYPE} = 'foo';
         combined_like { throws_ok { $backend->start_qemu } qr/unknown NICTYPE foo/, 'dies on unknown NICTYPE' }
           qr/qemu version.*Initializing block device images/si, 'expected logs until exception thrown (1)';
@@ -667,6 +673,10 @@ subtest 'special cases when starting QEMU' => sub {
         $bmwqemu::vars{UEFI_PFLASH_CODE} = 0;
         combined_like { throws_ok { $backend->start_qemu } qr{No UEFI firmware can be found}, 'dies if UEFI firmware not found' }
           qr/qemu version/si, 'expected logs until exception thrown (6)';
+        %bmwqemu::vars = %initial_vars;
+        combined_like { qemu_cmdline(UEFI => 1, UEFI_PFLASH_CODE => '/OVMF_CODE.fd') }
+        qr/qemu version/si, 'expected logs until exception thrown (7)';
+        is $bmwqemu::vars{UEFI_PFLASH_VARS}, '/OVMF_VARS.fd', 'default UEFI_PFLASH_VARS was guessed correctly';
     };
 };
 

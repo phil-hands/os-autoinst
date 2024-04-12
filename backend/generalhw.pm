@@ -89,10 +89,12 @@ sub relogin_vnc ($self) {
             port => $bmwqemu::vars{GENERAL_HW_VNC_PORT} // 5900,
             password => $bmwqemu::vars{GENERAL_HW_VNC_PASSWORD},
             depth => $bmwqemu::vars{GENERAL_HW_VNC_DEPTH} // 16,
-            connect_timeout => 50
+            connect_timeout => 50,
+            jpeg => $bmwqemu::vars{GENERAL_HW_VNC_JPEG} // 0,
         });
     $vnc->backend($self);
-    $self->select_console({testapi_console => 'sut'});
+    my $ret = $self->select_console({testapi_console => 'sut'});
+    die $ret->{error} if $ret->{error};
 
     return 1;
 }
@@ -124,11 +126,13 @@ sub reconnect_video_stream ($self, @) {
         {
             url => $bmwqemu::vars{GENERAL_HW_VIDEO_STREAM_URL},
             connect_timeout => 50,
+            video_cmd_prefix => $bmwqemu::vars{GENERAL_HW_VIDEO_CMD_PREFIX},
             input_cmd => $input_cmd,
             edid => $bmwqemu::vars{GENERAL_HW_EDID},
         });
     $vnc->backend($self);
-    $self->select_console({testapi_console => 'sut'});
+    my $ret = $self->select_console({testapi_console => 'sut'});
+    die $ret->{error} if $ret->{error};
 
     return 1;
 }

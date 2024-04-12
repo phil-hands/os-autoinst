@@ -22,6 +22,7 @@ requires 'ExtUtils::testlib';
 requires 'Fcntl';
 requires 'File::Basename';
 requires 'File::Find';
+requires 'File::Map';
 requires 'File::Path';
 requires 'File::Temp';
 requires 'File::Touch';
@@ -98,11 +99,12 @@ on 'test' => sub {
 
 };
 
-on 'devel' => sub {
+on 'develop' => sub {
     requires 'Code::TidyAll';
     requires 'Devel::Cover';
     requires 'Devel::Cover::Report::Codecov';
-    requires 'Perl::Tidy', '== 20230912';
+    requires 'Module::CPANfile';
+    requires 'Perl::Tidy', '== 20240202';
     requires 'Template::Toolkit';
 
 };

@@ -9,6 +9,7 @@ use Mojo::UserAgent;
 use Mojo::Transaction::HTTP;
 use Test::Warnings qw(:all :report_warnings);
 use File::Basename;
+use File::Copy;
 use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
 use OpenQA::Test::TimeLimit '5';
@@ -26,13 +27,14 @@ my %v4l2_ctl_results = ();
 my @v4l2_ctl_calls;
 $mock_console->redefine(_v4l2_ctl => sub {
         push @v4l2_ctl_calls, [@_];
-        return $v4l2_ctl_results{$_[1]} || $v4l2_ctl_results{''};
+        return $v4l2_ctl_results{$_[2]} || $v4l2_ctl_results{''};
 });
 my $mock_video_source = '/dev/null';
 $mock_console->redefine(_get_ffmpeg_cmd => sub ($self, $url) {
         my @cmd = ('cat', $mock_video_source);
         return \@cmd;
 });
+$mock_console->redefine(_get_ustreamer_cmd => ["true"]);
 
 my $mock_backend = Test::MockObject->new();
 $mock_backend->{xres} = 1024;
@@ -52,7 +54,7 @@ subtest 'connect stream' => sub {
     %v4l2_ctl_results = ('' => '');
     $console->connect_remote({url => '/dev/video0'});
     is $console->{dv_timings_supported}, 0, "still no need to use v4l2-ctl";
-    is_deeply \@v4l2_ctl_calls, [[('/dev/video0', '--get-dv-timings')]], "calls to v4l2-ctl";
+    is_deeply \@v4l2_ctl_calls, [[('/dev/video0', undef, '--get-dv-timings')]], "calls to v4l2-ctl";
 
     @v4l2_ctl_calls = ();
     # no input connected
@@ -61,8 +63,8 @@ subtest 'connect stream' => sub {
     is $console->{dv_timings_supported}, 1, "use v4l2-ctl";
     is $console->{dv_timings}, '', "correct lack of resolution";
     is_deeply \@v4l2_ctl_calls, [
-        [('/dev/video0', '--get-dv-timings')],
-        [('/dev/video0', '--set-dv-bt-timings query')],
+        [('/dev/video0', undef, '--get-dv-timings')],
+        [('/dev/video0', undef, '--set-dv-bt-timings query')],
     ], "calls to v4l2-ctl";
 
     @v4l2_ctl_calls = ();
@@ -74,9 +76,9 @@ subtest 'connect stream' => sub {
     is $console->{dv_timings_supported}, 1, "use v4l2-ctl";
     is $console->{dv_timings}, '640x480p60', "correct resolution";
     is_deeply \@v4l2_ctl_calls, [
-        [('/dev/video0', '--get-dv-timings')],
-        [('/dev/video0', '--set-dv-bt-timings query')],
-        [('/dev/video0', '--get-dv-timings')],
+        [('/dev/video0', undef, '--get-dv-timings')],
+        [('/dev/video0', undef, '--set-dv-bt-timings query')],
+        [('/dev/video0', undef, '--get-dv-timings')],
     ], "calls to v4l2-ctl";
 
     @v4l2_ctl_calls = ();
@@ -88,11 +90,25 @@ subtest 'connect stream' => sub {
     $console->connect_remote({url => '/dev/video0', edid => 'type=hdmi'});
     is $console->{dv_timings_supported}, 1, "use v4l2-ctl and set edid";
     is_deeply \@v4l2_ctl_calls, [
-        [('/dev/video0', '--set-edid type=hdmi')],
-        [('/dev/video0', '--get-dv-timings')],
-        [('/dev/video0', '--set-dv-bt-timings query')],
-        [('/dev/video0', '--get-dv-timings')],
+        [('/dev/video0', undef, '--set-edid type=hdmi')],
+        [('/dev/video0', undef, '--get-dv-timings')],
+        [('/dev/video0', undef, '--set-dv-bt-timings query')],
+        [('/dev/video0', undef, '--get-dv-timings')],
     ], "calls to v4l2-ctl";
+
+    @v4l2_ctl_calls = ();
+    copy($data_dir . "frame1.ppm", '/dev/shm/raw-sink-dev-video0');
+    $console->connect_remote({url => 'ustreamer:///dev/video0'});
+    is $console->{dv_timings_supported}, 0, "correctly skipping DV timing";
+    is_deeply \@v4l2_ctl_calls, [], "calls to v4l2-ctl";
+
+    my $cmd = $mock_console->original('_get_ustreamer_cmd')->($console, '/dev/video0', 'raw-sink-dev-video0');
+    is_deeply $cmd, [
+        'ustreamer', '--device', '/dev/video0', '-f', '5',
+        '-m', 'UYVY',
+        '-c', 'NOOP',
+        '--raw-sink', 'raw-sink-dev-video0', '--raw-sink-rm',
+        '--dv-timings'], "correct cmd built";
 
 };
 
@@ -115,11 +131,60 @@ subtest 'frames parsing' => sub {
     $received_img = $console->current_screen();
     is $received_img->similarity($img), 1_000_000, "received correct frame";
     $console->disable_video;
+
+    # now incomplete frame
+    $mock_video_source = $data_dir . "incompleteframe.ppm";
+    $console->connect_remote({url => 'udp://@:5004'});
+
+    # make sure cat process has finished to guarantee that pipe has data on the
+    # next call to update_framebuffer()
+    waitpid($console->{ffmpegpid}, 0);
+
+    my $received_update = $console->update_framebuffer();
+    is $received_update, 0, "detected incomplete frame";
+    $console->disable_video;
+};
+
+subtest 'frame parsing - ustreamer' => sub {
+    # ustreamer requires pack("D") support, not availabe in openSUSE Leap 15.5's Perl
+    eval { $_ = pack("D", 1.0); };
+    plan skip_all => 'packing long double is not supported' if $@;
+    my ($img, $received_img);
+
+    # ustreamer frame, invalid magic
+    copy($data_dir . "frame1.ppm", '/dev/shm/raw-sink-dev-video0');
+    my $console = consoles::video_stream->new(undef, {url => 'ustreamer:///dev/video0'});
+    $console->connect_remote({url => 'ustreamer:///dev/video0'});
+
+    my $received_update = $console->update_framebuffer();
+    is $received_update, 0, "detected invalid data";
+    $console->disable_video;
+
+    # ustreamer frame, "no signal" message encoded as JPEG
+    copy($data_dir . "ustreamer-shared-no-signal", '/dev/shm/raw-sink-dev-video0');
+    $console->connect_remote({url => 'ustreamer:///dev/video0'});
+
+    $img = tinycv::read($data_dir . "ustreamer-shared-no-signal.png");
+    $received_img = $console->current_screen();
+    is $received_img->similarity($img), 1_000_000, "received correct JPEG frame";
+    $console->disable_video;
+
+    # ustreamer frame, actual data, encoded as UYVY
+    copy($data_dir . "ustreamer-shared-full-frame", '/dev/shm/raw-sink-dev-video0');
+    $console->connect_remote({url => 'ustreamer:///dev/video0'});
+
+    $img = tinycv::read($data_dir . "ustreamer-shared-full-frame.png");
+    $received_img = $console->current_screen();
+    is $received_img->similarity($img), 1_000_000, "received correct UYVY frame";
+    $console->disable_video;
 };
 
 subtest 'v4l2 resolution' => sub {
     $mock_video_source = $data_dir . "frame1.ppm";
-    my $console = consoles::video_stream->new(undef, {url => '/dev/video0'});
+    my $console = consoles::video_stream->new(undef, {
+            url => '/dev/video0',
+            video_cmd_prefix => 'ssh host',
+    });
     %v4l2_ctl_results = (
         '--get-dv-timings' => '640x480p60',
         '--set-dv-bt-timings query' => 'BT timings set',
@@ -137,7 +202,7 @@ subtest 'v4l2 resolution' => sub {
     $console->update_framebuffer();
     is $console->{dv_timings}, '640x480p60', 'correct resolution detected';
     is_deeply \@v4l2_ctl_calls, [
-        [('/dev/video0', '--query-dv-timings')],
+        [('/dev/video0', 'ssh host', '--query-dv-timings')],
     ], "calls to v4l2-ctl";
 
     @v4l2_ctl_calls = ();
@@ -153,9 +218,9 @@ subtest 'v4l2 resolution' => sub {
     $console->update_framebuffer();
     is $console->{dv_timings}, '1024x768p60', 'correct resolution detected';
     is_deeply \@v4l2_ctl_calls, [
-        [('/dev/video0', '--query-dv-timings')],
-        [('/dev/video0', '--set-dv-bt-timings query')],
-        [('/dev/video0', '--get-dv-timings')],
+        [('/dev/video0', 'ssh host', '--query-dv-timings')],
+        [('/dev/video0', 'ssh host', '--set-dv-bt-timings query')],
+        [('/dev/video0', 'ssh host', '--get-dv-timings')],
     ], "calls to v4l2-ctl";
     $console->disable_video;
 };

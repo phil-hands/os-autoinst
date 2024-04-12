@@ -7,8 +7,10 @@ use Test::Warnings ':report_warnings';
 use Test::MockModule;
 use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
-use OpenQA::Test::TimeLimit '30';
 use autodie ':all';
+
+use OpenQA::Test::TimeLimit '20';
+
 use IPC::System::Simple qw(system);
 use Test::Output qw(combined_like combined_from stderr_from);
 use File::Basename;
@@ -27,6 +29,9 @@ my $pool_dir = "$dir/pool";
 chdir $dir;
 my $cleanup = scope_guard sub { chdir $Bin; undef $dir };
 mkdir $pool_dir;
+
+# avoid spending time on git clone retries
+$ENV{OS_AUTOINST_GIT_RETRY_COUNT} = 0;
 
 sub isotovideo (%args) {
     $args{default_opts} //= 'backend=null';
@@ -235,13 +240,34 @@ subtest 'productdir variable relative/absolute' => sub {
     unlike $log, qr/assert_screen_fail_test/, 'assert screen test not scheduled';
 };
 
+subtest 'exit status from test results' => sub {
+    # dummy isotovideo invocations
+    chdir($pool_dir);
+    path(bmwqemu::STATE_FILE)->remove if -e bmwqemu::STATE_FILE;
+    path('vars.json')->remove if -e 'vars.json';
+    path('serial0')->touch;
+
+    subtest 'softfailed module' => sub {
+        path('testresults/')->remove_tree;
+        my $module_basename = 'softfail_module';
+        my $module = "tests/$module_basename";
+        my $log = combined_from { isotovideo(
+                default_opts => '--exit-status-from-test-results backend=null',
+                opts => "casedir=$data_dir/tests schedule=$module", exit_code => 0) };
+
+        like $log, qr/scheduling $module_basename $module\.pm/, 'module scheduled';
+        like $log, qr/Test result \[testresults\/result\-$module_basename\.json\] softfail/, 'soft failed test module report';
+    };
+};
+
 subtest 'upload assets on demand even in failed jobs' => sub {
+    # qemu isotovideo invocation
     chdir($pool_dir);
     path(bmwqemu::STATE_FILE)->remove if -e bmwqemu::STATE_FILE;
     path('vars.json')->remove if -e 'vars.json';
     my $module = 'tests/failing_module';
     my $log = combined_from { isotovideo(
-            opts => "casedir=$data_dir/tests schedule=$module force_publish_hdd_1=foo.qcow2 qemu_no_kvm=1 arch=i386 backend=qemu qemu=i386", exit_code => 0) };
+            opts => "casedir=$data_dir/tests schedule=$module force_publish_hdd_1=foo.qcow2 qemu_no_kvm=1 arch=i386 backend=qemu qemu=i386 novideo=1", exit_code => 0) };
     like $log, qr/scheduling failing_module $module\.pm/, 'module scheduled';
     like $log, qr/qemu-img.*foo.qcow2/, 'requested image is published even though the job failed';
     ok(-e $pool_dir . '/assets_public/foo.qcow2', 'published image exists');
@@ -249,6 +275,7 @@ subtest 'upload assets on demand even in failed jobs' => sub {
 };
 
 subtest 'load test success when casedir and productdir are relative path' => sub {
+    # qemu isotovideo invocation
     chdir($pool_dir);
     path(bmwqemu::STATE_FILE)->remove if -e bmwqemu::STATE_FILE;
     path('vars.json')->remove if -e 'vars.json';
@@ -353,6 +380,7 @@ subtest 'publish assets' => sub {
 done_testing();
 
 END {
+    unlink "./serial0" if -e "./serial0";
     rmtree "$Bin/data/tests/product";
     rmtree "$data_dir/wheels_dir/writer";
     rmtree "$pool_dir/writer";
