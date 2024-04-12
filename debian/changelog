@@ -1,3 +1,9 @@
+os-autoinst (4.6.1712854180.1bf07142-1) UNRELEASED; urgency=medium
+
+  * Update to new upstream version 4.6.1712854180.1bf07142.
+
+ -- Philip Hands <phil@hands.com>  Fri, 12 Apr 2024 22:18:48 +0200
+
 os-autoinst (4.6.1699947509.970d0609-5) unstable; urgency=medium
 
   * also give riscv64 extra time for running tests
