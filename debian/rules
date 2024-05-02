@@ -49,4 +49,5 @@ execute_before_dh_auto_clean:
 	cd $(CURDIR) && rm -f snd2png/snd2png ppmclibs/blib/arch/auto/tinycv/tinycv.so \
 	       	ppmclibs/blib/lib/tinycv.pm debugviewer/debugviewer videoencoder \
 	       	doc/backend_vars.asciidoc.newvars
+	-rm -r _Inline
 	if [ -f $(CURDIR)/isotovideo.orig ]; then mv $(CURDIR)/isotovideo.orig $(CURDIR)/isotovideo; fi
