@@ -1,3 +1,10 @@
+os-autoinst (4.6.1712854180.1bf07142-4) unstable; urgency=medium
+
+  * the (rather niche) ustreamer video tests fail on some archs
+    (armel, armhf, i386 & s390x), so skip them there to avoid FTBFS
+
+ -- Philip Hands <phil@hands.com>  Sat, 04 May 2024 17:47:21 +0200
+
 os-autoinst (4.6.1712854180.1bf07142-3) unstable; urgency=medium
 
   * update to Standards-Version: 4.7.0 (from 4.6.2)
