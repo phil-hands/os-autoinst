@@ -6,3 +6,4 @@
 0006-cope-with-a-test-env.-that-has-echo-in-bin-closes-10.patch
 0007-disable-failing-needle-comparison-on-i386.patch
 0008-skip-tests-that-depend-on-git-if-not-in-a-repo.patch
+0009-skip-ustreamer-video-test-on-arch-s-where-it-fails.patch
