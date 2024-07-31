@@ -75,10 +75,17 @@ sub _clone_bare_repo ($clone_url, $clone_depth, $clone_cmd, $cache_dir, $handle_
     $handle_output->($?, qx{$clone_cmd --bare --depth='$clone_depth' '$clone_url' '$cache_dir' 2>&1});
 }
 
-sub _fetch_new_refs ($clone_url, $cache_dir, $branch_args, $handle_output) {
+sub _fetch_new_refs ($clone_url, $cache_dir, $branch_arg, $handle_output) {
     bmwqemu::fctinfo "Updating Git cache for '$clone_url' under '$cache_dir'";
-    $handle_output->($?, qx{git -C "$cache_dir" fetch origin $branch_args 2>&1 2>&1});
-    $handle_output->($?, qx{git -C "$cache_dir" branch --force $branch_args FETCH_HEAD 2>&1 2>&1}) if $branch_args;
+    if ($branch_arg eq '') {
+        # get default branch (usually "main" or "master") from remote repo if $branch_arg is empty
+        my $cmd = "env GIT_SSH_COMMAND='ssh -oBatchMode=yes' git ls-remote --symref '$clone_url' HEAD 2>&1";
+        $handle_output->($?, my $refs = qx{$cmd});
+        die "Error detecting remote default branch name ('$refs')" unless $refs =~ m{refs/heads/(\S+)\s+HEAD};
+        $branch_arg = "'$1'";
+    }
+    $handle_output->($?, qx{git -C "$cache_dir" fetch origin $branch_arg 2>&1});
+    $handle_output->($?, qx{git -C "$cache_dir" branch --force $branch_arg FETCH_HEAD 2>&1});
 }
 
 sub _open_cache_index ($root_cache_dir, $index_file) {
@@ -254,7 +261,7 @@ sub checkout_wheels ($case_dir, $wheels_dir = undef) {
     my $specfile = path($case_dir, 'wheels.yaml');
     return 1 unless -e $specfile;
 
-    my $schema_file = "$bmwqemu::scriptdir/schema/Wheels-01.yaml";
+    my $schema_file = "$bmwqemu::topdir/schema/Wheels-01.yaml";
     # JSON::Validator 4.10 reports an unexpected error message for
     # non-existent schema files with absolute paths
     die "Unable to load schema '$schema_file'" unless -f $schema_file;
@@ -378,11 +385,18 @@ sub load_test_schedule (@) {
         $bmwqemu::vars{INCLUDE_MODULES} = 'none';
     }
     my $productdir = $bmwqemu::vars{PRODUCTDIR};
+    my $distri = $bmwqemu::vars{DISTRI};
     my $main_path = path($productdir, 'main.pm');
+    my $nested_main_path = $distri ? path($productdir, 'products', $distri, 'main.pm') : undef;
     try {
         if (-e $main_path) {
             unshift @INC, '.';
             require $main_path;
+        }
+        elsif (defined $nested_main_path && -e $nested_main_path) {
+            $bmwqemu::vars{PRODUCTDIR} = $nested_main_path->dirname->to_string;
+            unshift @INC, '.';
+            require $nested_main_path;
         }
         elsif (!path($productdir)->is_abs && -e path($bmwqemu::vars{CASEDIR}, $main_path)) {
             require(path($bmwqemu::vars{CASEDIR}, $main_path)->to_string);
@@ -417,7 +431,7 @@ sub _store_asset ($index, $name, $dir) {
 sub spawn_debuggers () {
     my %debugging_tools;
     $debugging_tools{vncviewer} = ['vncviewer', '-viewonly', '-shared', "localhost:$bmwqemu::vars{VNC}"] if $ENV{RUN_VNCVIEWER};
-    $debugging_tools{debugviewer} = ["$bmwqemu::scriptdir/debugviewer/debugviewer", 'qemuscreenshot/last.png'] if $ENV{RUN_DEBUGVIEWER};
+    $debugging_tools{debugviewer} = ["$bmwqemu::topdir/debugviewer/debugviewer", 'qemuscreenshot/last.png'] if $ENV{RUN_DEBUGVIEWER};
     for my $tool (keys %debugging_tools) {
         my ($stdin, $stdout, $stderr, $ret);
         IPC::Run::run(\@{$debugging_tools{$tool}}, \$stdin, \$stdout, \$stderr);

@@ -157,6 +157,12 @@ subtest 'cloning with caching' => sub {
         like $out, qr/Updating Git cache/, 'updated bare repo';
         $check_working_tree->();
     };
+    subtest 'clone default branch' => sub {
+        $working_tree_dir->remove_tree;    # ensure we actually clone the repo again
+        my @clone_args = ($repo, $url, 1, '', $repo, '?', 1);
+        combined_like { ok OpenQA::Isotovideo::Utils::clone_git(@clone_args), 'cloned repo with default branch' }
+          qr/master/, 'detected master branch';
+    };
 
     subtest 'index creation' => sub {
         $index = decode_json($git_cache_dir->child('index.json')->slurp);
@@ -185,7 +191,7 @@ subtest 'cloning with caching' => sub {
             ok -d $repo_cache_dir, 'no cleanup has happened yet';
         };
         subtest 'over limit' => sub {
-            $bmwqemu::vars{GIT_CACHE_DIR_LIMIT} = 100;
+            $bmwqemu::vars{GIT_CACHE_DIR_LIMIT} = 50;
             combined_like { limit_git_cache_dir($git_cache_dir, $fake_checkout2, $fake_checkout_relative2, $handle_du) }
             qr|removing.*$orga/$repo$suffix|i, 'cleanup was logged';
             ok !-d $repo_cache_dir, 'the repo that was cloned first has been cleaned up';
