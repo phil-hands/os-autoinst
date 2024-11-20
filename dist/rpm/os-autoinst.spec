@@ -31,12 +31,20 @@ Source0:        %{name}-%{version}.tar.xz
 %else
 %define opencv_require pkgconfig(opencv)
 %endif
+# exclude additional sub packages that would pull in a lot of extra dependencies on SLE
+%if 0%{?sle_version} && !0%{?is_opensuse}
+%bcond_with devel_package
+%bcond_with deps_package
+%else
+%bcond_without devel_package
+%bcond_without deps_package
+%endif
 # The following line is generated from dependencies.yaml
 %define build_base_requires %opencv_require gcc-c++ perl(Pod::Html) pkg-config pkgconfig(fftw3) pkgconfig(libpng) pkgconfig(sndfile) pkgconfig(theoraenc)
 # The following line is generated from dependencies.yaml
 %define build_requires %build_base_requires cmake ninja
 # The following line is generated from dependencies.yaml
-%define main_requires git-core perl(B::Deparse) perl(Carp) perl(Carp::Always) perl(Config) perl(Cpanel::JSON::XS) perl(Crypt::DES) perl(Cwd) perl(Data::Dumper) perl(Digest::MD5) perl(DynaLoader) perl(English) perl(Errno) perl(Exception::Class) perl(Exporter) perl(ExtUtils::testlib) perl(Fcntl) perl(File::Basename) perl(File::Find) perl(File::Map) perl(File::Path) perl(File::Temp) perl(File::Touch) perl(File::Which) perl(File::chdir) perl(IO::Handle) perl(IO::Scalar) perl(IO::Select) perl(IO::Socket) perl(IO::Socket::INET) perl(IO::Socket::UNIX) perl(IPC::Open3) perl(IPC::Run::Debug) perl(IPC::System::Simple) perl(JSON::Validator) perl(List::MoreUtils) perl(List::Util) perl(Mojo::IOLoop::ReadWriteProcess) >= 0.26 perl(Mojo::JSON) perl(Mojo::Log) perl(Mojo::URL) perl(Mojo::UserAgent) perl(Mojolicious) >= 9.340.0 perl(Mojolicious::Lite) perl(Net::DBus) perl(Net::Domain) perl(Net::IP) perl(Net::SNMP) perl(Net::SSH2) perl(POSIX) perl(Scalar::Util) perl(Socket) perl(Socket::MsgHdr) perl(Term::ANSIColor) perl(Thread::Queue) perl(Time::HiRes) perl(Time::Moment) perl(Time::Seconds) perl(Try::Tiny) perl(XML::LibXML) perl(XML::SemanticDiff) perl(YAML::PP) perl(YAML::XS) perl(autodie) perl(base) perl(constant) perl(integer) perl(strict) perl(version) perl(warnings) perl-base rsync sshpass
+%define main_requires git-core perl(B::Deparse) perl(Carp) perl(Carp::Always) perl(Config) perl(Cpanel::JSON::XS) perl(Crypt::DES) perl(Cwd) perl(Data::Dumper) perl(Digest::MD5) perl(DynaLoader) perl(English) perl(Errno) perl(Exception::Class) perl(Exporter) perl(ExtUtils::testlib) perl(Fcntl) perl(File::Basename) perl(File::Find) perl(File::Map) perl(File::Path) perl(File::Temp) perl(File::Which) perl(File::chdir) perl(IO::Handle) perl(IO::Scalar) perl(IO::Select) perl(IO::Socket) perl(IO::Socket::INET) perl(IO::Socket::UNIX) perl(IPC::Open3) perl(IPC::Run::Debug) perl(IPC::System::Simple) perl(JSON::Validator) perl(List::MoreUtils) perl(List::Util) perl(Mojo::IOLoop::ReadWriteProcess) >= 0.26 perl(Mojo::JSON) perl(Mojo::Log) perl(Mojo::URL) perl(Mojo::UserAgent) perl(Mojolicious) >= 9.340.0 perl(Mojolicious::Lite) perl(Net::DBus) perl(Net::Domain) perl(Net::IP) perl(Net::SNMP) perl(Net::SSH2) perl(POSIX) perl(Scalar::Util) perl(Socket) perl(Socket::MsgHdr) perl(Term::ANSIColor) perl(Thread::Queue) perl(Time::HiRes) perl(Time::Moment) perl(Time::Seconds) perl(Try::Tiny) perl(XML::LibXML) perl(XML::SemanticDiff) perl(YAML::PP) perl(YAML::XS) perl(autodie) perl(base) perl(constant) perl(integer) perl(strict) perl(version) perl(warnings) perl-base rsync sshpass
 # all requirements needed by the tests, do not require on this in the package
 # itself or any sub-packages
 # SLE is missing spell check requirements
@@ -67,16 +75,31 @@ Source0:        %{name}-%{version}.tar.xz
 %else
 %bcond_with black
 %endif
+# SLE is missing Python support requirements
+%if 0%{?is_opensuse}
+%bcond_without python_support
+%else
+%bcond_with python_support
+%endif
+%if %{with python_support}
+# The following line is generated from dependencies.yaml
+%define python_support_requires perl(Inline::Python)
+%else
+%define python_support_requires %{nil}
+%endif
 %if %{with black}
 # The following line is generated from dependencies.yaml
 %define python_style_requires python3-black
 %else
 %define python_style_requires %{nil}
 %endif
-%ifnarch ppc ppc64 ppc64le s390x
-%bcond_without ocr
-%else
+%ifarch ppc ppc64 ppc64le s390x
+%define ocr_not_supported_by_arch 1
+%endif
+%if 0%{?ocr_not_supported_by_arch} || !0%{?is_opensuse}
 %bcond_with ocr
+%else
+%bcond_without ocr
 %endif
 %if %{with ocr}
 # The following line is generated from dependencies.yaml
@@ -95,9 +118,9 @@ Source0:        %{name}-%{version}.tar.xz
 # The following line is generated from dependencies.yaml
 %define test_version_only_requires perl(Mojo::IOLoop::ReadWriteProcess) >= 0.28
 # The following line is generated from dependencies.yaml
-%define test_requires %build_requires %ocr_requires %spellcheck_requires %test_base_requires %test_non_s390_requires %yamllint_requires perl(Inline::Python) python3-Pillow-tk
+%define test_requires %build_requires %ocr_requires %spellcheck_requires %test_base_requires %test_non_s390_requires %yamllint_requires ffmpeg python3-Pillow-tk
 # The following line is generated from dependencies.yaml
-%define devel_requires %python_style_requires %test_requires ShellCheck perl(Code::TidyAll) perl(Devel::Cover) perl(Devel::Cover::Report::Codecov) perl(Module::CPANfile) perl(Perl::Tidy) perl(Template::Toolkit) shfmt
+%define devel_requires %python_style_requires %test_requires ShellCheck file perl(Code::TidyAll) perl(Devel::Cover) perl(Module::CPANfile) perl(Perl::Tidy) perl(Template::Toolkit) sed shfmt
 %define s390_zvm_requires /usr/bin/xkbcomp /usr/bin/Xvnc x3270 icewm xterm xterm-console xdotool fonts-config mkfontdir mkfontscale openssh-clients
 %define ipmi_requires ipmitool
 %define qemu_requires qemu-tools e2fsprogs
@@ -111,8 +134,10 @@ Recommends:     tesseract-ocr
 Recommends:     dumponlyconsole %s390_zvm_requires
 Recommends:     qemu >= 4.0.0
 Recommends:     %qemu_requires
+%if %{with python_support}
 # Optional dependency for Python test API support
 Recommends:     perl(Inline::Python)
+%endif
 # Optional dependency for crop.py
 Recommends:     python3-Pillow-tk
 # Optional dependency for QEMU's built-in samba service (enabled via QEMU_ENABLE_SMBD=1)
@@ -133,6 +158,7 @@ automated testing frameworks. However, it can just as well be used
 to test firefox and openoffice operation on top of a newly
 installed OS.
 
+%if %{with devel_package}
 %package devel
 Summary:        Development package pulling in all build+test dependencies
 Group:          Development/Tools/Other
@@ -140,6 +166,7 @@ Requires:       %devel_requires
 
 %description devel
 Development package pulling in all build+test dependencies.
+%endif
 
 %package openvswitch
 Summary:        Openvswitch support for os-autoinst
@@ -182,6 +209,7 @@ Requires:       swtpm
 %description swtpm
 Convenience package providing os-autoinst and swtpm dependencies.
 
+%if %{with deps_package}
 %package s390-deps
 Summary:        Convenience package providing os-autoinst + s390 worker jumphost deps
 Group:          Development/Tools/Other
@@ -199,6 +227,7 @@ Requires:       %ipmi_requires
 
 %description ipmi-deps
 Convenience package providing os-autoinst + ipmi worker jumphost dependencies.
+%endif
 
 
 %prep
@@ -304,27 +333,34 @@ fi
 %{_prefix}/lib/os-autoinst/consoles
 %{_prefix}/lib/os-autoinst/autotest.pm
 %{_prefix}/lib/os-autoinst/*.py
-%{_prefix}/lib/os-autoinst/check_qemu_oom
-%{_prefix}/lib/os-autoinst/dewebsockify
-%{_prefix}/lib/os-autoinst/vnctest
+%dir %{_prefix}/lib/os-autoinst/script
+%{_prefix}/lib/os-autoinst/script/check_qemu_oom
+%{_prefix}/lib/os-autoinst/script/dewebsockify
+%{_prefix}/lib/os-autoinst/script/vnctest
+%{_prefix}/lib/os-autoinst/script/crop.py
 
 %dir %{_prefix}/lib/os-autoinst/schema
 %{_prefix}/lib/os-autoinst/schema/Wheels-01.yaml
 
 %files openvswitch
 %defattr(-,root,root)
-%{_prefix}/lib/os-autoinst/os-autoinst-openvswitch
+%dir %{_prefix}/lib/os-autoinst/script
+%{_prefix}/lib/os-autoinst/script/os-autoinst-openvswitch
 %{_unitdir}/os-autoinst-openvswitch.service
 %config /etc/dbus-1/system.d/org.opensuse.os_autoinst.switch.conf
 %{_sbindir}/rcos-autoinst-openvswitch
 
+%if %{with devel_package}
 %files devel
+%endif
 %ifarch x86_64
 %files qemu-kvm
 %files qemu-x86
 %endif
 %files swtpm
+%if %{with deps_package}
 %files s390-deps
 %files ipmi-deps
+%endif
 
 %changelog

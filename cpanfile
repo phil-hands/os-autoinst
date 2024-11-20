@@ -25,7 +25,6 @@ requires 'File::Find';
 requires 'File::Map';
 requires 'File::Path';
 requires 'File::Temp';
-requires 'File::Touch';
 requires 'File::Which';
 requires 'File::chdir';
 requires 'IO::Handle';
@@ -102,7 +101,6 @@ on 'test' => sub {
 on 'develop' => sub {
     requires 'Code::TidyAll';
     requires 'Devel::Cover';
-    requires 'Devel::Cover::Report::Codecov';
     requires 'Module::CPANfile';
     requires 'Perl::Tidy', '== 20240511.0.0';
     requires 'Template::Toolkit';

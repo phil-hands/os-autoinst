@@ -7,9 +7,11 @@ use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
 use OpenQA::Test::TimeLimit '5';
 use Test::Mock::Time;
+use Test::MockObject;
 use File::Temp;
 use Mojo::File qw(path);
-use Test::Output qw(stderr_like stderr_unlike);
+use Mojo::Util qw(b64_encode);
+use Test::Output qw(combined_like stderr_like stderr_unlike);
 use Test::Fatal;
 use Test::Warnings qw(:all :report_warnings);
 use Test::Exception;
@@ -18,7 +20,13 @@ use Scalar::Util 'looks_like_number';
 use OpenQA::Isotovideo::Interface;
 use consoles::console;
 
+use autotest;
+use basetest;
+use testapi qw(is_serial_terminal :DEFAULT);
+use needle;
+
 require bmwqemu;
+require tinycv;
 
 ok(looks_like_number($OpenQA::Isotovideo::Interface::version), 'isotovideo version set (variable is considered part of test API)');
 
@@ -35,6 +43,8 @@ my $fake_needle_found = 1;
 my $fake_needle_found_after_pause = 0;
 my $fake_timeout = 0;
 my $fake_similarity = 42;
+my $fake_is_configured_to_pause_on_timeout = 0;
+my @fake_extra_responses;
 
 # define 'write_with_thumbnail' to fake image
 sub write_with_thumbnail (@) { }
@@ -50,12 +60,12 @@ sub fake_read_json ($fd) {
         return {ret => {matched => $fake_matched, string => $str}};
     }
     elsif ($cmd eq 'backend_select_console') {
-        return {ret => {activated => 0}};
+        return {ret => {activated => 1}};
     }
     elsif ($cmd eq 'report_timeout') {
         $report_timeout_called += 1;
-        return {ret => 0} unless ($fake_pause_on_timeout);
-
+        push @$cmds, shift @fake_extra_responses if @fake_extra_responses;
+        return {ret => 0} unless $fake_pause_on_timeout;
         $fake_pause_on_timeout = 0;    # only fake the pause once to prevent enless loop
         return {ret => 1};
     }
@@ -95,6 +105,12 @@ sub fake_read_json ($fd) {
     elsif ($cmd eq 'backend_start_audiocapture') {
         return {ret => 0};
     }
+    elsif ($cmd eq 'is_configured_to_pause_on_timeout') {
+        return {ret => $fake_is_configured_to_pause_on_timeout};
+    }
+    elsif ($cmd eq 'after_report_timeout') {
+        return {ret => {not => 'expected'}};
+    }
     else {
         note "mock method not implemented \$cmd: $cmd\n";
     }
@@ -103,9 +119,6 @@ sub fake_read_json ($fd) {
 
 $mod->redefine(send_json => \&fake_send_json);
 $mod->redefine(read_json => \&fake_read_json);
-
-use testapi qw(is_serial_terminal :DEFAULT);
-use basetest;
 
 my $mock_basetest = Test::MockModule->new('basetest');
 $mock_basetest->noop('_result_add_screenshot');
@@ -180,10 +193,19 @@ subtest 'type_string' => sub {
     type_password 'hallo', max_interval => 5;
     is_deeply($cmds, [{cmd => 'backend_type_string', max_interval => 5, text => 'hallo'}]);
     $cmds = [];
+
+    $fake_timeout = 1;
+    throws_ok { type_password 'hallo', wait_still_screen => 1 }
+    qr/wait_still_screen timed out after 30s/, 'dies if wait_still_screen times out';
+    is_deeply($cmds, [
+            {cmd => 'backend_type_string', max_interval => 100, text => 'hallo'},
+            {cmd => 'backend_wait_still_screen', similarity_level => 47, stilltime => 1, timeout => 30},
+    ]) or diag explain $cmds;
+    $cmds = [];
 };
 
 subtest 'wait_screen_change' => sub {
-    my $callback_invoked = 0;
+    my $callback_invoked = $fake_timeout = 0;
     ok wait_screen_change { $callback_invoked = 1 }, 'change found';
     ok $callback_invoked, 'callback invoked';
     my @expected_cmds = (
@@ -264,6 +286,10 @@ subtest 'send_key with wait_screen_change' => sub {
     ok($wait_screen_change_called, 'wait_screen_change called by send_key');
 };
 
+subtest 'assert_screen_change' => sub {
+    combined_like { testapi::assert_screen_change { say 'something' } } qr/something/, 'callback invoked';
+};
+
 is($autotest::current_test->{dents}, 0, 'no soft failures so far');
 $mock_bmwqemu->unmock('log_call');
 stderr_like { record_soft_failure('workaround for bug#1234') } qr/record_soft_failure.*reason=.*workaround for bug#1234.*/, 'soft failure with reason';
@@ -278,9 +304,13 @@ $mock_bmwqemu->noop('log_call');
 
 require distribution;
 testapi::set_distribution(distribution->new());
+$autotest::last_milestone = {};
 select_console('a-console');
+is console('a-console')->{console}, 'a-console';
+is_deeply $autotest::last_milestone->{activated_consoles}, ['a-console'], 'Current console is activated';
 is(is_serial_terminal, 0, 'Not a serial terminal');
 is(current_console, 'a-console', 'Current console is the a-console');
+is console('b-console')->{console}, 'b-console', 'new console created on the fly';
 
 subtest 'script_run' => sub {
     # just save ourselves some time during testing
@@ -311,18 +341,17 @@ subtest 'script_run' => sub {
     );
     $fake_exit = 0;
     $cmds = [];
-    is(script_run('true', die_on_timeout => 1), '0', 'script_run with no check of success, returns exit code');
+    is(script_run('true'), '0', 'script_run with no check of success, returns exit code');
     like($cmds->[1]->{text}, qr/; echo /);
     $cmds = [];
-    is(script_run('true', die_on_timeout => 1, output => 'foo'), '0', 'script_run with no check of success and output, returns exit code');
+    is(script_run('true', output => 'foo'), '0', 'script_run with no check of success and output, returns exit code');
     like($cmds->[1]->{text}, qr/; echo .*Comment: foo/);
     $fake_exit = 1;
-    is(script_run('false', die_on_timeout => 1), '1', 'script_run with no check of success, returns exit code');
-    is(script_run('false', die_on_timeout => 1, output => 'foo'), '1', 'script_run with no check of success and output, returns exit code');
-    is(script_run('false', 0, die_on_timeout => 1), undef, 'script_run with no check of success, returns undef when not waiting');
+    is(script_run('false'), '1', 'script_run with no check of success, returns exit code');
+    is(script_run('false', output => 'foo'), '1', 'script_run with no check of success and output, returns exit code');
+    is(script_run('false', 0), undef, 'script_run with no check of success, returns undef when not waiting');
     $fake_matched = 0;
-    throws_ok { script_run('sleep 13', timeout => 10, die_on_timeout => 1, quiet => 1) } qr/command.*timed out/, 'exception occurred on script_run() timeout';
-    $testapi::distri->{script_run_die_on_timeout} = 1;
+    throws_ok { script_run('sleep 13', timeout => 10, quiet => 1) } qr/command.*timed out/, 'exception occurred on script_run() timeout';
     throws_ok { script_run('sleep 13', timeout => 10, quiet => 1) } qr/command.*timed out/, 'exception occurred on script_run() timeout';
 
     throws_ok { assert_script_run('sleep 13', timeout => 10, quiet => 1) } qr/command.*timed out/, 'exception occurs on assert_script_run() timeout by default';
@@ -333,13 +362,6 @@ subtest 'script_run' => sub {
     lives_ok { assert_script_run('sleep 13', timeout => 10, quiet => 1) } 'assert_script_run() timeout ignored if pausing on failure';
     is_deeply \@diag_messages, ["ignoring failure via developer mode: command 'sleep 13' timed out"], 'ignored failure logged'
       or diag explain \@diag_messages;
-
-    $testapi::distri->{script_run_die_on_timeout} = -1;
-    $fake_matched = 1;
-
-
-    stderr_unlike { script_run('true', quiet => 1) } qr/DEPRECATED/, 'DEPRECATED does not appear if `die_on_timeout` is not provided';
-    stderr_like { script_run('true', die_on_timeout => 0, quiet => 1) } qr/DEPRECATED/, 'DEPRECATED appears if `die_on_timeout` is used';
 
     $fake_matched = 1;
     $fake_exit = 1234;
@@ -366,6 +388,23 @@ subtest 'assert_script_sudo' => sub {
     subtest('Test assert_script_sudo', \&assert_script_sudo_test, 0, 1);
     subtest('Test assert_script_sudo', \&assert_script_sudo_test, 10, 0);
     subtest('Test assert_script_sudo', \&assert_script_sudo_test, 10, 1);
+};
+
+is match_has_tag('foo'), undef, 'match_has_tag returns undef if no needle has matched yet';
+
+my $dummy_image = b64_encode(path("$Bin/data/frame2.ppm")->slurp);
+
+subtest 'handle found needle' => sub {
+    needle::init("$Bin/data");
+    my %needle = (name => 'frame2', area => [{}], tags => ['foo']);
+    my %match = (similarity => 1, x => 0, y => 5, w => 10, h => 20, result => 'ok');
+    my %found = (needle => \%needle, area => [\%match]);
+    my %rsp = (frame => undef, image => $dummy_image);
+    is testapi::_handle_found_needle(\%found, \%rsp, []), \%found, 'handle_found_needle returns found needle';
+    $match{similarity} *= 100;    # similarity is expected to be converted to percent
+    is ref($found{needle}), 'needle', 'passed needle was blessed';
+    is_deeply $autotest::current_test->{details}->[-1]->{area}, [\%match], 'matched areas recorded';
+    is match_has_tag('foo'), 1, 'match_has_tag now returns true for tag of matched needle';
 };
 
 subtest 'check_assert_screen' => sub {
@@ -425,7 +464,7 @@ subtest 'check_assert_screen' => sub {
         is_deeply($autotest::current_test->{details}, [
                 {
                     result => 'unk',
-                    screenshot => 'basetest-13.png',
+                    screenshot => 'basetest-14.png',
                     frametime => [qw(1.75 1.79)],
                     tags => [qw(fake tags)],
                 }
@@ -478,11 +517,133 @@ subtest 'check_assert_screen' => sub {
         assert_screen('foo', 3, timeout => 2);
         is($report_timeout_called, 1, 'report_timeout called only once');
     };
+
+    my @tags = qw(tag1 tag2 tag3);
+    my %rsp = (timeout => 1, tags => \@tags, failed_screens => [{image => $dummy_image}]);
+    my $detail_count = @{$autotest::current_test->{details}};
+
+    subtest 'handle timeout when configured to pause_on timeout' => sub {
+        $fake_is_configured_to_pause_on_timeout = 1;
+        testapi::_check_backend_response(\%rsp, 1, 10, [qw(foo bar)]);
+        cmp_ok @{$autotest::current_test->{details}}, '>', $detail_count, 'new details recorded';
+        $detail_count = @{$autotest::current_test->{details}};
+        my $recorded_detail = $autotest::current_test->{details}->[-1];
+        is_deeply $recorded_detail->{result}, 'unk', 'mismatch with unknown result recorded' or diag explain $recorded_detail;
+        is_deeply $recorded_detail->{tags}, \@tags, 'mismatch contains expected tags' or diag explain $recorded_detail;
+    };
+
+    subtest 'handling of stalled VNC connection when running into timeout' => sub {
+        $rsp{failed_screens} = [];
+        $rsp{stall} = 1;
+        combined_like { testapi::_check_backend_response(\%rsp, 1, 10, [qw(foo bar)]) }
+        qr/stall detected during check_screen failure/, 'stall logged during check screen';
+        is scalar(@{$autotest::current_test->{details}}), $detail_count, 'no screenfail recorded if failed screens empty';
+
+        throws_ok { combined_like { testapi::_check_backend_response(\%rsp, 0, 10, [qw(foo bar)]) }
+            qr/ran into assert_screen timeout/, 'assert_screen timeout logged' }
+          qr/no candidate needle with tag\(s\) 'foo, bar' matched/, 'exception thrown if no candidate matched';
+        my $recorded_detail = $autotest::current_test->{details}->[-1];
+        is $recorded_detail->{title}, 'Stall detected', 'stall recorded during assert screen';
+        is $recorded_detail->{result}, 'fail', 'stall treated as failure during assert screen';
+    };
+
+    subtest 'recursive call for saveresult response, handling unexpected response' => sub {
+        $rsp{saveresult} = 1;
+        $rsp{stall} = 0;
+        push @fake_extra_responses, {cmd => 'after_report_timeout'};
+        throws_ok { combined_like { testapi::_check_backend_response(\%rsp, 0, 10, [qw(foo bar)]) }
+            qr/ran into assert_screen timeout/, 'assert_screen timeout logged' }
+          qr/unexpected response.*not.*expected/s, 'exception thrown on unexpected response';
+    };
+};
+
+subtest 'upload_logs' => sub {
+    $bmwqemu::vars{AUTOINST_URL_HOSTNAME} = 'localhost';
+    $bmwqemu::vars{QEMUPORT} = '4242';
+    $bmwqemu::vars{JOBTOKEN} = 'LookAtMeImAToken';
+    $bmwqemu::vars{OFFLINE_SUT} = '1';
+    $cmds = [];
+    upload_logs '/var/log/messages';
+    is_deeply($cmds, []);
+    delete $bmwqemu::vars{OFFLINE_SUT};
+    $cmds = [];
+    upload_logs '/var/log/messages';
+    is_deeply($cmds, [
+            {
+                text => 'curl --form upload=@/var/log/messages --form upname=basetest-messages http://localhost:4243/LookAtMeImAToken/uploadlog/messages',
+                cmd => 'backend_type_string'
+            },
+            {
+                text => '; echo XXX-$?-',
+                cmd => 'backend_type_string'
+            },
+            {
+                text => "\n",
+                cmd => 'backend_type_string'
+            }
+    ]);
+    $cmds = [];
+    upload_logs '/var/log/messages', failok => 1;
+    is_deeply($cmds, [
+            {
+                text => 'curl --form upload=@/var/log/messages --form upname=basetest-messages http://localhost:4243/LookAtMeImAToken/uploadlog/messages',
+                cmd => 'backend_type_string'
+            },
+            {
+                text => '; echo XXX-$?-',
+                cmd => 'backend_type_string'
+            },
+            {
+                text => "\n",
+                cmd => 'backend_type_string'
+            }
+    ]);
+    delete $bmwqemu::vars{AUTOINST_URL_HOSTNAME};
+    $cmds = [];
+};
+
+subtest 'script_sudo' => sub {
+    script_sudo "rm /boot/grub/menu.lst";
+    is_deeply($cmds, [
+            {
+                text => "sudo rm /boot/grub/menu.lst; echo XXX > /dev/null\n",
+                cmd => 'backend_type_string'
+            },
+            {
+                mustmatch => 'sudo-passwordprompt',
+                cmd => 'check_screen',
+                timeout => 3,
+                check => 1,
+                no_wait => undef
+            },
+            {
+                cmd => 'backend_type_string',
+                secret => 1,
+                text => 'stupid',
+                max_interval => 100
+            }
+    ]);
+    $cmds = [];
+};
+
+subtest 'parse_extra_log' => sub {
+    my $mock_parser = Test::MockObject->new();
+    my $mock_testapi = Test::MockModule->new('testapi');
+    $mock_testapi->define(parser => sub { $mock_parser });
+    my $i = 0;
+    $mock_parser->fake_module("OpenQA::Parser", import => sub { $i++; });
+    $mock_parser->mock(write_output => sub { $i++; });
+    $mock_parser->mock(write_test_result => sub { $i++; });
+    $mock_parser->mock(tests => sub { $mock_parser });
+    $mock_parser->mock(each => sub($self, $cb) { $_ = $mock_parser; $cb->() });
+    $mock_parser->mock(to_openqa => sub { return {name => 'foo'} });
+    parse_junit_log "foo.log";
+    is $i, 3, 'Correct number of methods called';
+    is_deeply($autotest::current_test->{extra_test_results}->[0], {name => 'foo', script => undef});
 };
 
 ok(save_screenshot);
 
-is(match_has_tag('foo'), undef, 'match_has_tag on not matched tag -> undef');
 subtest 'assert_and_click' => sub {
     my $mock_testapi = Test::MockModule->new('testapi');
     my @areas = ({x => 1, y => 2, w => 10, h => 20});
@@ -787,7 +948,7 @@ subtest 'check quiet option on script runs' => sub {
             return "XXXfoo\nSCRIPT_FINISHEDXXX-0-";
     });
     is(script_output('echo foo', 30), 'foo', 'script_output with _QUIET_SCRIPT_CALLS=1 expects command output');
-    is(script_run('true', die_on_timeout => 1), '0', 'script_run with _QUIET_SCRIPT_CALLS=1');
+    is(script_run('true'), '0', 'script_run with _QUIET_SCRIPT_CALLS=1');
     is(assert_script_run('true'), undef, 'assert_script_run with _QUIET_SCRIPT_CALLS=1');
     ok(!validate_script_output('script', sub { m/output/ }), 'validate_script_output with _QUIET_SCRIPT_CALLS=1');
 
@@ -796,7 +957,7 @@ subtest 'check quiet option on script runs' => sub {
             return "XXXfoo\nSCRIPT_FINISHEDXXX-0-";
     });
     is(script_output('echo foo', quiet => 0), 'foo', 'script_output with _QUIET_SCRIPT_CALLS=1 and quiet=>0');
-    is(script_run('true', quiet => 0, die_on_timeout => 1), '0', 'script_run with _QUIET_SCRIPT_CALLS=1 and quiet=>0');
+    is(script_run('true', quiet => 0), '0', 'script_run with _QUIET_SCRIPT_CALLS=1 and quiet=>0');
     is(assert_script_run('true', quiet => 0), undef, 'assert_script_run with _QUIET_SCRIPT_CALLS=1 and quiet=>0');
     ok(!validate_script_output('script', sub { m/output/ }, quiet => 0), 'validate_script_output with _QUIET_SCRIPT_CALLS=1 and quiet=>0');
     delete $bmwqemu::vars{_QUIET_SCRIPT_CALLS};
@@ -963,6 +1124,8 @@ subtest 'mouse_drag' => sub {
                 cmd => 'backend_mouse_button'
             },
     ], 'mouse drag (redundant definition by a needle)') or diag explain $cmds;
+    like exception { mouse_drag(endx => $endx, endy => $endy) }, qr/starting.*point.*not.*provided/, 'faile for no start';
+    like exception { mouse_drag(startx => $endx, starty => $endy) }, qr/ending.*point.*not.*provided/, 'faile for no end';
 };
 
 subtest 'show_curl_progress_meter' => sub {
@@ -1068,9 +1231,10 @@ subtest 'mouse click' => sub {
     is $cmds->[0]{button}, 'left', 'mouse_tclick called with default button' or diag explain $cmds;
 };
 
-is_deeply testapi::_handle_found_needle(undef, undef, undef), undef, 'handle_found_needle returns no found needle by default';
 $bmwqemu::vars{CASEDIR} = 'foo';
 is get_test_data('foo'), undef, 'get_test_data can be called';
+$bmwqemu::vars{CASEDIR} = 't';
+like get_test_data('console.ref.json'), qr/area/, 'get_test_data can be called';
 lives_ok { become_root } 'become_root can be called';
 like(exception { ensure_installed }, qr/implement.*for your distri/, 'ensure_installed can be called');
 lives_ok { hold_key('ret') } 'hold_key can be called';
@@ -1098,6 +1262,10 @@ subtest 'upload_asset and parse_junit_log' => sub {
     my $mock_testapi = Test::MockModule->new('testapi');
     $mock_testapi->noop('assert_script_run');
     ok upload_asset('foo'), 'upload_asset can be called';
+    ok upload_asset('foo', nocheck => 1), 'upload_asset can be called with nocheck';
+    $bmwqemu::vars{OFFLINE_SUT} = '1';
+    is upload_asset('foo'), undef, 'upload_asset can be called offline (but does nothing)';
+    delete $bmwqemu::vars{OFFLINE_SUT};
     $mock_testapi->redefine(upload_logs => sub { die 'foo' });
     like(exception { parse_junit_log('foo') }, qr/foo/, 'parse_junit_log calls upload_logs');
 };

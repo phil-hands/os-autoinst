@@ -29,6 +29,8 @@ RUN zypper in -y -C \
        aspell-spell \
        cmake \
        cpio \
+       ffmpeg \
+       file \
        gcc-c++ \
        git-core \
        icewm \
@@ -45,6 +47,7 @@ RUN zypper in -y -C \
        qemu-tools \
        qemu-x86 \
        rsync \
+       sed \
        shadow \
        shfmt \
        socat \
@@ -81,7 +84,6 @@ RUN zypper in -y -C \
        'perl(File::Map)' \
        'perl(File::Path)' \
        'perl(File::Temp)' \
-       'perl(File::Touch)' \
        'perl(File::Which)' \
        'perl(File::chdir)' \
        'perl(FindBin)' \

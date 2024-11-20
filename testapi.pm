@@ -301,7 +301,7 @@ sub _check_backend_response ($rsp, $check, $timeout, $mustmatch) {
         }) and return 'try_again';
 
         # only care for the last one
-        $failed_screens = [$final_mismatch] if $check;
+        $failed_screens = [$final_mismatch] if $check && defined $final_mismatch;
         for my $l (@$failed_screens) {
             my $img = tinycv::from_ppm(decode_base64($l->{image}));
             my $result = $check ? 'unk' : 'fail';
@@ -815,6 +815,7 @@ Positional mode (not suggested)
   wait_serial($regex or ARRAYREF of $regexes [, $timeout [, $expect_not_found [, @args ]]]);
 
 Wait for C<$regex> or anyone of C<$regexes> to appear on serial output.
+A regex object has to be created with the C<qr> operator.
 
 Setting C<$no_regex> will cause it to do a plain string search.
 
@@ -828,6 +829,11 @@ Returns the string matched or C<undef> if C<$expect_not_found> is false
 
 Returns C<undef> or (after timeout) the string that I<did _not_ match> if
 C<$expect_not_found> is true. The default timeout is 90 seconds.
+
+Examples:
+
+    wait_serial qr/Password:\s*$/i;
+    wait_serial 'substring', no_regex => 1, timeout => 30;
 
 =cut
 
@@ -929,7 +935,7 @@ sub assert_script_run {    # no:style:signatures
 
 =head2 script_run
 
-  script_run($cmd [, timeout => $timeout] [, output => ''] [, quiet => $quiet] [, die_on_timeout => 1]);
+  script_run($cmd [, timeout => $timeout] [, output => ''] [, quiet => $quiet]);
 
 Positional mode (not suggested)
 
@@ -942,13 +948,9 @@ execution to complete.
 C<$output> can be used as an explanatory text that will be displayed with the execution of
 the command.
 
-By default C<script_run> will throw an exception if the timeout has expired.
-This is equivalent to use of C<die_on_timeout> equal to 1. To use the
-deprecated behaviour of not throwing an error on timeout set the value to 0.
-This option will be removed in the near future.
+C<script_run> will throw an exception if the timeout has expired.
 
-<Returns> exit code received from I<$cmd> or undef if C<$timeout> is 0 or timeout
-expired and C<die_on_timeout> is not C<1>.
+<Returns> exit code received from I<$cmd> or undef if C<$timeout> is 0.
 
 I<The implementation is distribution specific and not always available.>
 
@@ -964,27 +966,12 @@ sub script_run {    # no:style:signatures
         {
             timeout => $bmwqemu::default_timeout,
             output => '',
-            quiet => testapi::get_var('_QUIET_SCRIPT_CALLS'),
-            die_on_timeout => $distri->{script_run_die_on_timeout},
+            quiet => testapi::get_var('_QUIET_SCRIPT_CALLS')
         }, ['timeout'], @_);
 
     bmwqemu::log_call(cmd => $cmd, %args);
-    my $die_on_timeout = delete $args{die_on_timeout} // 1;
     my $ret = $distri->script_run($cmd, %args);
-    if ($args{timeout} > 0) {
-        if ($die_on_timeout == 0) {
-            # This is to warn users of deprecated behaviour of script_run()
-            my ($package, $filename, $line) = caller;
-            my $casedir = testapi::get_var(CASEDIR => '');
-            $filename =~ s%^\Q$casedir\E/%%;
-            bmwqemu::fctwarn("DEPRECATED call of script_run() in $filename:$line " .
-                  'requested by `die_on_timeout => 0` or set
-                  $distri->{script_run_die_on_timeout}. Adapt the test code to work
-                  with the default. This workaround will be removed in the near future');
-        } else {
-            croak("command '$cmd' timed out") if !defined($ret);
-        }
-    }
+    croak("command '$cmd' timed out") if $args{timeout} > 0 && !defined($ret);
     return $ret;
 }
 
@@ -2100,9 +2087,9 @@ sub autoinst_url ($path = undef, $query = undef, $args = {}) {
     $query //= {};
     my $hostname = get_var('AUTOINST_URL_HOSTNAME', host_ip($args));
     # QEMUPORT is historical for the base port of the worker instance
-    my $workerport = get_var("QEMUPORT") + 1;
+    my $workerport = get_required_var("QEMUPORT") + 1;
 
-    my $token = get_var('JOBTOKEN');
+    my $token = get_required_var('JOBTOKEN');
     my $querystring = join('&', map { "$_=$query->{$_}" } sort keys %$query);
     my $url = "http://$hostname:$workerport/$token$path";
     $url .= "?$querystring" if $querystring;
@@ -2202,12 +2189,8 @@ sub upload_asset ($file, $public = undef, $nocheck = undef) {
     $cmd .= show_curl_progress_meter();
     my $basename = basename($file);
     $cmd .= autoinst_url("/upload_asset/$basename");
-    if ($nocheck) {
-        type_string("$cmd\n");
-    }
-    else {
-        return assert_script_run($cmd);
-    }
+    return assert_script_run($cmd) unless $nocheck;
+    type_string("$cmd\n");
 }
 
 =head2 compat_args
@@ -2261,10 +2244,13 @@ https://progress.opensuse.org/issues/60566 which is that typing too fast into
 the here-document input can yield invalid script content.
 This function returns the value to be used by C<wait_still_screen> before
 starting to write the script into the here document.
+
 =cut
+
 sub backend_get_wait_still_screen_on_here_doc_input () {
     state $ret;
     $ret = query_isotovideo('backend_get_wait_still_screen_on_here_doc_input', {}) unless defined($ret);
     return get_var(_WAIT_STILL_SCREEN_ON_HERE_DOC_INPUT => $ret);
 }
+
 1;
