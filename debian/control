@@ -4,7 +4,7 @@ Priority: optional
 Maintainer: Philip Hands <phil@hands.com>
 Uploaders: Hideki Yamane <henrich@debian.org>
 Build-Depends: debhelper-compat (= 13),
-               pkg-config,
+               pkgconf,
                cmake,
                ninja-build,
                dpkg-dev (>= 1.19.0~),
