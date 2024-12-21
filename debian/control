@@ -115,6 +115,11 @@ Depends: ${shlibs:Depends}, ${misc:Depends}, ${perl:Depends},
                libnet-snmp-perl,
                libjson-xs-perl,
                libyaml-pp-perl,
+               libtime-moment-perl,
+               libmojo-ioloop-readwriteprocess-perl,
+               libjson-validator-perl,
+               libcpanel-json-xs-perl,
+               liblist-moreutils-perl,
 Enhances: openqa
 Recommends: x11-xkb-utils,
 # Upstream recommends: /usr/bin/Xvnc
