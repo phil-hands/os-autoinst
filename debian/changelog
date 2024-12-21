@@ -1,8 +1,10 @@
-os-autoinst (4.6.1731418769.97d9a7fd-1) UNRELEASED; urgency=medium
+os-autoinst (4.6.1731418769.97d9a7fd-1) unstable; urgency=medium
 
   * Update to new upstream version 4.6.1731418769.97d9a7fd.
+  * add missing depends (closes: #1089652)
+  * Build-Depends: pkgconf (rather than pkg-config)
 
- -- Philip Hands <phil@hands.com>  Wed, 20 Nov 2024 11:39:29 +0100
+ -- Philip Hands <phil@hands.com>  Sat, 21 Dec 2024 17:49:36 +0100
 
 os-autoinst (4.6.1712854180.1bf07142-4) unstable; urgency=medium
 
