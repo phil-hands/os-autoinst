@@ -126,6 +126,7 @@ Recommends: x11-xkb-utils,
             tigervnc-standalone-server,
 # Upstream recommends: dumponlyconsole
             openvswitch-switch,
+            ffmpeg,
 Description: automated testing of Operating Systems
  The OS-autoinst project aims at providing a means to run fully automated
  tests. Especially to run tests of basic and low-level operating system
