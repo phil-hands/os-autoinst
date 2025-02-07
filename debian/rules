@@ -37,6 +37,7 @@ execute_after_dh_fixperms:
 	chmod +x $(CURDIR)/debian/os-autoinst/usr/lib/os-autoinst/dmidata/dump
 
 override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
 	# some of the tests apply themselves to all the source they can find, which
 	# during a Debian build includes debris created by quilt in the .pc/
 	# directory, causing those tests to fail, so let's just discard the rubbish:
@@ -44,6 +45,7 @@ override_dh_auto_test:
 	cd build && PROVE_ARGS=-v CI=1 $(tests_extra_settings) ninja -v check-pkg-build
 	# discard this file, as it breaks reproducibility on salsa
 	-rm doc/backend_vars.asciidoc.newvars
+endif
 
 execute_before_dh_auto_clean:
 	cd $(CURDIR) && rm -f snd2png/snd2png ppmclibs/blib/arch/auto/tinycv/tinycv.so \
