@@ -1,3 +1,10 @@
+os-autoinst (4.6.1731418769.97d9a7fd-3) unstable; urgency=medium
+
+  * on ppc64el cache cleanup test fails - disable
+  * sparc64: be more patient when running tests
+
+ -- Philip Hands <phil@hands.com>  Sat, 08 Feb 2025 11:16:03 +0100
+
 os-autoinst (4.6.1731418769.97d9a7fd-2) unstable; urgency=medium
 
   * recommend ffmpeg (closes: #1093632)
