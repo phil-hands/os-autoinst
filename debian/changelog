@@ -1,3 +1,10 @@
+os-autoinst (4.6.1731418769.97d9a7fd-3.1) UNRELEASED; urgency=medium
+
+  * Non-maintainer upload.
+  * Extra logging
+
+ -- Roland Clobus <roland@silent.lan>  Mon, 24 Mar 2025 21:42:45 +0100
+
 os-autoinst (4.6.1731418769.97d9a7fd-3) unstable; urgency=medium
 
   * on ppc64el cache cleanup test fails - disable
