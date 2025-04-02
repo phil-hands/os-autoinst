@@ -53,3 +53,6 @@ execute_before_dh_auto_clean:
 	       	doc/backend_vars.asciidoc.newvars
 	-rm -r _Inline
 	if [ -f $(CURDIR)/isotovideo.orig ]; then mv $(CURDIR)/isotovideo.orig $(CURDIR)/isotovideo; fi
+
+override_dh_installdocs:
+	dh_installdocs --exclude CMakeLists.txt
