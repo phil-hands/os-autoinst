@@ -8,3 +8,6 @@
 0008-skip-tests-that-depend-on-git-if-not-in-a-repo.patch
 0009-skip-ustreamer-video-test-on-arch-s-where-it-fails.patch
 0010-on-ppc64el-cache-cleanup-test-fails-disable.patch
+0011-t-00-Ignore-files-deleted-from-git.patch
+0012-Adapt-check-for-git-error-message-to-new-version.patch
+0013-Fix-buffer-overflow-in-isotovideo.patch
