@@ -1,9 +1,15 @@
-os-autoinst (4.6.1731418769.97d9a7fd-3.1) UNRELEASED; urgency=medium
+os-autoinst (4.6.1731418769.97d9a7fd-4) unstable; urgency=medium
 
-  * Non-maintainer upload.
-  * Extra logging
+  [ Roland Clobus ]
+  * Fix buffer overflow in isotovideo
+  * Prevent CMakeLists.txt in docs directory
+  * t/00: Ignore files deleted from git
 
- -- Roland Clobus <roland@silent.lan>  Mon, 24 Mar 2025 21:42:45 +0100
+  [ Tina Müller ]
+  * Adapt check for git error message to new version (closes: #1101603)
+    (cherry-picked from upstream by Roland Clobus)
+
+ -- Philip Hands <phil@hands.com>  Mon, 07 Apr 2025 10:03:28 +0200
 
 os-autoinst (4.6.1731418769.97d9a7fd-3) unstable; urgency=medium
 
