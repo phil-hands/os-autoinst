@@ -11,7 +11,6 @@ set(DOC_FILES
 )
 set(PERL_FILES
     autotest.pm
-    backend/amt.pm
     backend/baseclass.pm
     backend/console_proxy.pm
     backend/driver.pm
@@ -28,7 +27,6 @@ set(PERL_FILES
     basetest.pm
     bmwqemu.pm
     commands.pm
-    consoles/amtSol.pm
     consoles/console.pm
     consoles/ipmiSol.pm
     consoles/localXvnc.pm
@@ -62,6 +60,7 @@ set(PERL_FILES
     OpenQA/Exceptions.pm
     OpenQA/Isotovideo/Backend.pm
     OpenQA/Isotovideo/CommandHandler.pm
+    OpenQA/Isotovideo/Dewebsockify.pm
     OpenQA/Isotovideo/Interface.pm
     OpenQA/Isotovideo/NeedleDownloader.pm
     OpenQA/Isotovideo/Runner.pm
@@ -203,6 +202,11 @@ add_custom_target(generate-install-versions ALL
 set(EXECUTABLE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
 install(
     FILES "${CMAKE_CURRENT_BINARY_DIR}/install-target/isotovideo"
+    DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    PERMISSIONS ${EXECUTABLE_PERMISSIONS}
+)
+install(
+    FILES "${CMAKE_CURRENT_SOURCE_DIR}/script/os-autoinst-generate-needle-preview"
     DESTINATION "${CMAKE_INSTALL_BINDIR}"
     PERMISSIONS ${EXECUTABLE_PERMISSIONS}
 )

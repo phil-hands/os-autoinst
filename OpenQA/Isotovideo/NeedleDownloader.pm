@@ -8,7 +8,7 @@ use Mojo::UserAgent;
 use Mojo::URL;
 use Mojo::File qw(path);
 use File::stat;
-use Try::Tiny;
+use Feature::Compat::Try;
 use POSIX 'strftime';
 use bmwqemu;
 use needle;
@@ -92,9 +92,7 @@ sub _download_file ($self, $download) {
             $download_res = undef;
         }
     }
-    catch {
-        bmwqemu::fctinfo("internal error occurred when downloading $download_url: $_");
-    };
+    catch ($e) { bmwqemu::fctinfo("internal error occurred when downloading $download_url: $e") }
 
     # store the file on disk
     return unless ($download_res);
@@ -102,9 +100,7 @@ sub _download_file ($self, $download) {
         unlink($download_target);
         path($download_target)->spew($download_res->body);
     }
-    catch {
-        bmwqemu::diag("unable to store download under $download_target: $_");
-    };
+    catch ($e) { bmwqemu::diag("unable to store download under $download_target: $e") }
 }
 
 # adds downloads for the specified $new_needles if those are missing/outdated locally
@@ -124,6 +120,11 @@ sub download ($self) { $self->_download_file($_) for (@{$self->files_to_download
 # downloads missing needles considering $new_needles
 # (see t/21-needle-downloader.t for an example of $new_needles)
 sub download_missing_needles ($self, $new_needles) {
+    if ($new_needles && $bmwqemu::vars{SYNC_ASSETS_HOOK}) {
+        bmwqemu::diag("Running SYNC_ASSETS_HOOK");
+        my $ret = system($bmwqemu::vars{SYNC_ASSETS_HOOK});
+        return if ($ret == (32 << 8));
+    }
     $self->add_relevant_downloads($new_needles);
     $self->download();
 }

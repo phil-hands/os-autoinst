@@ -291,6 +291,7 @@ sub _handle_command_set_current_test ($self, $response, @) {
 sub _handle_command_tests_done ($self, $response, @) {
     $self->test_died($response->{died});
     $self->test_completed($response->{completed});
+    $self->_respond_ok;
     $self->emit(tests_done => $response);
     $self->current_test_name('');
     $self->status('finished');
@@ -311,11 +312,8 @@ sub _handle_command_check_screen ($self, $response, @) {
             check_screen => \%arguments,
             current_api_function => $current_api_function,
     });
-    $self->tags($bmwqemu::backend->_send_json(
-            {
-                cmd => 'set_tags_to_assert',
-                arguments => \%arguments,
-            })->{tags});
+    my $tags_resp = $bmwqemu::backend->_send_json({cmd => 'set_tags_to_assert', arguments => \%arguments});
+    $self->tags(($tags_resp // {})->{tags} // []);
     $self->current_api_function($current_api_function);
 }
 

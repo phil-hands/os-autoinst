@@ -22,6 +22,7 @@ package OpenQA::Qemu::Proc;
 use Mojo::Base -base, -signatures;
 
 use Data::Dumper;
+use Feature::Compat::Try;
 use File::Basename;
 use File::Which;
 use Mojo::JSON qw(encode_json decode_json);
@@ -69,6 +70,7 @@ Add a plain QEMU parameter, represented as an array of strings. The first item
 in the array will have '-' prepended to it.
 
 =cut
+
 sub static_param ($self, @args) {
     if (@args < 2) {
         push(@{$self->_static_params}, '-' . $args[0]);
@@ -84,6 +86,7 @@ Add SCSI, PCI and USB controllers if necessary. QEMU will automatically create
 controllers for simple configurations.
 
 =cut
+
 sub configure_controllers ($self, $vars) {
     # Setting the HD or CD model to a type of SCSI controller has been
     # deprecated for a long time.
@@ -127,11 +130,11 @@ sub get_img_json_field ($self, $path, $field) {
     # JSON decode failures and assume the previous command has printed the
     # error string already
     my $map;
-    {
+    try {
         local $SIG{__DIE__} = 'DEFAULT';
-        $map = eval { decode_json($json) }
-    };
-    die "$json\n" if $@;
+        $map = decode_json($json)
+    }
+    catch ($e) { die "$json\n" }
     die "No $field field in: " . Dumper($map) unless defined $map->{$field};
     return $map->{$field};
 }
@@ -145,6 +148,7 @@ sub get_img_format ($self, $path) { $self->get_img_json_field($path, 'format') }
 Configure disk drives and their block device backing chains. See BlockDevConf.pm.
 
 =cut
+
 sub configure_blockdevs ($self, $bootfrom, $basedir, $vars) {
     my $bdc = $self->blockdev_conf;
     my @scsi_ctrs = $self->controller_conf->get_controllers(qr/scsi/);
@@ -237,6 +241,7 @@ variables. Unfortunately pflash drives are handled differently by QEMU than
 other block devices which slightly complicates things. See BlockDevConf.pm.
 
 =cut
+
 sub configure_pflash ($self, $vars) {
     my $bdc = $self->blockdev_conf;
 
@@ -274,10 +279,27 @@ sub configure_pflash ($self, $vars) {
 Generate the QEMU command line arguments from our object model.
 
 =cut
+
 sub gen_cmdline ($self) {
     return ($self->qemu_bin,
         @{$self->_static_params},
         map { $_->gen_cmdline() } @{$self->_mut_params});
+}
+
+sub _run_img_cmd ($self, $cmd) {
+    my $tries = $ENV{QEMU_IMG_CREATE_TRIES} // 3;
+    my $error;
+    for (1 .. $tries) {
+        try {
+            runcmd($self->qemu_img_bin, @$cmd);
+            return;
+        }
+        catch ($e) {
+            bmwqemu::diag("init_blockdev_images: '@$cmd' failed: $e, try $_ out of $tries");
+            $error = $e;
+        }
+    }
+    die "init_blockdev_images: '@$cmd' failed after $tries tries: $error";
 }
 
 =head3 init_blockdev_images
@@ -289,23 +311,13 @@ create them.
 This should only be called when QEMU is not running.
 
 =cut
+
 sub init_blockdev_images ($self) {
     for my $file ($self->blockdev_conf->gen_unlink_list()) {
         no autodie 'unlink';
         unlink($file) if -e $file;
     }
-
-    my $tries = $ENV{QEMU_IMG_CREATE_TRIES} // 3;
-    for my $qicmd ($self->blockdev_conf->gen_qemu_img_cmdlines()) {
-        for (1 .. $tries) {
-            undef $@;
-            eval { runcmd($self->qemu_img_bin, @$qicmd) };
-            last unless $@;
-            bmwqemu::diag("init_blockdev_images: '@$qicmd' failed: $@, try $_ out of $tries");
-        }
-        die "init_blockdev_images: '@$qicmd' failed after $tries tries: $@" if $@;
-    }
-
+    $self->_run_img_cmd($_) for $self->blockdev_conf->gen_qemu_img_cmdlines();
     bmwqemu::diag('init_blockdev_images: Finished creating block devices');
     $self->blockdev_conf->mark_all_created();
 }
@@ -323,6 +335,7 @@ need to export the VM state (migration) file, which is effectively the same
 thing as performing an offline migration.
 
 =cut
+
 sub export_blockdev_images ($self, $filter, $img_dir, $name, $qemu_compress_qcow) {
     my $count = 0;
 
@@ -385,6 +398,7 @@ Connect to QEMU's QMP command socket so that we can control QEMU's execution
 using the JSON QAPI. QMP and QAPI are documented in the QEMU source tree.
 
 =cut
+
 sub connect_qmp ($self) {
     my $sk;
     osutils::attempt {
@@ -414,6 +428,7 @@ Roll back the SUT to a previous state, including its temporary and permanent
 storage as well as its CPU.
 
 =cut
+
 sub revert_to_snapshot ($self, $name) {
     my $bdc = $self->blockdev_conf;
 
@@ -439,6 +454,7 @@ sub revert_to_snapshot ($self, $name) {
 Serialise our object model of QEMU to JSON and return the JSON text.
 
 =cut
+
 sub serialise_state ($self) {
     return encode_json({
             blockdev_conf => $self->blockdev_conf->to_map(),
@@ -452,6 +468,7 @@ sub serialise_state ($self) {
 Save our object model of QEMU to a file.
 
 =cut
+
 sub save_state ($self) {
     if ($self->has_state) {
         bmwqemu::fctinfo('Saving QEMU state to ' . STATE_FILE);
@@ -468,6 +485,7 @@ sub save_state ($self) {
 Deserialise our object model from a string of JSON text.
 
 =cut
+
 sub deserialise_state ($self, $json) {
     my $state_map = decode_json($json);
 
@@ -485,6 +503,7 @@ sub deserialise_state ($self, $json) {
 Load our object model of QEMU from a file.
 
 =cut
+
 sub load_state ($self) {
     # In order to remove this, you need to merge the new state with the
     # existing state from disk without breaking existing snapshots (block

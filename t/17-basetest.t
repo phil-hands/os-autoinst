@@ -7,7 +7,6 @@ use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
 use OpenQA::Test::TimeLimit '5';
 use Test::MockModule;
-use Test::Fatal;
 use Test::Output qw(combined_like combined_from);
 use File::Basename;
 use Mojo::File qw(path tempdir);
@@ -42,9 +41,9 @@ $autotest::isotovideo = 1;
 my $last_screenshot_data;
 my $fake_ignore_failure;
 my $suppress_match;
-my @reset_consoles;
 my @selected_consoles;
 sub fake_send_json ($to_fd, $cmd) { push(@$cmds, $cmd) }
+
 sub fake_read_json ($fd) {
     my $lcmd = $cmds->[-1];
     my $cmd = $lcmd->{cmd};
@@ -56,14 +55,6 @@ sub fake_read_json ($fd) {
     }
     elsif ($cmd eq 'backend_verify_image') {
         return {ret => {found => {needle => {name => 'foundneedle', file => 'foundneedle.json'}, area => [{x => 1, y => 2, similarity => 100}]}, candidates => []}} unless $suppress_match;
-        return {};
-    }
-    elsif ($cmd eq 'backend_reset_console') {
-        push @reset_consoles, $lcmd;
-        return {};
-    }
-    elsif ($cmd eq 'backend_select_console') {
-        push @selected_consoles, $lcmd;
         return {};
     }
     elsif ($cmd eq 'backend_last_screenshot_data') {
@@ -88,22 +79,18 @@ subtest run_post_fail_test => sub {
     my $mock_basetest = Test::MockModule->new($basetest_class);
     $mock_basetest->noop('take_screenshot');
     $mock_basetest->mock(run => sub { die(); });
-    my $basetest = bless({
-            details => [],
-            name => 'foo',
-            category => 'category1',
-            execute_time => 42,
-    }, $basetest_class);
-    my $logs = combined_from { dies_ok { $basetest->runtest } 'run_post_fail end up with die' };
+    my $basetest = bless({details => [], name => 'foo', category => 'category1', execute_time => 42}, $basetest_class);
+    my $logs = combined_from { dies_ok { $basetest->runtest } 'run_post_fail ends up with die (1)' };
     like $logs, qr/Test died/, 'test died';
     like $logs, qr/post fail hooks runtime:/, 'post fail hook ran and its runtime is logged';
+    is $basetest->{result}, 'fail', 'test considered failed after post fail hook ran';
     subtest 'expected commands sent' => sub {
         my %pause_on_failure = (cmd => 'pause_test_execution', due_to_failure => 1);
         like delete $cmds->[0]->{reason}, qr/test died: Died at .*17-basetest\.t/, 'reason for pause passed';
         is_deeply $cmds->[0], \%pause_on_failure, 'failure reported to pause if pausing on failures enabled';
         my %test_name_update = (cmd => 'set_current_test', name => 'foo', full_name => 'foo (post fail hook)');
         is_deeply $cmds->[1], \%test_name_update, 'test name updated (to show post fail hook in developer mode)';
-    } or diag explain $cmds;
+    } or always_explain $cmds;
 
     $bmwqemu::vars{_SKIP_POST_FAIL_HOOKS} = 1;
     combined_like { dies_ok { $basetest->runtest } 'behavior persists regardless of _SKIP_POST_FAIL_HOOKS setting' }
@@ -115,6 +102,12 @@ subtest run_post_fail_test => sub {
     $logs = combined_from { $basetest->runtest };
     like $logs, qr/Test died.*ignoring.*failure via developer mode/s, 'test died but failure ignored';
     unlike $logs, qr/post fail hook/, 'post fail hook not invoked when ignoring failure';
+
+    $fake_ignore_failure = 0;
+    $mock_basetest->mock(post_fail_hook => sub ($self) { $self->record_soft_failure_result('some reason', force_status => 1) });
+    combined_like { dies_ok { $basetest->runtest } 'run_post_fail ends up with die (2)' } qr/finished foo.*post fail hook/s,
+      'finished module and ran post fail hook';
+    is $basetest->{result}, 'softfail', 'test considered softfailed after forcing softfailure in post fail hook';
 };
 
 subtest modules_test => sub {
@@ -202,30 +195,26 @@ subtest parse_serial_output => sub {
         {type => 'hard', message => 'Message1', pattern => qr/Serial/},
     ];
 
-    eval { $basetest->parse_serial_output_qemu() };
-    like($@, qr(Got serial hard failure at.*), 'test died hard after match');
+    throws_ok { $basetest->parse_serial_output_qemu() } qr(Got serial hard failure at.*), 'test died hard after match';
     is($basetest->{result}, 'fail', 'test result set to hard failure');
 
     $basetest->{serial_failures} = [
         {type => 'fatal', message => 'Message1', pattern => qr/Serial/},
     ];
 
-    eval { $basetest->parse_serial_output_qemu() };
-    like($@, qr(Got serial hard failure at.*), 'test died hard after match with fatal type');
+    throws_ok { $basetest->parse_serial_output_qemu() } qr(Got serial hard failure at.*), 'test died hard after match with fatal type';
     is($basetest->{result}, 'fail', 'test result set to fail after fatal failure');
 
     $basetest->{serial_failures} = [
         {type => 'non_existent type', message => 'Message1', pattern => qr/Serial/},
     ];
-    eval { $basetest->parse_serial_output_qemu() };
-    like($@, qr(Wrong type defined for serial failure.*), 'test died because of wrong serial failure type');
+    throws_ok { $basetest->parse_serial_output_qemu() } qr(Wrong type defined for serial failure.*), 'test died because of wrong serial failure type';
     is($basetest->{result}, 'fail', 'test result set to hard failure');
 
     $basetest->{serial_failures} = [
         {type => 'soft', message => undef, pattern => qr/Serial/},
     ];
-    eval { $basetest->parse_serial_output_qemu() };
-    like($@, qr(Message not defined for serial failure for the pattern.*), 'test died because of missing message');
+    throws_ok { $basetest->parse_serial_output_qemu() } qr(Message not defined for serial failure for the pattern.*), 'test died because of missing message';
     is($basetest->{result}, 'fail', 'test result set to hard failure');
 };
 
@@ -378,7 +367,7 @@ subtest record_screenmatch => sub {
                 result => 'ok',
             }
     ], 'screenmatch detail recorded as expected')
-      or diag explain $basetest->{details};
+      or always_explain $basetest->{details};
 
     # check a needle has workaround property
     my $basetest_for_workaround = basetest->new();
@@ -436,7 +425,7 @@ subtest record_screenmatch => sub {
                 dent => 1,
             }
     ], 'screenmatch detail with workaround property recorded as expected')
-      or diag explain $basetest_for_workaround->{details};
+      or always_explain $basetest_for_workaround->{details};
 };
 
 subtest 'register_extra_test_results' => sub {
@@ -509,7 +498,7 @@ $mock_bmwqemu->noop('fctres', 'fctinfo');
 subtest verify_sound_image => sub {
     my $test = basetest->new();
     my $res = $test->verify_sound_image("$FindBin::Bin/data/frame1.ppm", 'notapath2', 'check');
-    is_deeply($res->{area}, [{x => 1, y => 2, similarity => 100}], 'area was returned') or diag explain $res->{area};
+    is_deeply($res->{area}, [{x => 1, y => 2, similarity => 100}], 'area was returned') or always_explain $res->{area};
     is($res->{needle}->{file}, 'foundneedle.json', 'needle file was returned');
     is($res->{needle}->{name}, 'foundneedle', 'needle name was returned');
     $suppress_match = 'yes';
@@ -517,21 +506,11 @@ subtest verify_sound_image => sub {
     my $mock_test = Test::MockModule->new('basetest');
     $mock_test->mock(record_screenfail => sub { my ($self, %args) = @_; $details = \%args; });
     $res = $test->verify_sound_image("$FindBin::Bin/data/frame1.ppm", "$FindBin::Bin/data/frame2.ppm", 1);
-    is($res, undef, 'res is undef as expected') or diag explain $res;
-    is($details->{result}, 'unk', 'no needle match: unknown status correct') or diag explain $details;
+    is($res, undef, 'res is undef as expected') or always_explain $res;
+    is($details->{result}, 'unk', 'no needle match: unknown status correct') or always_explain $details;
     $res = $test->verify_sound_image("$FindBin::Bin/data/frame1.ppm", "$FindBin::Bin/data/frame2.ppm", 0);
-    is($details->{result}, 'fail', 'no needle match: status fail') or diag explain $details;
-    is($details->{overall}, 'fail', 'no needle match: overall fail') or diag explain $details;
-};
-
-subtest rollback_activated_consoles => sub {
-    my $test = basetest->new();
-    $test->{activated_consoles} = ['activated_console'];
-    $autotest::last_milestone_console = 'last_milestone_console';
-    $test->rollback_activated_consoles;
-    is_deeply($test->{activated_consoles}, [], 'activated consoles cleared') or diag explain $test->{activated_consoles};
-    is_deeply(\@reset_consoles, [{cmd => 'backend_reset_console', testapi_console => 'activated_console'}], 'activated consoles reset') or diag explain \@reset_consoles;
-    is_deeply(\@selected_consoles, [{cmd => 'backend_select_console', testapi_console => 'last_milestone_console'}], 'last milestone console selected') or diag explain \@selected_consoles;
+    is($details->{result}, 'fail', 'no needle match: status fail') or always_explain $details;
+    is($details->{overall}, 'fail', 'no needle match: overall fail') or always_explain $details;
 };
 
 $mock_bmwqemu->noop('diag', 'modstate');
@@ -540,6 +519,7 @@ subtest search_for_expected_serial_failures => sub {
     $bmwqemu::vars{BACKEND} = 'qemu';
     my $basetest = basetest->new();
     my $mock_basetest = Test::MockModule->new('basetest');
+    $fake_ignore_failure = 1;
     $mock_basetest->mock(run => sub { die 'test failure' });
     $mock_basetest->mock(parse_serial_output_qemu => sub { $basetest->{result} = 'successfully called function' });
     $basetest->runtest();

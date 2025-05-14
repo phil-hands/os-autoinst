@@ -8,6 +8,7 @@ use Mojo::Base 'consoles::sshXtermVt', -signatures;
 use autodie ':all';
 require IPC::System::Simple;
 use XML::LibXML;
+use Feature::Compat::Try;
 use File::Temp 'tempfile';
 use File::Basename;
 use File::Which;
@@ -15,6 +16,7 @@ use Mojo::DOM;
 use Mojo::File qw(path);
 use Mojo::JSON qw(decode_json);
 use Mojo::Util;
+use Time::Seconds;
 use Carp 'croak';
 use backend::svirt;
 
@@ -144,8 +146,8 @@ sub _init_xml ($self, $args = {}) {
         }
         if (!$bmwqemu::vars{BIOS}) {
             # We know this won't go well.
-            my $virsh_hostname = $bmwqemu::vars{VIRSH_HOSTNAME} // '';
-            die "No UEFI firmware can be found on hypervisor '$virsh_hostname'. Please specify BIOS or UEFI_BIOS or install an appropriate package.";
+            my $virsh_hostname = $bmwqemu::vars{VIRSH_HOSTNAME} // '';    # uncoverable statement
+            die "No UEFI firmware can be found on hypervisor '$virsh_hostname'. Please specify BIOS or UEFI_BIOS or install an appropriate package."; # uncoverable statement
         }
     }
 
@@ -366,18 +368,33 @@ sub _copy_image_vmware ($self, $name, $backingfile, $file_basename, $vmware_open
     die "Can't create thin VMware image" if $retval;
 }
 
+sub _copy_nvram_vmware ($self, $name, $vmware_openqa_datastore, $vmware_disk_path) {
+    # If the nvram exists in the source vmx file, then copy the source file as destination nvram.
+    my $vmware_vmx_path = $vmware_disk_path =~ s/\.vmdk/\.vmx/r;
+    my $vmware_nvram_path = $vmware_disk_path =~ s/\.vmdk/\.nvram/r;
+    my $cmd =
+      "set -x; if [ -e $vmware_vmx_path ] && [ -e $vmware_nvram_path ]; then " .
+      "cp -f $vmware_nvram_path ${vmware_openqa_datastore}${name}.nvram; fi;";
+    my $retval = $self->run_cmd($cmd, domain => 'sshVMwareServer');
+    die "No nvram was set in the source vmx file" if $retval;
+}
+
 sub _system (@cmd) { system @cmd }    # uncoverable statement
 
 sub _copy_image_else ($self, $file, $file_basename, $basedir) {
+    my $download_timeout_s = ONE_MINUTE * ($bmwqemu::vars{SVIRT_ASSET_DOWNLOAD_TIMEOUT_M} // 15);
+    my $inactivity_timeout_s = ONE_MINUTE * ($bmwqemu::vars{SVIRT_ASSET_DOWNLOAD_INACTIVITY_TIMEOUT_M} // 2.5);
+    my $rsync_args = "--timeout='$inactivity_timeout_s' --stats --partial --append-verify -av";
+
     # utilize asset possibly cached by openQA worker, otherwise sync locally on svirt host (usually relying on NFS mount)
     if (($bmwqemu::vars{SVIRT_WORKER_CACHE} // 0) && -e $file_basename && defined which 'rsync') {
         my %c = $self->get_ssh_credentials;
         my $abs = path($file_basename)->to_abs;    # pass abs path so it can contain a colon
         bmwqemu::diag "Syncing '$file_basename' directly from worker host to $c{hostname}";
-        _system("sshpass -p '$c{password}' rsync -e 'ssh -o StrictHostKeyChecking=no' -av '$abs' '$c{username}\@$c{hostname}:$basedir/$file_basename'");
+        _system("sshpass -p '$c{password}' rsync -e 'ssh -o StrictHostKeyChecking=no' $rsync_args '$abs' '$c{username}\@$c{hostname}:$basedir/$file_basename'");
     }
     else {
-        $self->run_cmd("rsync -av '$file' '$basedir/$file_basename'") && die 'rsync failed';
+        $self->run_cmd_retrying_on_timeouts("rsync $rsync_args '$file' '$basedir/$file_basename'", timeout => $download_timeout_s) && die 'rsync failed';
     }
     if ($file_basename =~ /(.*)\.xz$/) {
         $self->run_cmd("nice ionice unxz -f -k '$basedir/$file_basename'");
@@ -395,6 +412,7 @@ sub _copy_image_to_vm_host ($self, $args, $vmware_openqa_datastore, $file, $name
     if ($cdrom || $backingfile) {
         if ($self->vmm_family eq 'vmware') {
             $self->_copy_image_vmware($name, $backingfile, $file_basename, $vmware_openqa_datastore, $vmware_disk_path, $vmware_disk_path_thinfile);
+            $self->_copy_nvram_vmware($name, $vmware_openqa_datastore, $vmware_disk_path) if ($backingfile);
         }
         else {
             $self->_copy_image_else($args->{file}, $file_basename, $basedir);
@@ -440,7 +458,7 @@ sub _handle_disk_type ($vmm_family, $cdrom, $dev_id) {
     return ("hd$dev_id", 'ide') if $vmm_family eq 'vmware';
     return ("hd$dev_id", 'ide') if $cdrom && $vmm_family eq 'kvm';
     return ("vd$dev_id", 'virtio') if $vmm_family eq 'kvm';
-    return (undef, undef);
+    return (undef, undef);    # uncoverable statement
 }
 
 sub _bootorder_elem ($doc, $bootorder) {
@@ -566,6 +584,12 @@ __END"
 
         # set default boot delay
         $self->run_cmd(qq{echo 'bios.bootDelay = "10000"' >> $vmx}, domain => 'sshVMwareServer');
+        # set default nvram
+        my $nvram = $self->name . '.nvram';
+        my $nvram_path = sprintf('/vmfs/volumes/%s/openQA/%s', $bmwqemu::vars{VMWARE_DATASTORE} // 'datastore1', $nvram);
+        $ret = $self->run_cmd("test -e $nvram_path", domain => 'sshVMwareServer');
+        $self->run_cmd(qq{echo 'nvram = "$nvram"' >> $vmx}, domain => 'sshVMwareServer') unless ($ret);
+
         my $fb_tool = $bmwqemu::vars{GUESTINFO_CONFIG};
 
         if ($fb_tool && $fb_tool ne 'wizard') {
@@ -645,22 +669,39 @@ B<vmware> and defined via C<VMWARE_HOST>, C<VMWARE_PASSWORD> and 'root' as
 username.
 For further arguments see C<baseclass:run_ssh_cmd()>.
 =cut
+
 sub run_cmd ($self, $cmd, %args) {
     my %credentials = $self->get_ssh_credentials($args{domain});
     delete $args{domain};
     return $self->backend->run_ssh_cmd($cmd, %credentials, %args);
 }
 
+sub run_cmd_retrying_on_timeouts ($self, $command, @args) {
+    my $attempts = $bmwqemu::vars{SVIRT_ASSET_DOWNLOAD_ATTEMPTS} // 1;
+    for (my $attempt = 1;;) {
+        try {
+            return $self->run_cmd($command, @args);
+        }
+        catch ($e) {
+            # retry with a new ssh connection in case a timeout occurred
+            die $e if (++$attempt > $attempts) || ($e !~ qr/LIBSSH2_ERROR_TIMEOUT/);
+            bmwqemu::diag "Retrying '$command' after running into timeout (attempt $attempt of $attempts)";
+            $self->backend->close_ssh_connections;
+        }
+    }
+}
+
 =head2 get_cmd_output
 
-    $stdout = $svirt->get_cmd_output($cmd , $args = {domain => 'default', wantarray => 0});
+    $stdout = $svirt->get_cmd_output($cmd , $args = {domain => 'default', timeout => undef, wantarray => 0});
 
-With C<<wantarray => 1>> the function will return a reference to a list which
-contains I<stdout> and I<stderr>.
+With C<<wantarray => 1>> the function returns an array reference containing I<stdout> and
+I<stderr>.
 This function is B<deprecated>, you should use C<<$svirt->run_cmd()>> instead.
 =cut
+
 sub get_cmd_output ($self, $cmd, $args = {}) {
-    my (undef, $stdout, $stderr) = $self->backend->run_ssh_cmd($cmd, $self->get_ssh_credentials($args->{domain}), wantarray => 1);
+    my (undef, $stdout, $stderr) = $self->backend->run_ssh_cmd($cmd, $self->get_ssh_credentials($args->{domain}), timeout => $args->{timeout}, wantarray => 1);
     return $args->{wantarray} ? [$stdout, $stderr] : $stdout;
 }
 

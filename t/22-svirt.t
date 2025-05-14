@@ -80,13 +80,13 @@ is_deeply($svirt_sut_console, {
         serial_port_no => 1,
         testapi_console => 'root-sut-serial',
         pty_dev => SERIAL_TERMINAL_DEFAULT_DEVICE,
-}, 'SUT serial console correctly initialized') or diag explain $consoles;
+}, 'SUT serial console correctly initialized') or always_explain $consoles;
 
 sub _is_xml ($actual_xml_data, $expected_xml_file_path) {
     my $diff = XML::SemanticDiff->new(keeplinenums => 1);
     if (my @changes = $diff->compare($actual_xml_data, $expected_xml_file_path)) {
         fail 'XML not as expected';    # uncoverable statement
-        diag explain 'differences:', \@changes;    # uncoverable statement
+        always_explain 'differences:', \@changes;    # uncoverable statement
         note 'produced XML:';    # uncoverable statement
         note $actual_xml_data;    # uncoverable statement
         return 0;    # uncoverable statement
@@ -96,6 +96,7 @@ sub _is_xml ($actual_xml_data, $expected_xml_file_path) {
 
 subtest 'XML config for VNC and serial console' => sub {
     $svirt_console->_init_xml();
+    $testapi::password = 'secret';
     $svirt_console->add_vnc({port => 5901});
     $svirt_console->add_pty({target_port => SERIAL_CONSOLE_DEFAULT_PORT});
     $svirt_console->add_pty({pty_dev => SERIAL_TERMINAL_DEFAULT_DEVICE, pty_dev_type => 'pty', target_port => SERIAL_TERMINAL_DEFAULT_PORT});
@@ -107,6 +108,68 @@ subtest 's390x specifics' => sub {
     $bmwqemu::vars{ARCH} = 's390x';
     $svirt_console->_init_xml;
     unlike $svirt_console->{domainxml}->toString, qr/acpi/i, 'ACPI support is not configured for s390x';
+};
+
+subtest 'add_input modifies XML config ' => sub {
+    $svirt_console->add_input({type => 'tablet', bus => 'usb'});
+    like $svirt_console->{domainxml}->toString, qr/tablet.*usb/i, 'XML contains correct type and bus';
+};
+
+subtest 'add network config on XML config' => sub {
+    my %ifcfg = ();
+    $ifcfg{source} = {bridge => 'br0'};
+    $ifcfg{mac} = {address => '00:16:3e:11:22:33'};
+    $svirt_console->add_interface(\%ifcfg);
+    like $svirt_console->{domainxml}->toString, qr/br0/i, 'source was added correctly on XML';
+    like $svirt_console->{domainxml}->toString, qr/00:16:3e:11:22:33/i, 'mac was added correctly on XML';
+    subtest 'add the serial console used for the serial log' => sub {
+        $bmwqemu::vars{VMWARE_SERIAL_PORT} = '10002';
+        $svirt_console->add_pty({pty_dev => SERIAL_TERMINAL_DEFAULT_DEVICE,
+                pty_dev_type => 'pty',
+                target_type => 'bar',
+                protocol_type => 'raw',
+                source => 1});
+        like $svirt_console->{domainxml}->toString, qr/service="10002"/i, 'serial port added correctly on XML';
+        like $svirt_console->{domainxml}->toString, qr/<target type="bar" port=""\/>/i, 'target type added correctly on XML';
+        like $svirt_console->{domainxml}->toString, qr/<protocol type="raw"\/>/i, 'protocol type added correctly on XML';
+    };
+};
+
+subtest 'allow to add, remove elements and set attributes in the domain XML' => sub {
+    $svirt_console->change_domain_element(funny => guy => 'hello');
+    like $svirt_console->{domainxml}->toString, qr/<funny><guy>hello<\/guy><\/funny>/i, 'added node successfully in the domain XML';
+    $svirt_console->change_domain_element(funny => guy => undef);
+    unlike $svirt_console->{domainxml}->toString, qr/<funny><guy>hello<\/guy><\/funny>/i, 'remove node successfully in the domain XML';
+    $svirt_console->change_domain_element(funny => guy => {hello => 'world'});
+    like $svirt_console->{domainxml}->toString, qr/<funny><guy hello="world"\/><\/funny>/i, 'set attributes successfully in the domain XML';
+};
+
+subtest 'check virsh() method' => sub {
+    $bmwqemu::vars{VMWARE_REMOTE_VMM} = 'my_vmm';
+    my $virsh = consoles::sshVirtsh::virsh();
+    is $virsh, 'virsh my_vmm', 'correct output from virsh()';
+};
+
+subtest 'check suspend() method' => sub {
+    my $console_mock = Test::MockModule->new('consoles::sshVirtsh');
+    my @cmds;
+    $console_mock->redefine(run_cmd => sub ($self, $cmd, %args) { push @cmds, $cmd; 0 });
+    $svirt_console->suspend();
+    is_deeply \@cmds, ['virsh my_vmm suspend openQA-SUT-1'], 'correct command from suspend()';
+};
+
+subtest 'check resume() method' => sub {
+    my $console_mock = Test::MockModule->new('consoles::sshVirtsh');
+    my @cmds;
+    $console_mock->redefine(run_cmd => sub ($self, $cmd, %args) { push @cmds, $cmd; 0 });
+    $svirt_console->resume();
+    is_deeply \@cmds, ['virsh my_vmm resume openQA-SUT-1'], 'correct command from suspend()';
+};
+
+subtest 'check get_remote_vmm() method' => sub {
+    $bmwqemu::vars{VMWARE_REMOTE_VMM} = 'my_vmm';
+    my $virsh = consoles::sshVirtsh->get_remote_vmm();
+    is $virsh, 'my_vmm', 'correct output from virsh';
 };
 
 # assume VMware for further testing
@@ -150,9 +213,11 @@ subtest 'starting VMware console' => sub {
         $s . ' undefine --snapshots-metadata openQA-SUT-1 |& grep -v "\\(failed to get domain\\|Domain not found\\)"',
         $s . ' define /var/lib/libvirt/images/openQA-SUT-1.xml',
         'echo \'bios.bootDelay = "10000"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
+        'test -e /vmfs/volumes/datastore1/openQA/openQA-SUT-1.nvram',
+        'echo \'nvram = "openQA-SUT-1.nvram"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
         $s . ' start openQA-SUT-1 2> >(tee /tmp/os-autoinst-openQA-SUT-1-stderr.log >&2)',
         $s . ' dumpxml openQA-SUT-1'
-    ], 'expected commands invoked' or diag explain \@cmds;
+    ], 'expected commands invoked' or always_explain \@cmds;
 };
 
 subtest 'test config encoding' => sub {
@@ -222,10 +287,12 @@ subtest 'starting VMware console with combustion' => sub {
         $s . ' undefine --snapshots-metadata openQA-SUT-1 |& grep -v "\\(failed to get domain\\|Domain not found\\)"',
         $s . ' define /var/lib/libvirt/images/openQA-SUT-1.xml',
         'echo \'bios.bootDelay = "10000"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
+        'test -e /vmfs/volumes/datastore1/openQA/openQA-SUT-1.nvram',
+        'echo \'nvram = "openQA-SUT-1.nvram"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
         'echo \'guestinfo.combustion.script = "testingCombustion"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
         $s . ' start openQA-SUT-1 2> >(tee /tmp/os-autoinst-openQA-SUT-1-stderr.log >&2)',
         $s . ' dumpxml openQA-SUT-1'
-    ], 'expected commands invoked' or diag explain \@cmds;
+    ], 'expected commands invoked' or always_explain \@cmds;
 };
 
 subtest 'starting VMware console with ignition' => sub {
@@ -257,11 +324,13 @@ subtest 'starting VMware console with ignition' => sub {
         $s . ' undefine --snapshots-metadata openQA-SUT-1 |& grep -v "\\(failed to get domain\\|Domain not found\\)"',
         $s . ' define /var/lib/libvirt/images/openQA-SUT-1.xml',
         'echo \'bios.bootDelay = "10000"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
+        'test -e /vmfs/volumes/datastore1/openQA/openQA-SUT-1.nvram',
+        'echo \'nvram = "openQA-SUT-1.nvram"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
         'echo \'guestinfo.ignition.config.data.encoding = "gzip+base64"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
         'echo \'guestinfo.ignition.config.data = "ignitionTEST"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
         $s . ' start openQA-SUT-1 2> >(tee /tmp/os-autoinst-openQA-SUT-1-stderr.log >&2)',
         $s . ' dumpxml openQA-SUT-1'
-    ], 'expected commands invoked' or diag explain \@cmds;
+    ], 'expected commands invoked' or always_explain \@cmds;
 };
 
 subtest 'starting VMware console with cloud-init' => sub {
@@ -293,13 +362,15 @@ subtest 'starting VMware console with cloud-init' => sub {
         $s . ' undefine --snapshots-metadata openQA-SUT-1 |& grep -v "\\(failed to get domain\\|Domain not found\\)"',
         $s . ' define /var/lib/libvirt/images/openQA-SUT-1.xml',
         'echo \'bios.bootDelay = "10000"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
+        'test -e /vmfs/volumes/datastore1/openQA/openQA-SUT-1.nvram',
+        'echo \'nvram = "openQA-SUT-1.nvram"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
         'echo \'guestinfo.userdata.encoding = "gzip+base64"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
         'echo \'guestinfo.metadata.encoding = "gzip+base64"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
         'echo \'guestinfo.userdata = "CI_test_CONF"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
         'echo \'guestinfo.metadata = "CI_test_CONF"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
         $s . ' start openQA-SUT-1 2> >(tee /tmp/os-autoinst-openQA-SUT-1-stderr.log >&2)',
         $s . ' dumpxml openQA-SUT-1'
-    ], 'expected commands invoked' or diag explain \@cmds;
+    ], 'expected commands invoked' or always_explain \@cmds;
 };
 
 subtest 'SSH credentials' => sub {
@@ -321,9 +392,10 @@ subtest 'SSH usage in console::sshVirtsh' => sub {
     my $ssh_creds_svirt = {hostname => 'hostname_svirt', password => 'password_svirt', username => 'root'};
     my %ssh_expect = (%$ssh_creds_svirt, wantarray => undef, keep_open => undef);
     my $run_ssh_cmd_return = undef;
+    my $fake_timeouts = 0;
     my $mock_baseclass = Test::MockModule->new('backend::baseclass');
-    $mock_baseclass->redefine('run_ssh_cmd' => sub {
-            my ($self, $cmd, %args) = @_;
+    $mock_baseclass->redefine('run_ssh_cmd' => sub ($self, $cmd, %args) {
+            die 'Time out waiting for data (-9 LIBSSH2_ERROR_TIMEOUT)' if $fake_timeouts-- > 0;
             for my $key (keys(%ssh_expect)) {
                 is($args{$key}, $ssh_expect{$key}, "Correct $key for ssh connection") if $ssh_expect{$key};
             }
@@ -376,7 +448,18 @@ subtest 'SSH usage in console::sshVirtsh' => sub {
 
         $run_ssh_cmd_return = [undef, 'STDOUT', undef];
         is_deeply($svirt_vmware_console->get_cmd_output('echo -n "BLAFAFU"', {domain => 'sshVMwareServer'}), 'STDOUT', "sshVirtsh::get_cmd_output() Check use of VMWARE credentials");
-    }
+    };
+
+    subtest 'running command with retry on ssh timeout' => sub {
+        local $bmwqemu::vars{SVIRT_ASSET_DOWNLOAD_ATTEMPTS} = 3;
+        %ssh_expect = ();
+        $run_ssh_cmd_return = 42;
+        $fake_timeouts = 2;
+        is $svirt_console->run_cmd_retrying_on_timeouts('foo'), 42, 'got expected return value after retries';
+        is $fake_timeouts, -1, 'invoked run_ssh_cmd the expected number of times';
+        $fake_timeouts = 3;
+        throws_ok { $svirt_console->run_cmd_retrying_on_timeouts('foo') } qr/timeout/i, 'dies after too many timeouts';
+    };
 };
 
 subtest 'Methods backend::svirt::attach_to_running, start_serial_grab and stop_serial_grab' => sub {
@@ -464,12 +547,12 @@ subtest 'Method backend::svirt::open_serial_console_via_ssh()' => sub {
     $bmwqemu::vars{JOBTOKEN} = 'CHECK_DELETE_TOKEN';
     my $expected_serial_file = '/tmp/' . $svirt->SERIAL_TERMINAL_LOG_PATH . '.CHECK_DELETE_TOKEN';
     $test_log_cnt = 11;
-    dies_ok(sub { $svirt->open_serial_console_via_ssh('NAME') }, "die() when log file wasn't created");
+    dies_ok { $svirt->open_serial_console_via_ssh('NAME') } "die() when log file wasn't created";
     is(shift @deleted_logs, $expected_serial_file, "Check if $expected_serial_file was deleted on die()");
 
     $test_log_cnt = 0;
     $grep_return = 0;
-    dies_ok(sub { $svirt->open_serial_console_via_ssh('NAME') }, 'die() when emulate CONSOLE_EXIT token in log file');
+    dies_ok { $svirt->open_serial_console_via_ssh('NAME') } 'die() when emulate CONSOLE_EXIT token in log file';
     is(shift @deleted_logs, $expected_serial_file, "Check if $expected_serial_file was deleted on die()");
 };
 
@@ -707,7 +790,7 @@ subtest 'Method consoles::sshVirtsh::add_disk()' => sub {
                     file => '/my/path/to/this/file/' . $file,
                     size => 12
             });
-            like($last_ssh_commands[0], qr%^rsync.*/my/path/to/this/file/$file.*$basedir/$file%, 'Use rsync to copy file');
+            like($last_ssh_commands[0], qr%^rsync.*--partial.*/my/path/to/this/file/$file.*$basedir/$file%, 'Use rsync to copy file');
             is($last_ssh_commands[-1], "qemu-img create '${basedir}openQA-SUT-1$dev_id.img' -f qcow2 -F qcow2 -b '$basedir/$file' 12G", 'Used image size > backingfile size');
         };
 
@@ -722,7 +805,7 @@ subtest 'Method consoles::sshVirtsh::add_disk()' => sub {
                     file => '/my/path/to/this/file/' . $file,
                     size => 5
             });
-            like($last_ssh_commands[0], qr%^rsync.*/my/path/to/this/file/$file.*$basedir/$file%, 'Use rsync to copy file');
+            like($last_ssh_commands[0], qr%^rsync.*--partial.*/my/path/to/this/file/$file.*$basedir/$file%, 'Use rsync to copy file');
             is($last_ssh_commands[-1], "qemu-img create '${basedir}openQA-SUT-1$dev_id.img' -f qcow2 -F qcow2 -b '$basedir/$file' $_10gb", 'Used image size <= backingfile size');
 
             svirt_xml_validate($svirt,
@@ -745,7 +828,7 @@ subtest 'Method consoles::sshVirtsh::add_disk()' => sub {
                     dev_id => $dev_id,
                     file => '/my/path/to/this/file/' . $file,
             });
-            like($last_ssh_commands[0], qr%^rsync.*/my/path/to/this/file/$file.*$basedir/$file%, 'Use rsync to copy cdrom iso');
+            like($last_ssh_commands[0], qr%^rsync.*--partial.*/my/path/to/this/file/$file.*$basedir/$file%, 'Use rsync to copy cdrom iso');
 
             svirt_xml_validate($svirt,
                 disk_device => 'cdrom',
@@ -841,13 +924,16 @@ subtest 'Method consoles::sshVirtsh::add_disk()' => sub {
             my $dev_id = 'dev_id_017';
             my $file = "my_cdrom_$dev_id.iso";
             @last_ssh_commands = ();
+            @last_ssh_args = ();
             @ssh_cmd_return = (0, 0);
             $svirt->add_disk({
                     cdrom => 1,
                     dev_id => $dev_id,
                     file => '/my/path/to/this/file/' . $file,
             });
-            like($last_ssh_commands[0], qr%^rsync.*/my/path/to/this/file/$file.*$basedir/$file%, 'Use rsync to copy cdrom iso');
+            like($last_ssh_commands[0], qr%^rsync.*--timeout='150' --stats .*/my/path/to/this/file/$file.*$basedir/$file%, 'Use rsync to copy cdrom iso');
+            my %ssh_args = @{$last_ssh_args[0]};
+            is $ssh_args{timeout}, 900, 'timeout for ssh command specified';
 
             svirt_xml_validate($svirt,
                 disk_device => 'cdrom',
@@ -867,7 +953,7 @@ subtest 'Method consoles::sshVirtsh::add_disk()' => sub {
             @last_ssh_commands = ();
             @ssh_cmd_return = (0, 0);
             $svirt->add_disk({cdrom => 1, dev_id => $dev_id, file => $file_path});
-            is $last_system_calls[0], "sshpass -p 'password_svirt' rsync -e 'ssh -o StrictHostKeyChecking=no' -av '$dir/$file' 'root\@hostname_svirt:$basedir/$file'", 'file copied with rsync';
+            is $last_system_calls[0], "sshpass -p 'password_svirt' rsync -e 'ssh -o StrictHostKeyChecking=no' --timeout='150' --stats --partial --append-verify -av '$dir/$file' 'root\@hostname_svirt:$basedir/$file'", 'file copied with rsync';
             like $last_ssh_commands[0], qr%unxz%, 'file uncompressed with unxz';
 
             svirt_xml_validate($svirt,

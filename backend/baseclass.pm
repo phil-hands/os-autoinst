@@ -15,7 +15,7 @@ use Cpanel::JSON::XS ();
 use File::Copy 'cp';
 use File::Basename;
 use Time::HiRes qw(gettimeofday time tv_interval);
-use Try::Tiny;
+use Feature::Compat::Try;
 use POSIX qw(_exit waitpid WNOHANG);
 use IO::Select;
 require IPC::System::Simple;
@@ -28,6 +28,7 @@ use List::Util 'min';
 use List::MoreUtils 'uniq';
 use Scalar::Util 'looks_like_number';
 use Mojo::File 'path';
+use Mojo::Util 'scope_guard';
 use OpenQA::Exceptions;
 use Time::Seconds;
 use English -no_match_vars;
@@ -64,6 +65,8 @@ sub new ($class) {
     $self->{ssh_connections} = {};
     $self->{xres} = $bmwqemu::vars{XRES} // 1024;
     $self->{yres} = $bmwqemu::vars{YRES} // 768;
+    $self->{stall_detect_factor} = $bmwqemu::vars{STALL_DETECT_FACTOR} // 20;
+    $self->{needle_check_factor} = $bmwqemu::vars{NEEDLE_CHECK_FACTOR} // 1;
 
     return $self;
 }
@@ -216,7 +219,7 @@ sub do_capture ($self, $timeout = undef, $starttime = undef) {
         }
 
         # if we got stalled for a long time, we assume bad hardware and report it
-        if ($self->assert_screen_last_check && $now - $self->last_screenshot > $self->screenshot_interval * 20) {
+        if ($self->assert_screen_last_check && $now - $self->last_screenshot > $self->screenshot_interval * $self->{stall_detect_factor}) {
             $self->stall_detected(1);
             my $diff = $now - $self->last_screenshot;
             bmwqemu::fctwarn "There is some problem with your environment, we detected a stall for $diff seconds";
@@ -308,11 +311,11 @@ $self->{cmdpipe} is closed, whichever occurs first.
 sub run_capture_loop ($self, $timeout = undef) {
     my $starttime = gettimeofday;
     $self->last_screenshot($starttime) unless $self->last_screenshot;
-
-    eval { $self->do_capture($timeout, $starttime) };
-    return unless $@;
-    bmwqemu::fctwarn "capture loop failed $@";
-    $self->close_pipes();
+    try { $self->do_capture($timeout, $starttime) }
+    catch ($e) {
+        bmwqemu::fctwarn "capture loop failed $e";
+        $self->close_pipes();
+    }
 }
 
 # wait_time_limit = seconds
@@ -411,9 +414,7 @@ sub _stop_video_encoder ($self) {
             }
         }
     }
-    catch {
-        bmwqemu::diag "Unable to pass remaining frames to video encoder: $_";
-    };
+    catch ($e) { bmwqemu::diag "Unable to pass remaining frames to video encoder: $e" }
 
     # give the video encoder processes time to finalize the video
     # note: Closing the pipe should cause the video encoder to terminate. Not sending SIGTERM/SIGINT because the signal might be
@@ -454,7 +455,7 @@ sub stop_vm ($self, @) {
     }
     $self->_stop_video_encoder();
     $self->close_ssh_connections();
-    $self->close_pipes();    # does not return
+    $self->close_pipes(1);    # does not return
     return;
 }
 
@@ -589,7 +590,7 @@ sub wait_still_screen ($self, $args) {
     return {postponed => 1};
 }
 
-sub close_pipes ($self) {
+sub close_pipes ($self, $closeall = 0) {
     if ($self->{cmdpipe}) {
         close($self->{cmdpipe}) || die "close $!\n";
         $self->{cmdpipe} = undef;
@@ -656,14 +657,12 @@ sub select_console ($self, $args) {
     my $testapi_console = $args->{testapi_console};
 
     my $selected_console = $self->console($testapi_console);
-    my $activated = try {
+    my $activated;
+    try {
         local $SIG{__DIE__} = 'DEFAULT';
-        $selected_console->select;
+        $activated = $selected_console->select;
     }
-    catch {
-        {error => $_};
-    };
-
+    catch ($e) { return {error => $e} }
     return $activated if ref($activated);
     $self->{current_console} = $selected_console;
     $self->{current_screen} = $selected_console->screen;
@@ -715,6 +714,7 @@ unprocessed output from the SUT in their buffers which is needed by test
 module after the snapshot.
 
 =cut
+
 sub save_console_snapshots ($self, $name) {
     for my $console (keys %{$testapi::distri->{consoles}}) {
         my $console_info = $self->console($console);
@@ -728,6 +728,7 @@ Should be called when a snapshot of the SUT is loaded to ensure consoles are
 in the same state as when the snapshot was taken.
 
 =cut
+
 sub load_console_snapshots ($self, $name) {
     for my $console (keys %{$testapi::distri->{consoles}}) {
         my $console_info = $self->console($console);
@@ -813,14 +814,14 @@ sub proxy_console_call ($self, $wrapped_call) {
 
     my $wrapped_result = {};
 
-    eval {
+    try {
         # Do not die in here.
         # Move the decision to actually die to the server side instead.
         # For this ignore backend::baseclass::die_handler.
         local $SIG{__DIE__} = 'DEFAULT';
         $wrapped_result->{result} = $wrapped_call->{wantarray} ? [$console->$function(@$args)] : $console->$function(@$args);
-    };
-    $wrapped_result->{exception} = join("\n", bmwqemu::pp($wrapped_call), $@) if $@;
+    }
+    catch ($e) { $wrapped_result->{exception} = join("\n", bmwqemu::pp($wrapped_call), $e) }
     return $wrapped_result;
 }
 
@@ -1041,7 +1042,7 @@ sub check_asserted_screen ($self, $args) {
     }
 
     $watch->stop();
-    if ($watch->as_data()->{total_time} > $self->screenshot_interval) {
+    if ($watch->as_data()->{total_time} > $self->screenshot_interval * $self->{needle_check_factor}) {
         bmwqemu::fctwarn sprintf(
             "check_asserted_screen took %.2f seconds for %d candidate needles - make your needles more specific",
             $watch->as_data()->{total_time},
@@ -1276,9 +1277,7 @@ sub check_ssh_serial ($self, $fh = undef, $write = undef) {
     while (defined(my $bytes_read = $chan->read($buffer, SSH_SERIAL_READ_BUFFER_SIZE))) {
         return 1 unless $bytes_read > 0;
         print $buffer;
-        open(my $serial, '>>', $self->{serialfile});
-        print $serial $buffer;
-        close($serial);
+        my $serial = path($self->{serialfile})->open('>>')->print($buffer);
     }
 
     my ($error_code, $error_name, $error_string) = $ssh->error;
@@ -1291,12 +1290,17 @@ sub check_ssh_serial ($self, $fh = undef, $write = undef) {
 
 =head2 run_ssh_cmd
 
-   $ret = run_ssh_cmd($cmd [, username => ?][, password => ?][,host => ?]);
-   ($ret, $stdout, $stderr) = run_ssh_cmd($cmd [, username => ?][, password => ?][,host => ?], wantarray => 1);
+   $ret = run_ssh_cmd($cmd [, username => ?][, password => ?][,host => ?][,timeout => undef]);
+   ($ret, $stdout, $stderr) = run_ssh_cmd($cmd [, username => ?][, password => ?][,host => ?][,timeout => undef], wantarray => 1);
+
+   The timeout is in seconds and defaults to SSH_COMMAND_TIMEOUT_S. The timeout is enforced for each individual
+   operation, e.g. sending the command and reading its output as it is produced. That means the total runtime
+   of the command is allowed to be higher as long as the command can be sent in time and produces new output
+   frequently enough.
 
 =cut
+
 sub run_ssh_cmd ($self, $cmd, %args) {
-    my ($stdout, $stderr) = ('', '');
     $args{wantarray} //= 0;
     $args{keep_open} //= 1;
 
@@ -1304,15 +1308,33 @@ sub run_ssh_cmd ($self, $cmd, %args) {
     my ($ssh, $chan) = $self->run_ssh($cmd, %args);
     $chan->send_eof;
 
+    my ($stdout, $stderr) = ('', '');
+    my $log_output = sub () {
+        bmwqemu::diag("[run_ssh_cmd($cmd)] stdout:$/$stdout") if length $stdout;
+        bmwqemu::diag("[run_ssh_cmd($cmd)] stderr:$/$stderr") if length $stderr;
+    };
+    my $timeout_guard;
+    if (defined(my $new_timeout = $args{timeout})) {
+        my $initial_timeout = $ssh->timeout;
+        $timeout_guard = scope_guard sub { $ssh->timeout($initial_timeout) };
+        $ssh->timeout($new_timeout * 1000);
+    }
     until ($chan->eof) {
         if (my ($o, $e) = $chan->read2) {
             $stdout .= $o;
             $stderr .= $e;
         }
+        # check whether an error occurred
+        # note: The example from the documentation suggests that a simple `else` is sufficient. However, this does
+        #       not work when the command returns without producing any output and `die_with_error` dies with the
+        #       error message `no libssh2 error registered` then.
+        elsif ($ssh->error) {
+            $log_output->();
+            $ssh->die_with_error;
+        }
     }
 
-    bmwqemu::diag("[run_ssh_cmd($cmd)] stdout:$/$stdout") if length($stdout);
-    bmwqemu::diag("[run_ssh_cmd($cmd)] stderr:$/$stderr") if length($stderr);
+    $log_output->();
     my $ret = $chan->exit_status();
     bmwqemu::diag("[run_ssh_cmd($cmd)] exit-code: $ret");
     $ssh->disconnect() unless $args{keep_open};

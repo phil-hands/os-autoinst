@@ -17,7 +17,6 @@ use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
 use OpenQA::Test::TimeLimit '10';
 
-use Test::Exception;
 use Test::MockObject;
 use Test::MockModule;
 use Test::Mojo;
@@ -64,7 +63,7 @@ subtest 'test configuration with fake URL' => sub {
     $fake_vnc->called_pos_ok(6, 'description', 'description assigned');
     $fake_vnc->called_args_pos_is(6, 2, 'VNC over WebSockets server provided by VMWare', 'description set accordingly');
     is_deeply \@dewebsockify_args, [12345, 'wss://foo', 'session'], 'dewebsockify called with expected args'
-      or diag explain \@dewebsockify_args;
+      or always_explain \@dewebsockify_args;
     is $vmware->host, 'foo.bar', 'hostname set';
     is $vmware->vm_id, undef, 'no VM-ID set (as our URL did not include one)';
     is $vmware->username, 'root', 'username set';
@@ -130,20 +129,20 @@ subtest 'deducing VNC over WebSockets URL from vars' => sub {
 
 subtest 'turning WebSocket into normal socket via dewebsockify' => sub {
     # define simple WebSocket server for testing
-    {
-        package TestWebSocketApp;    # uncoverable statement
+    package TestWebSocketApp {    # uncoverable statement
         use Mojo::Base 'Mojolicious', -signatures;
         has received_data => '';
+
         sub startup ($self) {
             $self->routes->websocket('/test')->to('test#start_ws');
             $self->routes->any('*')->to('test#fallback');
         }
         sub received_everything ($self) { length $self->received_data >= length 'message sent from raw socket' }
     }
-    {
-        # uncoverable statement count:2
-        package TestWebSocketApp::Controller::Test;
+    # uncoverable statement count:2
+    package TestWebSocketApp::Controller::Test {
         use Mojo::Base 'Mojolicious::Controller', -signatures;
+
         sub start_ws ($self) {
             my $sent_everything;
             $self->send({binary => 'binary sent from WebSocket'}, sub {
@@ -159,6 +158,7 @@ subtest 'turning WebSocket into normal socket via dewebsockify' => sub {
                 });
             $self->on(finish => sub ($ws, $code, $reason) { $self->ua->ioloop->stop });
         }
+
         sub fallback ($self) {
             Test::Most::note 'start replying HTTP response';
             $self->render(text => 'fallback', status => 404);
@@ -240,7 +240,7 @@ subtest 'turning WebSocket into normal socket via dewebsockify' => sub {
         close $dewebsockify_pipe;    # might fail because dewebsockify has already exited but that's ok
     };
     subtest 'handle error when WebSocket server is not reachable' => sub {
-        my $dewebsockify_pid = open(my $dewebsockify_pipe, "$dewebsockify_cmd_start ws://127.0.0.1:0 2>&1 |") or die "Unable to start dewebsockify: $!";
+        my $dewebsockify_pid = open(my $dewebsockify_pipe, "$dewebsockify_cmd_start ws://127.0.0.:4 2>&1 |") or die "Unable to start dewebsockify: $!";
         $connect_to_dewebsockify_with_multiple_attempts->(close_immediately => 1, wait_pid => $dewebsockify_pid);
         $assert_log->($dewebsockify_pipe, qr/WebSocket connection error:/);
     };

@@ -7,8 +7,6 @@ use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
 use OpenQA::Test::TimeLimit '5';
 use Test::Output qw(stderr_like combined_from output_like combined_like);
-use Test::Exception;
-use Test::Fatal;
 use Test::Warnings qw(:report_warnings warning);
 use Test::MockModule;
 use Test::MockObject;
@@ -21,11 +19,11 @@ use OpenQA::Test::RunArgs;
 
 $bmwqemu::vars{CASEDIR} = File::Basename::dirname($0) . '/fake';
 
-like(exception { autotest::runalltests }, qr/ERROR: no tests loaded/, 'runalltests needs tests loaded first');
+throws_ok { autotest::runalltests } qr/ERROR: no tests loaded/, 'runalltests needs tests loaded first';
 like warning {
-    like(exception { autotest::loadtest 'does/not/match' }, qr/loadtest.*does not match required pattern/,
-        'loadtest catches incorrect test script paths')
-},
+    throws_ok { autotest::loadtest 'does/not/match' } qr/loadtest.*does not match required pattern/,
+    'loadtest catches incorrect test script paths'
+  },
   qr/loadtest needs a script below.*is not/,
   'loadtest outputs on stderr';
 
@@ -36,7 +34,25 @@ sub loadtest ($test, $msg = "loadtest($test)") {
 }
 
 my @sent;    # array of messages sent with the fake json_send
+my @reset_consoles;
+my @selected_consoles;
 sub fake_send ($target, $msg) { push @sent, $msg }
+
+sub fake_read ($fd, $cmd_token = undef) {
+    my $lcmd = $sent[-1];
+    my $cmd = $lcmd->{cmd};
+
+    if ($cmd eq 'backend_reset_console') {
+        push @reset_consoles, $lcmd;
+        return {};
+    }
+    elsif ($cmd eq 'backend_select_console') {
+        push @selected_consoles, $lcmd;
+        return {};
+    }
+
+    return {};
+}
 
 # find the (first) 'tests_done' message from the @sent array and
 # return the 'died' and 'completed' values
@@ -51,7 +67,7 @@ sub get_tests_done () {
 
 my $mock_jsonrpc = Test::MockModule->new('myjsonrpc');
 $mock_jsonrpc->redefine(send_json => \&fake_send);
-$mock_jsonrpc->redefine(read_json => sub { });
+$mock_jsonrpc->redefine(read_json => \&fake_read);
 my $mock_bmwqemu = Test::MockModule->new('bmwqemu');
 my $vm_stopped = 0;
 $mock_bmwqemu->noop('save_json_file');
@@ -65,7 +81,10 @@ $mock_autotest->noop('_terminate');
 
 my $died;
 my $completed;
-like warning { autotest::run_all }, qr/ERROR: no tests loaded/, 'run_all outputs status on stderr';
+like warning {
+    stderr_like { autotest::run_all } qr/Sending tests_done/, 'tests_done sent';
+}, qr/ERROR: no tests loaded/, 'run_all outputs status on stderr';
+
 ($died, $completed) = get_tests_done;
 is($died, 1, 'run_all with no tests should catch runalltests dying');
 is($completed, 0, 'run_all with no tests should not complete');
@@ -74,12 +93,16 @@ loadtest 'start';
 loadtest 'next';
 is(keys %autotest::tests, 2, 'two tests have been scheduled');
 loadtest 'start', 'rescheduling same step later';
-is(keys %autotest::tests, 3, 'three steps have been scheduled (one twice)') || diag explain %autotest::tests;
+is(keys %autotest::tests, 3, 'three steps have been scheduled (one twice)') || always_explain %autotest::tests;
 is($autotest::tests{'tests-start1'}->{name}, 'start#1', 'handle duplicate tests');
+is($autotest::tests{'tests-start1'}->{fullname}, 'tests-start#1', 'duplicate test has correct fullname');
 is($autotest::tests{'tests-start1'}->{$_}, $autotest::tests{'tests-start'}->{$_}, "duplicate tests point to the same $_")
-  for qw(script fullname category class);
+  for qw(script category class);
 
-like warning { autotest::run_all }, qr/isotovideo.*not initialized/, 'autotest methods need a valid isotovideo socket';
+like warning {
+    stderr_like { autotest::run_all } qr/Sending tests_done/, 'tests_done sent';
+}, qr/isotovideo.*not initialized/, 'autotest methods need a valid isotovideo socket';
+
 @sent = ();
 $autotest::isotovideo = 1;
 stderr_like { autotest::run_all } qr/finished/, 'run_all outputs status on stderr';
@@ -149,6 +172,7 @@ subtest 'test always_rollback flag' => sub {
     snapshot_subtest 'stopping overall test execution early due to fatal test failure' => sub {
         $mock_basetest->redefine(runtest => sub { die "test died\n" });
         $vm_stopped = 0;
+        $bmwqemu::vars{DUMP_MEMORY_ON_FAIL} = 1;
         stderr_like { autotest::run_all } qr/.*stopping overall test execution after a fatal test failure.*/, 'reason logged';
         ($died, $completed) = get_tests_done;
         is $died, 0, 'tests still not considered died if only a test module failed';
@@ -187,8 +211,7 @@ stderr_like { autotest::run_all } qr/Snapshots are not supported/, 'run_all outp
 is($died, 0, 'run_args test should not die if there is no run_args');
 is($completed, 0, 'run_args test should not complete if there is no run_args');
 
-eval { autotest::loadtest("tests/run_args.pm", name => 'alt_name', run_args => {foo => 'bar'}); };
-like($@, qr/The run_args must be a sub-class of OpenQA::Test::RunArgs/, 'error message mentions RunArgs');
+throws_ok { autotest::loadtest("tests/run_args.pm", name => 'alt_name', run_args => {foo => 'bar'}) } qr/The run_args must be a sub-class of OpenQA::Test::RunArgs/, 'error message mentions RunArgs';
 
 # now let's make the tests fail...but so far none is fatal. We also
 # have to mock query_isotovideo so we think snapshots are supported.
@@ -224,11 +247,12 @@ $mock_basetest->redefine(search_for_expected_serial_failures => sub ($self) {
         die "Got serial hard failure";
 });
 
+$bmwqemu::vars{MAKETESTSNAPSHOTS} = 1;
 stderr_like { autotest::run_all } qr/Snapshots are supported/, 'run_all outputs status on stderr';
 ($died, $completed) = get_tests_done;
 is($died, 0, 'fatal serial failure test should not die');
 is($completed, 0, 'fatal serial failure test should not complete');
-
+$bmwqemu::vars{MAKETESTSNAPSHOTS} = 0;
 # make the serial failure non-fatal
 $mock_basetest->unmock('search_for_expected_serial_failures');
 $mock_basetest->redefine(search_for_expected_serial_failures => sub ($self) {
@@ -345,8 +369,7 @@ subtest 'python run_args' => sub {
     my $targs = OpenQA::Test::RunArgs->new();
     $targs->{data} = 23;
 
-    eval { autotest::loadtest('tests/pythontest_with_runargs.py', run_args => $targs); };
-    like($@, qr/run_args is not supported in Python test modules/, 'error message mentions run_args and python');
+    throws_ok { autotest::loadtest('tests/pythontest_with_runargs.py', run_args => $targs) } qr/run_args is not supported in Python test modules/, 'error message mentions run_args and python';
 };
 
 subtest 'python with bad run method' => sub {
@@ -366,7 +389,7 @@ subtest 'python with bad run method' => sub {
     my $p1 = $autotest::tests{'tests-pythontest_with_bad_run_fn'};
 
     stderr_like {
-        throws_ok(sub { $p1->runtest }, qr{test pythontest_with_bad_run_fn died}, "expected failure on python side");
+        throws_ok { $p1->runtest } qr{test pythontest_with_bad_run_fn died}, "expected failure on python side";
     } qr{TypeError: run\(\) takes 0 positional arguments but 1 was given}, 'Expected output from pythontest_with_bad_runargs.py';
     is $bmwqemu::vars{PY_SUPPORT_FN_NOT_CALLED}, undef, 'set_var() was never called';
 };
@@ -386,6 +409,81 @@ subtest 'pausing on failure' => sub {
     is scalar @isotovideo_calls, 3, 'isotovideo called again after a command failed';
     autotest::pause_on_failure('another reason');
     is scalar @isotovideo_calls, 3, 'isotovideo not called after tests died because previous command failure was not ignored';
+};
+
+subtest rollback_activated_consoles => sub {
+    $mock_autotest->unmock('query_isotovideo');
+
+    $autotest::activated_consoles = ['activated_console'];
+    $autotest::last_milestone_console = 'last_milestone_console';
+    autotest::rollback_activated_consoles();
+    is(scalar(@$autotest::activated_consoles), 0, 'activated consoles cleared');
+    is_deeply(\@reset_consoles, [{cmd => 'backend_reset_console', testapi_console => 'activated_console'}], 'activated consoles reset');
+    is_deeply(\@selected_consoles, [{cmd => 'backend_select_console', testapi_console => 'last_milestone_console'}], 'last milestone console selected');
+};
+
+subtest find_script => sub {
+    my $override_path = 0;
+    $bmwqemu::vars{WHEELS_DIR} = '';    # overwrite WHEELS_DIR and set it empty
+    $bmwqemu::vars{ASSETDIR} = Cwd::getcwd . '/t/data/assets';
+    $bmwqemu::vars{CASEDIR} = File::Basename::dirname($0) . '/fake';
+    stderr_like {
+        $override_path = autotest::find_script('start.pm');
+    } qr/Found override test module for/, 'Using Override Path';
+    is $override_path, '../data/assets/other/start.pm', 'find script successful';
+};
+
+subtest make_snapshot => sub {
+    my $rsp = 0;
+    my $autotest_mock = Test::MockModule->new('autotest');
+    my %isotovideo_rsp = (snapshot_done => 1);
+    my @isotovideo_calls;
+    $autotest_mock->redefine(query_isotovideo => sub (@args) { push @isotovideo_calls, \@args; \%isotovideo_rsp });
+    stderr_like {
+        $rsp = autotest::make_snapshot('test-snapshot');
+    } qr/Creating a VM snapshot test-snapshot/, 'Snapshot Successful';
+    is_deeply $rsp, \%isotovideo_rsp, 'response from isotovideo returned';
+    $autotest_mock->unmock('query_isotovideo');
+};
+
+subtest loadtestdir => sub {
+    $bmwqemu::vars{CASEDIR} = 't/data/tests';
+    stderr_like {
+        autotest::loadtestdir('tests');
+    } qr/debug.*scheduling/, 'loadtestdir is scheduling successfully';
+    ok exists $autotest::tests{'tests-boot'}, 'boot.pm loaded';
+};
+
+subtest croak => sub {
+    my $autotest_mock = Test::MockModule->new('autotest');
+    my %isotovideo_rsp = (ignore_failure => 0);
+    my @isotovideo_calls;
+    $autotest_mock->redefine(query_isotovideo => sub (@args) { push @isotovideo_calls, \@args; \%isotovideo_rsp });
+    throws_ok { autotest::croak('ls', 'test error from croak') } qr/test error from croak/, 'Croak test error caught';
+    $autotest_mock->unmock('query_isotovideo');
+};
+
+subtest 'test skipping tests' => sub {
+    $bmwqemu::vars{SKIPTO} = 'pythontest.py';
+    stderr_like { autotest::runalltests } qr/skipping/, 'Skipping Test Run';
+};
+
+subtest 'start_process' => sub {
+    my $fh;
+    open $fh, '<', \"fake-file";
+    $autotest::isotovideo = $fh;
+    # Test the start_process subroutine
+    my ($process, $child) = autotest::start_process();
+
+    isa_ok $process, 'HASH', 'start_process returns a HASH reference';
+    isa_ok $child, 'GLOB', '$child is a GLOB reference';
+
+    ok $child->autoflush, 'autoflush was called on child handle';
+    ok $fh->autoflush, 'autoflush was called on isotovideo handle';
+
+    open $fh, '<', \"fake-file";
+    $autotest::isotovideo = $fh;
+    stderr_like { $process->{code}->(); } qr/Snapshots are not supported/, 'run_all outputs status on stderr';
 };
 
 done_testing();

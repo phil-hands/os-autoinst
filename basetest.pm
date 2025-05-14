@@ -6,6 +6,7 @@ package basetest;
 
 use Mojo::Base -strict, -signatures;
 use autodie ':all';
+use Feature::Compat::Try;
 
 use bmwqemu ();
 use ocr;
@@ -49,7 +50,6 @@ sub new ($class, $category = undef) {
     $self->{dents} = 0;
     $self->{post_fail_hook_running} = 0;
     $self->{timeoutcounter} = 0;
-    $self->{activated_consoles} = [];
     $self->{name} = $class;
     $self->{serial_failures} = [];
     $self->{autoinst_failures} = [];
@@ -225,19 +225,13 @@ sub record_screenfail ($self, %args) {
     my $status = $args{result} || 'fail';
     my $overall = $args{overall};    # whether and how to set global test result
     my $frame = $args{frame};
-
-    my $candidates;
-    for my $cand (@{$needles || []}) {
-        push @$candidates, $self->_serialize_match($cand);
-    }
-
     my $result = {
         screenshot => $self->next_resultname('png'),
         result => $status,
         frametime => _framenumber_to_timerange($frame),
     };
-
-    $result->{needles} = $candidates if $candidates;
+    my @candidates = map { $self->_serialize_match($_) } @{$needles || []};
+    $result->{needles} = \@candidates if @candidates;
     $result->{tags} = [@$tags] if $tags;    # make a copy
 
     my $fn = join('/', bmwqemu::result_dir(), $result->{screenshot});
@@ -281,7 +275,7 @@ sub done ($self) {
 }
 
 sub fail_if_running ($self) {
-    $self->{result} = 'fail' if $self->{result};
+    $self->{result} = 'fail' if $self->{result} && !$self->{_result_forced};
     autotest::set_current_test(undef);
 }
 
@@ -312,8 +306,8 @@ sub run_post_fail ($self, $msg) {
     my $post_fail_hook_start_time = time;
     unless ($bmwqemu::vars{_SKIP_POST_FAIL_HOOKS}) {
         $self->{post_fail_hook_running} = 1;
-        eval { $self->post_fail_hook; };
-        bmwqemu::diag("post_fail_hook failed: $@") if $@;
+        try { $self->post_fail_hook }
+        catch ($e) { bmwqemu::diag("post_fail_hook failed: $e") }    # uncoverable statement
         $self->{post_fail_hook_running} = 0;
 
         # There might be more messages on serial now.
@@ -343,7 +337,7 @@ sub runtest ($self) {
     my $name = $self->{name};
     # Set flags to the field value
     $self->{flags} = $self->test_flags();
-    eval {
+    try {
         $self->pre_run_hook();
         if (defined $self->{run_args}) {
             $self->run($self->{run_args});
@@ -352,11 +346,11 @@ sub runtest ($self) {
             $self->run();
         }
         $self->post_run_hook();
-    };
-    if ($error_message = $@) {
+    }
+    catch ($e) {
         # copy the exception early
         my $internal = Exception::Class->caught('OpenQA::Exception::InternalException');
-
+        $error_message = $e;
         $self->{result} = 'fail';
         # add a fail screenshot in case there is none
         if (!@{$self->{details}} || ($self->{details}->[-1]->{result} || '') ne 'fail') {
@@ -364,19 +358,19 @@ sub runtest ($self) {
         }
         # show a text result with the die message unless the die was internally generated
         if (!$internal) {
-            my $msg = "# Test died: $@";
+            my $msg = "# Test died: $e";
             bmwqemu::fctinfo($msg);
             $self->record_resultfile('Failed', $msg, result => 'fail');
             $died = 1;
         }
     }
 
-    eval { $self->search_for_expected_serial_failures(); };
-    # Process serial detection failure
-    if ($@) {
-        bmwqemu::diag($error_message = $@);
-        $self->record_resultfile('Failed', $@, result => 'fail');
+    try { $self->search_for_expected_serial_failures() }
+    catch ($e) {
+        bmwqemu::diag($e);
+        $self->record_resultfile('Failed', $e, result => 'fail');
         $died = 1;
+        $error_message = $e;
     }
 
     # pause the test execution if tests are supposed to pause on failures via developer mode, possibly ignore error
@@ -440,6 +434,7 @@ sub write_resultfile ($self, $filename, $output) {
 Record result file to be parsed when evaluating test results, for example
 within the openQA web interface.
 =cut
+
 sub record_resultfile ($self, $title, $output, %nargs) {
     my $filename = $self->next_resultname('txt', $nargs{resultname});
     my $detail = {
@@ -500,6 +495,7 @@ sub record_testresult ($self, $result = undef, %args) {
     elsif ($result eq 'softfail') {
         if (!$$current_result || $$current_result ne 'fail' || $args{force_status}) {
             $$current_result = 'softfail';
+            $self->{_result_forced} = 1 if $args{force_status};
         }
     }
     elsif ($result && $result eq 'ok') {
@@ -597,45 +593,6 @@ sub verify_sound_image ($self, $imgpath, $mustmatch, $check) {
     else {
         $self->record_screenfail(@needles_params, result => 'fail', overall => 'fail');
     }
-    return;
-}
-
-=head2 ocr_checklist
-
-Optical Character Recognition matching.
-
-Return a listref containing hashrefs like this:
-
-  {
-    screenshot=>2,      # nr of screenshot for the test to OCR
-    x=>104, y=>201,     # position
-    xs=>380, ys=>150,   # size
-    pattern=>"H ?ello", # regex to match the OCR result
-    result=>"OK"        # or "fail"
-  }
-
-=cut
-
-sub ocr_checklist () { [] }
-
-# this is called if the test failed and the framework loaded a VM
-# snapshot - all consoles activated in the test's run function loose their
-# state
-sub rollback_activated_consoles ($self) {
-    for my $console (@{$self->{activated_consoles}}) {
-        # the backend will only reset its state, and call activate
-        # the next time - the console itself might actually not be
-        # able to activate a 2nd time, but that's up to the console class
-        autotest::query_isotovideo('backend_reset_console', {testapi_console => $console});
-    }
-    $self->{activated_consoles} = [];
-
-    if (defined($autotest::last_milestone_console)) {
-        my $ret = autotest::query_isotovideo('backend_select_console',
-            {testapi_console => $autotest::last_milestone_console});
-        die $ret->{error} if $ret->{error};
-    }
-
     return;
 }
 

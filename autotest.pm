@@ -8,6 +8,7 @@ use Mojo::Base -strict, -signatures;
 
 use bmwqemu;
 use Exporter 'import';
+use Feature::Compat::Try;
 use File::Basename;
 use Socket;
 use IO::Handle;
@@ -28,6 +29,7 @@ our @testorder;    # for keeping them in order
 our $isotovideo;
 our $process;
 our $tests_running = 0;
+
 =head1 Introduction
 
 OS Autoinst decides which test modules to run based on a distribution specific
@@ -150,8 +152,8 @@ sub loadtest ($script, %args) {
     eval $code;
     if (my $err = $@) {
         if ($is_python) {
-            eval "use Inline Python => 'sys.stderr.flush()';";
-            bmwqemu::fctwarn("Unable to flush Python's stderr, error message from Python might be missing: $@") if $@;    # uncoverable statement
+            try { require Inline; import Inline Python => 'sys.stderr.flush()'; }
+            catch ($e) { bmwqemu::fctwarn("Unable to flush Python's stderr, error message from Python might be missing: $e") }    # uncoverable statement
         }
         my $msg = "error on $script: $err";
         bmwqemu::fctwarn($msg);
@@ -177,7 +179,9 @@ sub loadtest ($script, %args) {
 
     my $nr = '';
     while (exists $tests{$fullname . $nr}) {
-        $test->{name} = join "#", $name, ++$nr;
+        my $new_name = join "#", $name, ++$nr;
+        $test->{name} = $new_name;
+        $test->{fullname} = "$category-$new_name";
     }
     $test->{name} = $args{name} if $args{name};
 
@@ -195,6 +199,8 @@ sub loadtest ($script, %args) {
 our $current_test;
 our $selected_console;
 our $last_milestone;
+our $last_milestone_active_consoles = [];
+our $activated_consoles = [];
 our $last_milestone_console;
 
 sub parse_test_path ($script_path) {
@@ -206,9 +212,7 @@ sub parse_test_path ($script_path) {
     if ($category ne 'other') {
         # show full folder hierarchy as category for non-sideloaded tests
         my $pattern = qr,(tests/[^/]+/)?tests/([\w/]+)/([^/]+)\.p[my]$,;
-        if ($script_path =~ $pattern) {
-            $category = $2;
-        }
+        $category = $2 if $script_path =~ $pattern;
     }
     return ($name, $category);
 }
@@ -252,11 +256,11 @@ sub load_snapshot ($sname) {
     return unless ($command // '') eq 'vmware_fixup';
     my $ret = testapi::select_console('sut');    # uncoverable statement
     die $ret->{error} if $ret->{error};    # uncoverable statement
-    query_isotovideo('backend_stop_serial_grab');
-    query_isotovideo('backend_start_serial_grab');
+    query_isotovideo('backend_stop_serial_grab');    # uncoverable statement
+    query_isotovideo('backend_start_serial_grab');    # uncoverable statement
 }
 
-sub _terminate () {
+sub _terminate () {    # uncoverable statement
     close $isotovideo;    # uncoverable statement
     Devel::Cover::report() if Devel::Cover->can('report');    # uncoverable statement
     _exit(0);    # uncoverable statement
@@ -264,27 +268,31 @@ sub _terminate () {
 
 sub run_all () {
     my $died = 0;
-    my $completed = 0;
     $tests_running = 1;
-    eval { $completed = autotest::runalltests(); };
-    if ($@) {
-        warn $@;
+    my $completed = 0;
+    try { $completed = autotest::runalltests() }
+    catch ($e) {
+        warn $e;
         $died = 1;    # test execution died
     }
-    eval {
+    try {
         bmwqemu::save_vars(no_secret => 1);
-        myjsonrpc::send_json($isotovideo, {cmd => 'tests_done', died => $died, completed => $completed});
-    };
+        bmwqemu::diag("Sending tests_done");
+        my $token = myjsonrpc::send_json($isotovideo, {cmd => 'tests_done', died => $died, completed => $completed});
+        myjsonrpc::read_json($isotovideo, $token);    # wait for response from isotovideo before exiting
+    }
+    catch ($e) { warn "Error at the end of run_all: $e" }    # uncoverable statement
     _terminate;
 }
 
-sub handle_sigterm ($sig) {
-    if ($current_test) {
-        bmwqemu::diag("autotest received signal $sig, saving results of current test before exiting");
-        $current_test->result('canceled');
-        $current_test->save_test_result();
+sub handle_sigterm ($sig) {    # uncoverable statement
+    my $info = $current_test ? ', saving results of current test before exiting' : '';    # uncoverable statement
+    bmwqemu::diag("autotest received signal $sig$info");    # uncoverable statement
+    if ($current_test) {    # uncoverable statement
+        $current_test->result('canceled');    # uncoverable statement
+        $current_test->save_test_result();    # uncoverable statement
     }
-    _exit(1);
+    _exit(1);    # uncoverable statement
 }
 
 sub start_process () {
@@ -310,10 +318,9 @@ sub start_process () {
 
             $0 = "$0: autotest";
             my $line = <$isotovideo>;
-            if (!$line) {
-                _exit(0);
-            }
-            print "GOT $line\n";
+            _exit(0) unless $line;    # uncoverable statement
+            chomp($line);
+            bmwqemu::diag "GOT $line";
             # the backend process might have added some defaults for the backend
             bmwqemu::load_vars();
 
@@ -333,10 +340,7 @@ sub start_process () {
 
 sub query_isotovideo ($cmd, $args = undef) {
     # deep copy
-    my %json;
-    if ($args) {
-        %json = %$args;
-    }
+    my %json = %{$args || {}};
     $json{cmd} = $cmd;
 
     die "isotovideo is not initialized. Ensure that you only call test API functions from test modules, not schedule code\n" unless defined $isotovideo;
@@ -359,6 +363,7 @@ sub croak ($command, $error) {
 }
 
 my $failed_command;
+
 sub pause_on_failure ($reason, $command = undef) {
     # avoid handling a failing command again (via the die handler) after the test execution has been resumed
     if (!defined $command && $failed_command) {
@@ -409,20 +414,17 @@ sub runalltests () {
             make_snapshot($t->{fullname});
         }
 
-        eval { $t->runtest; };
-        my $error = $@;    # save $@, it might be overwritten
+        my $error;
+        try { $t->runtest }
+        catch ($e) { $error = $e }
         $t->save_test_result();
         my $next_test = $testorder[$testindex + 1];
 
         if ($error) {
             my $msg = $error;
-            if ($msg !~ /^test.*died/) {
-                # avoid duplicating the message
-                bmwqemu::diag $msg;
-            }
-            if ($bmwqemu::vars{DUMP_MEMORY_ON_FAIL}) {
-                query_isotovideo('backend_save_memory_dump', {filename => $fullname});
-            }
+            # avoid duplicating the message
+            bmwqemu::diag $msg if $msg !~ /^test.*died/;
+            query_isotovideo('backend_save_memory_dump', {filename => $fullname}) if $bmwqemu::vars{DUMP_MEMORY_ON_FAIL};
             if ($t->{fatal_failure} || $flags->{fatal} || (!exists $flags->{fatal} && !$snapshots_supported) || $bmwqemu::vars{TESTDEBUG}) {
                 my $reason = ($t->{fatal_failure} || $flags->{fatal})
                   ? 'after a fatal test failure'
@@ -436,14 +438,14 @@ sub runalltests () {
             elsif (defined $next_test && !$flags->{no_rollback} && $last_milestone) {
                 load_snapshot('lastgood');
                 $next_test->record_resultfile('Snapshot', "Loaded snapshot because '$name' failed", result => 'ok');
-                $last_milestone->rollback_activated_consoles();
+                rollback_activated_consoles();
             }
         }
         else {
             if (defined $next_test && !$flags->{no_rollback} && $last_milestone && $flags->{always_rollback}) {
                 load_snapshot('lastgood');
                 $next_test->record_resultfile('Snapshot', "Loaded snapshot after '$name' (always_rollback)", result => 'ok') if $next_test;
-                $last_milestone->rollback_activated_consoles();
+                rollback_activated_consoles();
             }
             my $makesnapshot = $bmwqemu::vars{TESTDEBUG};
             # Only make a snapshot if there is a next test and it's not a fatal milestone
@@ -453,6 +455,7 @@ sub runalltests () {
             }
             if ($snapshots_supported && $makesnapshot) {
                 make_snapshot('lastgood');
+                push @$last_milestone_active_consoles, @$activated_consoles;
                 $last_milestone = $t;
                 $last_milestone_console = $selected_console;
             }
@@ -466,9 +469,24 @@ sub loadtestdir ($dir) {
     $dir =~ s/^\Q$bmwqemu::vars{CASEDIR}\E\/?//;    # legacy where absolute path is specified
     $dir = join('/', $bmwqemu::vars{CASEDIR}, $dir);    # always load from casedir
     die "'$dir' does not exist!\n" unless -d $dir;
-    foreach my $script (glob "$dir/*.pm") {
-        loadtest($script);
+    loadtest($_) for map { s{^\Q$bmwqemu::vars{CASEDIR}/}{}r } (glob "$dir/*.pm");
+}
+
+# This is called if the framework loaded a VM snapshot. All consoles
+# activated in the test run lose their state but we should not reset
+# consoles which where already activated in the last milestone.
+sub rollback_activated_consoles () {
+    for my $console (@$activated_consoles) {
+        next if grep { /^$console$/ } @$last_milestone_active_consoles;
+        autotest::query_isotovideo('backend_reset_console', {testapi_console => $console});
     }
+    $activated_consoles = [];
+    if (defined($last_milestone_console)) {
+        my $ret = autotest::query_isotovideo('backend_select_console',
+            {testapi_console => $last_milestone_console});
+        die $ret->{error} if $ret->{error};
+    }
+    return;
 }
 
 1;

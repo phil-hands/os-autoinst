@@ -20,6 +20,7 @@ requires 'Exception::Class';
 requires 'Exporter';
 requires 'ExtUtils::testlib';
 requires 'Fcntl';
+requires 'Feature::Compat::Try';
 requires 'File::Basename';
 requires 'File::Find';
 requires 'File::Map';
@@ -60,7 +61,6 @@ requires 'Thread::Queue';
 requires 'Time::HiRes';
 requires 'Time::Moment';
 requires 'Time::Seconds';
-requires 'Try::Tiny';
 requires 'XML::LibXML';
 requires 'XML::SemanticDiff';
 requires 'YAML::PP';
@@ -84,7 +84,6 @@ on 'test' => sub {
     requires 'Perl::Critic::Policy';
     requires 'Perl::Critic::Utils';
     requires 'Pod::Coverage';
-    requires 'Test::Fatal';
     requires 'Test::Mock::Time';
     requires 'Test::MockModule';
     requires 'Test::MockObject';
@@ -102,7 +101,7 @@ on 'develop' => sub {
     requires 'Code::TidyAll';
     requires 'Devel::Cover';
     requires 'Module::CPANfile';
-    requires 'Perl::Tidy', '== 20240511.0.0';
+    requires 'Perl::Tidy', '== 20250311.0.0';
     requires 'Template::Toolkit';
 
 };

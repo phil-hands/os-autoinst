@@ -43,7 +43,6 @@ sub add_console ($self, $testapi_console, $backend_console, $backend_args = unde
         'local-Xvnc' => 'localXvnc',
         'ssh-iucvconn' => 'sshIucvconn',
         'virtio-terminal' => 'virtio_terminal',
-        'amt-sol' => 'amtSol',
         'ipmi-sol' => 'ipmiSol',
         'ipmi-xterm' => 'sshXtermIPMI',
         'video-stream' => 'video_stream',
@@ -74,8 +73,8 @@ sub ensure_installed ($self, @pkglist) {
     else {
         die "TODO: implement 'ensure_installed' for your distri " . testapi::get_var('DISTRI', '');
     }
-    if ($testapi::password) { testapi::type_password; testapi::send_key("ret", 1); }
-    wait_still_screen(7, 90);    # wait for install
+    if ($testapi::password) { testapi::type_password; testapi::send_key("ret"); }
+    testapi::wait_still_screen(7, 90);    # wait for install
 }
 
 sub become_root ($self) {
@@ -227,6 +226,7 @@ You may be able to avoid overriding this function by setting
 $serial_term_prompt.
 
 =cut
+
 sub script_output ($self, $script, @args) {
     my %args = testapi::compat_args(
         {
@@ -275,6 +275,7 @@ sub script_output ($self, $script, @args) {
         close $fh;
         testapi::assert_script_run("curl -f -v " . testapi::autoinst_url("/current_script") . " > $script_path");
         testapi::script_run "clear";
+        unlink 'current_script';
     }
 
     # Surround the actual script output with special markers so that we can
@@ -327,6 +328,7 @@ Example:
     );
 
 =cut
+
 sub set_expected_serial_failures ($self, $failures) {
     $self->{serial_failures} = $failures;
 }
@@ -347,6 +349,7 @@ Example:
     );
 
 =cut
+
 sub set_expected_autoinst_failures ($self, $failures) {
     $self->{autoinst_failures} = $failures;
 }

@@ -79,6 +79,7 @@ RUN zypper in -y -C \
        'perl(Exporter)' \
        'perl(ExtUtils::testlib)' \
        'perl(Fcntl)' \
+       'perl(Feature::Compat::Try)' \
        'perl(File::Basename)' \
        'perl(File::Find)' \
        'perl(File::Map)' \
@@ -127,7 +128,6 @@ RUN zypper in -y -C \
        'perl(Socket::MsgHdr)' \
        'perl(Template::Toolkit)' \
        'perl(Term::ANSIColor)' \
-       'perl(Test::Fatal)' \
        'perl(Test::Mock::Time)' \
        'perl(Test::MockModule)' \
        'perl(Test::MockObject)' \
@@ -142,7 +142,6 @@ RUN zypper in -y -C \
        'perl(Time::HiRes)' \
        'perl(Time::Moment)' \
        'perl(Time::Seconds)' \
-       'perl(Try::Tiny)' \
        'perl(XML::LibXML)' \
        'perl(XML::SemanticDiff)' \
        'perl(YAML::PP)' \

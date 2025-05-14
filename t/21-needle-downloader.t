@@ -97,13 +97,13 @@ subtest 'add relevant downloads' => sub {
     qr/.*skipping downloading new needle: $needles_dir\/foo\.png seems already up-to-date.*/,
       'skipped downloads logged';
     is_deeply($downloader->files_to_download, \@expected_downloads, 'downloads added')
-      or diag explain $downloader->files_to_download;
+      or always_explain $downloader->files_to_download;
 
     subtest 'limit applied' => sub {
         $downloader->download_limit(3);
         $downloader->add_relevant_downloads(\@new_needles);
         is_deeply($downloader->files_to_download, \@expected_downloads, 'no more downloads added')
-          or diag explain $downloader->files_to_download;
+          or always_explain $downloader->files_to_download;
     };
 };
 
@@ -147,6 +147,42 @@ subtest '_download_file' => sub {
         $downloader->_download_file({url => 'http://3/', target => '/doesnotexist/baz'});
     };
     like $stderr, qr{internal error occurred when downloading.*oops}, 'internal error was logged';
+};
+
+subtest 'sync assets hook used at the right time' => sub {
+    $downloader = OpenQA::Isotovideo::NeedleDownloader->new;
+    $bmwqemu::vars{SYNC_ASSETS_HOOK} = "touch -t 201801010000 '$needles_dir/foo.png' '$needles_dir/foo.json'; exit 32";
+    my @new_needles = (
+        {
+            id => 1,
+            name => 'foo',
+            directory => 'fixtures',
+            tags => [qw(some tag)],
+            json_path => '/needles/1/json',
+            image_path => '/needles/1/image',
+            t_created => '2018-01-01T00:00:00Z',
+            t_updated => '2018-01-01T00:00:00Z',
+        },
+        {
+            id => 2,
+            name => 'bar',
+            directory => 'fixtures',
+            tags => [qw(yet another tag)],
+            json_path => '/needles/2/json',
+            image_path => '/needles/2/image',
+            t_created => '2018-01-01T00:00:00Z',
+            t_updated => '2018-01-01T00:00:00Z',
+        },
+    );
+
+    # define expected downloads: nothing as download is skipped
+    my @expected_downloads = ();
+
+    stderr_like {
+        $downloader->download_missing_needles(\@new_needles)
+    } qr /Running SYNC_ASSETS_HOOK/, 'sync asset hook executed';
+    is_deeply($downloader->files_to_download, \@expected_downloads, 'download skipped')
+      or always_explain $downloader->files_to_download;
 };
 
 remove_tree($needles_dir);

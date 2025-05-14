@@ -52,7 +52,7 @@ devel_requires:
   perl(Devel::Cover):
   perl(Module::CPANfile):
   perl(Template::Toolkit):
-  perl(Perl::Tidy): == 20240511.0.0
+  perl(Perl::Tidy): == 20250311.0.0
   ShellCheck:
   shfmt:
 
@@ -94,7 +94,6 @@ test_base_requires:
   perl(Devel::Cover):
   perl(FindBin):
   perl(Pod::Coverage):
-  perl(Test::Fatal):
   perl(Test::MockModule):
   perl(Test::MockObject):
   perl(Test::MockRandom):
@@ -128,6 +127,7 @@ test_requires:
   '%yamllint_requires':
   '%ocr_requires':
   '%test_non_s390_requires':
+  '%python_support_requires':
   python3-Pillow-tk:
   ffmpeg:
 
@@ -149,6 +149,7 @@ main_requires:
   perl(Exporter):
   perl(ExtUtils::testlib):
   perl(Fcntl):
+  perl(Feature::Compat::Try):
   perl(File::Basename):
   perl(File::chdir):
   perl(File::Find):
@@ -190,7 +191,6 @@ main_requires:
   perl(Time::HiRes):
   perl(Time::Moment):
   perl(Time::Seconds):
-  perl(Try::Tiny):
   perl(XML::LibXML):
   perl(XML::SemanticDiff):
   perl(YAML::PP):

@@ -5,6 +5,7 @@ package OpenQA::Isotovideo::Utils;
 use Fcntl qw(:flock);
 use IPC::Run;
 use Mojo::Base -base, -signatures;
+use Feature::Compat::Try;
 use Mojo::URL;
 use Mojo::File qw(path);
 use Mojo::Util qw(scope_guard);
@@ -18,7 +19,6 @@ use YAML::PP;
 use Exporter 'import';
 use bmwqemu;
 use autotest;
-use Try::Tiny;
 
 our @EXPORT_OK = qw(git_rev_parse checkout_git_repo_and_branch
   limit_git_cache_dir
@@ -109,8 +109,9 @@ sub limit_git_cache_dir ($root_cache_dir, $current_cache_dir, $current_relative_
     my $cache_dir_size = _determine_size($current_cache_dir, $handle_output);
     my $index_file = path($root_cache_dir, 'index.json');
     my $index_lock = _lock_cache_directory($index_file);
-    my $index = eval { _open_cache_index($root_cache_dir, $index_file) };
-    die "Unable to open index for Git caching under '$index_file': $@" if $@;
+    my $index;
+    try { $index = _open_cache_index($root_cache_dir, $index_file) }
+    catch ($e) { die "Unable to open index for Git caching under '$index_file': $e" }    # uncoverable statement
     $index->{$current_relative_cache_dir} = {size => $cache_dir_size, last_use => time};
     my $index_guard = scope_guard sub { $index_file->spew(encode_json($index)) };
     return undef unless looks_like_number(my $limit = $bmwqemu::vars{GIT_CACHE_DIR_LIMIT});
@@ -172,7 +173,7 @@ sub clone_git ($local_path, $clone_url, $clone_depth, $branch, $dir, $dir_variab
     my $depth_args = $cache_dir ? '' : "--depth='$clone_depth'";    # cannot use `--depth` with $cache_dir
     if (!$cache_dir) {    # cannot use `--branch` with $cache_dir so just move to fallback directly
         my @out = qx{$clone_cmd $depth_args $branch_args $source_url 2>&1};
-        return $handle_output->($?, @out) unless ($branch && grep /warning: Could not find remote branch/, @out);
+        return $handle_output->($?, @out) unless ($branch && grep /fatal: Remote branch .* not found in upstream origin/, @out);
     }
 
     # if cloning with `--branch=…` does not work, just clone the default branch instead and fetch and checkout the missing
@@ -216,6 +217,7 @@ If C<repo> is specified it is used as the actual URL of the repo.
 Cloning may fail up to C<retry_count> times with a delay of C<retry_interval> seconds.
 
 =cut
+
 sub checkout_git_repo_and_branch ($dir_variable, %args) {
     my $dir = $bmwqemu::vars{$dir_variable} // $args{repo};
     return undef unless defined $dir;
@@ -238,8 +240,8 @@ sub checkout_git_repo_and_branch ($dir_variable, %args) {
     my $error;
     do {
         my $status;
-        eval { $status = clone_git($local_path, $clone_url, $clone_depth, $branch, $dir, $dir_variable, $args{direct_fetch} // 1) };
-        $error = $@;
+        try { $status = clone_git($local_path, $clone_url, $clone_depth, $branch, $dir, $dir_variable, $args{direct_fetch} // 1) }
+        catch ($e) { $error = $e }
         return $local_abs if $status;
         bmwqemu::diag "Clone failed, retries left: $tries of $retry_count";
         path($local_path)->remove_tree;
@@ -258,6 +260,7 @@ optional git refspec to checkout.
 If no wheels are configured the function returns early.
 
 =cut
+
 sub checkout_wheels ($case_dir, $wheels_dir = undef) {
     my $specfile = path($case_dir, 'wheels.yaml');
     return 1 unless -e $specfile;
@@ -298,6 +301,7 @@ Example:
     checkout_git_refspec('/path/to/casedir', 'TEST_GIT_REFSPEC');
 
 =cut
+
 sub checkout_git_refspec ($dir, $refspec_variable) {
     return undef unless defined $dir;
     if (my $refspec = $bmwqemu::vars{$refspec_variable}) {
@@ -356,10 +360,9 @@ sub handle_generated_assets ($command_handler, $clean_shutdown) {
         push @toextract, _store_asset($i, $name, 'assets_public');
     }
     for my $asset (@toextract) {
-        local $@;
-        eval { $bmwqemu::backend->extract_assets($asset); };
-        if ($@) {
-            bmwqemu::serialize_state(component => 'backend', msg => "unable to extract assets: $@", error => 1);
+        try { $bmwqemu::backend->extract_assets($asset) }
+        catch ($e) {
+            bmwqemu::serialize_state(component => 'backend', msg => "unable to extract assets: $e", error => 1);
             $return_code = 1;
         }
     }
@@ -382,7 +385,7 @@ sub load_test_schedule (@) {
         unshift @INC, '.' unless path($bmwqemu::vars{CASEDIR})->is_abs;
         bmwqemu::fctinfo 'Enforced test schedule by \'SCHEDULE\' variable in action';
         $bmwqemu::vars{INCLUDE_MODULES} = undef;
-        autotest::loadtest($_ =~ qr/\./ ? $_ : $_ . '.pm') foreach split(/[, ]+/, $bmwqemu::vars{SCHEDULE});
+        autotest::loadtest($_ =~ qr/\./ ? $_ : $_ . '.pm') foreach split(/[, \n]+/, $bmwqemu::vars{SCHEDULE});
         $bmwqemu::vars{INCLUDE_MODULES} = 'none';
     }
     my $productdir = $bmwqemu::vars{PRODUCTDIR};
@@ -409,12 +412,10 @@ sub load_test_schedule (@) {
             die "'SCHEDULE' not set and $main_path not found, need one of both";
         }
     }
-    catch {
-        # record that the exception is caused by the tests themselves before letting it pass
-        my $error_message = $_;
+    catch ($e) {
         bmwqemu::serialize_state(component => 'tests', msg => 'unable to load main.pm, check the log for the cause (e.g. syntax error)');
-        die "$error_message\n";
-    };
+        die "$e\n";
+    }
     @INC = @oldINC;
 
     if ($bmwqemu::vars{_EXIT_AFTER_SCHEDULE}) {

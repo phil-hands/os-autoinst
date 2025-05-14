@@ -7,11 +7,13 @@ package testapi;
 use Carp;
 use Exporter;
 use Mojo::Base 'Exporter', -signatures;
+use Feature::Compat::Try;
 use File::Basename qw(basename dirname);
 use File::Path 'make_path';
 use Time::HiRes qw(sleep gettimeofday tv_interval);
 use autotest 'query_isotovideo';
 use Mojo::DOM;
+use Mojo::File 'path';
 use Net::Domain qw(hostfqdn);
 require IPC::System::Simple;
 use autodie ':all';
@@ -27,7 +29,7 @@ use Time::Seconds;
 require bmwqemu;
 use constant OPENQA_LIBPATH => '/usr/share/openqa/lib';
 
-our @EXPORT = qw($realname $username $password $serialdev %cmd %vars
+our @EXPORT = qw($realname $username $password $serialdev %cmd
 
   get_var get_required_var check_var set_var get_var_array check_var_array autoinst_url
 
@@ -179,11 +181,11 @@ sub save_screenshot () { $autotest::current_test->take_screenshot unless is_seri
 
 =for stopwords softfail
 
-  record_soft_failure([$reason]);
+  record_soft_failure($reason);
 
 Record a soft failure on the current test modules result. The result will
 still be counted as a success. Use this to mark where workarounds are applied.
-Takes an optional C<$reason> string which is recorded in the log file. See
+Takes a C<$reason> string which is recorded in the log file. See
 C<force_soft_failure> to forcefully override a failed test module status from
 a C<post_fail_hook> or C<record_info> when the status should not be
 influenced.
@@ -230,7 +232,7 @@ sub record_info ($title, $output = undef, %nargs) {
 
 =for stopwords softfail
 
-  force_soft_failure([$reason]);
+  force_soft_failure($reason);
 
 Similar to C<record_soft_failure> but can be used to override the test module
 status to softfail from a C<post_fail_hook> if the module would be set to fail
@@ -484,8 +486,9 @@ instead. Supported values for C<$button> are C<'left'> and C<'right'>, C<'left'>
 is the default. If C<$mousehide> is true then always move mouse to the 'hidden'
 position after clicking to prevent to disturb the area where the user wants to
 assert/click in the second step, otherwise move the mouse back to its previous
-position. If C<$point_id> is specified, the clickpoint used will be the one
-with a matching ID.
+position. If C<$mousehide> is -1 then keep mouse in the place where it clicked.
+If C<$point_id> is specified, the clickpoint used will be the one with a
+matching ID.
 
 =cut
 
@@ -527,8 +530,10 @@ sub click_lastmatch (%args) {
     if ($old_mouse_coords->{x} > -1 && $old_mouse_coords->{y} > -1 && !$args{mousehide}) {
         return mouse_set($old_mouse_coords->{x}, $old_mouse_coords->{y});
     }
-    else {
+    elsif ($args{mousehide} != -1) {
         return mouse_hide();
+    } else {
+        return 1;
     }
 }
 
@@ -1111,10 +1116,7 @@ sub save_tmp_file ($relpath, $content) {
     my $path = hashed_string($relpath);
 
     bmwqemu::log_call(path => $relpath);
-    open my $fh, ">", $path;
-    print $fh $content;
-    close $fh;
-
+    path($path)->spew($content);
     return $path;
 }
 
@@ -1139,10 +1141,7 @@ sub get_test_data ($path) {
         bmwqemu::diag("File doesn't exist: $path");
         return;
     }
-    open my $fh, "<", $path;
-    my $content = do { local $/; <$fh> };
-    close $fh;
-    return $content;
+    return path($path)->slurp;
 }
 
 =head2 validate_script_output
@@ -1678,10 +1677,7 @@ sub select_console ($testapi_console, @args) {
 
     $autotest::selected_console = $testapi_console;
     if ($ret->{activated}) {
-        # we need to store the activated consoles for rollback
-        if ($autotest::last_milestone) {
-            push(@{$autotest::last_milestone->{activated_consoles}}, $testapi_console);
-        }
+        push(@$autotest::activated_consoles, $testapi_console);
         $testapi::distri->activate_console($testapi_console, @args);
     }
     $testapi::distri->console_selected($testapi_console, @args);
@@ -1728,6 +1724,7 @@ if you did something to the system that affects the console (e.g. trigger reboot
 =cut
 
 sub reset_consoles () {
+    $autotest::activated_consoles = [];
     query_isotovideo('backend_reset_consoles');
     return;
 }
@@ -2007,27 +2004,22 @@ file is then parsed as the format supplied, that can be understood by OpenQA::Pa
 sub parse_extra_log ($format, $file) {
     $file = upload_logs($file);
     my @tests;
+    # We need to touch @INC as specific supported format are split
+    # in different classes and dynamically loaded by OpenQA::Parser
+    local @INC = ($ENV{OPENQA_LIBPATH} // OPENQA_LIBPATH, @INC);
+    try {
+        require OpenQA::Parser;
+        OpenQA::Parser->import('parser');
+        my $parser = parser($format => "ulogs/$file");
+        $parser->write_output(bmwqemu::result_dir());
+        $parser->write_test_result(bmwqemu::result_dir());
 
-    {
-        local $@;
-        # We need to touch @INC as specific supported format are split
-        # in different classes and dynamically loaded by OpenQA::Parser
-        local @INC = ($ENV{OPENQA_LIBPATH} // OPENQA_LIBPATH, @INC);
-        eval {
-            require OpenQA::Parser;
-            OpenQA::Parser->import('parser');
-            my $parser = parser($format => "ulogs/$file");
-            $parser->write_output(bmwqemu::result_dir());
-            $parser->write_test_result(bmwqemu::result_dir());
-
-            $parser->tests->each(
-                sub {
-                    push(@tests, $_->to_openqa);
-                });
-        };
-        croak $@ if $@;
+        $parser->tests->each(
+            sub {
+                push(@tests, $_->to_openqa);
+            });
     }
-
+    catch ($e) { croak $e }    # uncoverable statement
     return $autotest::current_test->register_extra_test_results(\@tests);
 }
 
@@ -2066,9 +2058,9 @@ sub host_ip ($args = {}) { (check_var('BACKEND', 'qemu') && ($args->{inside_sut}
 
   autoinst_url([$path, $query, $args]);
 
-returns the base URL to contact the local C<os-autoinst> service
+Returns the base URL to contact the local C<os-autoinst> service.
 
-Optional C<$path> argument is appended after base url.
+Optional C<$path> argument is appended after base URL.
 
 Optional HASHREF C<$query> is converted to URL query and appended
 after path.
@@ -2076,9 +2068,14 @@ after path.
 Optional named parameter C<inside_sut> in C<$args> will force using actual worker IP/hostname
 even on KVM guests if set to 0.
 
-Returns constructor URL. Can be used inline:
+Returns a URL that can be used like this:
 
   script_run("curl " . autoinst_url . "/data");
+
+This function can be used to download ISO, HDD and other assets from the
+isotovideo working directory into the SUT. Note that the openQA worker does *not*
+synchronize repository assets there so those assets cannot be downloaded via the
+autoinst URL when the openQA worker is used.
 
 =cut
 

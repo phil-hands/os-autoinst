@@ -5,6 +5,7 @@
 package backend::qemu;
 use Mojo::Base 'backend::virt', -signatures;
 use autodie ':all';
+use Feature::Compat::Try;
 use File::Basename 'dirname';
 use File::Path 'mkpath';
 use File::Which;
@@ -40,6 +41,7 @@ sub new ($class) {
     $self->{pidfilename} = 'qemu.pid';
     $self->{proc} = OpenQA::Qemu::Proc->new();
     $self->{proc}->_process->pidfile($self->{pidfilename});
+    $self->{expected_shutdown} = 0;
     return $self;
 }
 
@@ -73,6 +75,11 @@ sub power ($self, $args) {
         reset => 'system_reset',
         off => 'quit',
     );
+    if ($args->{action} eq 'off') {
+        $self->{expected_shutdown} = 1;
+        $self->disable_consoles();
+    }
+    bmwqemu::diag("POWER: action: $args->{action}, expected_shutdown: $self->{expected_shutdown}");
     $self->handle_qmp_command({execute => $action_to_cmd{$args->{action}}});
 }
 
@@ -119,20 +126,19 @@ sub _dbus_do_call ($self, $fn, @args) {
 
 sub _dbus_call ($self, $fn, @args) {
     my ($rt, $message);
-    eval {
+    try {
         # do not die on unconfigured service
         local $SIG{__DIE__};
         ($rt, $message) = $self->_dbus_do_call($fn, @args);
         chomp $message;
         die $message unless $rt == 0;
-    };
-    my $error = $@;
-    if ($error) {
-        my $msg = "Open vSwitch command '$fn' with arguments '@args' failed: $error";
+    }
+    catch ($e) {
+        my $msg = "Open vSwitch command '$fn' with arguments '@args' failed: $e";
         die "$msg\n" unless $bmwqemu::vars{QEMU_NON_FATAL_DBUS_CALL};
         bmwqemu::diag $msg;
     }
-    return ($rt, $message, ($error) x !!($error));
+    return ($rt, $message);
 }
 
 sub do_stop_vm ($self, @) {
@@ -240,27 +246,49 @@ sub _migrate_to_file ($self, %args) {
     my $fdname = 'dumpfd';
     my $compress_level = $args{compress_level} || 0;
     my $compress_threads = $args{compress_threads} // 2;
+    my $multifd_channels = $args{multifd_channels} // 2;
     my $filename = $args{filename};
     my $max_bandwidth = $args{max_bandwidth} // LONG_MAX;
+    # poo#167218: From qemu 9.1, the "compress" migration capability has been removed,
+    # but multifd migration is able to do compression and can be used instead.
+    my $migration_use_multifd = $args{migration_use_multifd} // (version->declare($self->{qemu_version}) ge version->declare(9.1));
+
+    $self->set_migrate_capability('events', 1);
 
     # Internally compressed dumps can't be opened by crash. They need to be
     # fed back into QEMU as an incoming migration.
-    $self->set_migrate_capability('compress', 1) if $compress_level > 0;
-    $self->set_migrate_capability('events', 1);
-
-    $self->handle_qmp_command(
-        {
-            execute => 'migrate-set-parameters',
-            arguments => {
-                # This is ignored if the compress capability is not set
-                'compress-level' => $compress_level + 0,
-                'compress-threads' => $compress_threads + 0,
-                # Ensure slow dump times are not due to a transfer rate cap
-                'max-bandwidth' => $max_bandwidth + 0,
-            }
-        },
-        fatal => 1
-    );
+    if ($migration_use_multifd) {
+        $self->set_migrate_capability('multifd', 1);
+        $self->set_migrate_capability('mapped-ram', 1);
+        $self->handle_qmp_command(
+            {
+                execute => 'migrate-set-parameters',
+                arguments => {
+                    'multifd-channels' => $multifd_channels + 0,
+                    'direct-io' => Mojo::JSON->true,
+                    # Ensure slow dump times are not due to a transfer rate cap
+                    'max-bandwidth' => $max_bandwidth + 0,
+                }
+            },
+            fatal => 1
+        );
+    }
+    else {
+        $self->set_migrate_capability('compress', 1) if $compress_level > 0;
+        $self->handle_qmp_command(
+            {
+                execute => 'migrate-set-parameters',
+                arguments => {
+                    # This is ignored if the compress capability is not set
+                    'compress-level' => $compress_level + 0,
+                    'compress-threads' => $compress_threads + 0,
+                    # Ensure slow dump times are not due to a transfer rate cap
+                    'max-bandwidth' => $max_bandwidth + 0,
+                }
+            },
+            fatal => 1
+        );
+    }
 
     $self->open_file_and_send_fd_to_qemu($filename, $fdname);
 
@@ -268,10 +296,11 @@ sub _migrate_to_file ($self, %args) {
     # mark. However it is easier for QEMU if the VM is already frozen.
     $self->freeze_vm();
     # migrate consumes the file descriptor, so we do not need to call closefd
+    my $migration_strategy = $migration_use_multifd ? "file" : "fd";
     $self->handle_qmp_command(
         {
             execute => 'migrate',
-            arguments => {uri => "fd:$fdname"}
+            arguments => {uri => "$migration_strategy:$fdname"}
         },
         fatal => 1
     );
@@ -292,6 +321,8 @@ sub save_memory_dump ($self, $args) {
     my $compress_method = $vars->{QEMU_DUMP_COMPRESS_METHOD} || 'xz';
     my $compress_level = $vars->{QEMU_COMPRESS_LEVEL} || 6;
     my $compress_threads = $vars->{QEMU_COMPRESS_THREADS} || $vars->{QEMUCPUS} || 2;
+    my $migration_use_multifd = (version->declare($self->{qemu_version}) ge version->declare(9.1));
+    my $multifd_channels = $vars->{QEMU_MULTIFD_CHANNELS} || 2;
     my $filename = $args->{filename} . '-vm-memory-dump';
 
     my $rsp = $self->handle_qmp_command({execute => 'query-status'}, fatal => 1);
@@ -301,6 +332,8 @@ sub save_memory_dump ($self, $args) {
     mkpath('ulogs');
     $self->_migrate_to_file(compress_level => $compress_method eq 'internal' ? $compress_level : 0,
         compress_threads => $compress_threads,
+        multifd_channels => $multifd_channels,
+        migration_use_multifd => $migration_use_multifd,
         filename => "ulogs/$filename",
         max_bandwidth => $vars->{QEMU_MAX_BANDWIDTH});
 
@@ -366,6 +399,7 @@ sub save_storage ($self, $args) {
             # no need to save CDs
             return if ($node =~ qr/cd[0-9]-overlay/);
             my $my_node = "$node-$fname";
+            return unless defined $vars->{NAME};
             my $bck_file = "assets_public/$my_node-$vars->{NAME}.qcow2";
             # create disk
             runcmd('qemu-img', 'create', '-f', 'qcow2', "$bck_file", $size);
@@ -442,6 +476,8 @@ sub save_snapshot ($self, $args) {
         filename => path(VM_SNAPSHOTS_DIR, $snapshot->name),
         compress_level => $vars->{QEMU_COMPRESS_LEVEL} || 6,
         compress_threads => $vars->{QEMU_COMPRESS_THREADS} // $vars->{QEMUCPUS},
+        multifd_channels => $vars->{QEMU_MULTIFD_CHANNELS} || 2,
+        migration_use_multifd => (version->declare($self->{qemu_version}) ge version->declare(9.1)),
         max_bandwidth => $vars->{QEMU_MAX_BANDWIDTH});
     diag('Snapshot complete');
 
@@ -454,6 +490,10 @@ sub save_snapshot ($self, $args) {
 
 sub load_snapshot ($self, $args) {
     my $vmname = $args->{name};
+    # poo#167218: From qemu 9.1, the "compress" migration capability has been removed,
+    # but multifd migration is able to do compression and can be used instead.
+    my $migration_use_multifd = (version->declare($self->{qemu_version}) ge version->declare(9.1));
+    my $fdname = 'dumpfd';
 
     my $rsp = $self->handle_qmp_command({execute => 'query-status'}, fatal => 1);
     bmwqemu::diag("Loading snapshot (Current VM state is $rsp->{return}->{status})");
@@ -478,18 +518,22 @@ sub load_snapshot ($self, $args) {
     $self->{select_read}->add($qemu_pipe, 'qemu::load_snapshot::qemu_pipe');
     $self->{select_write}->add($qemu_pipe, 'qemu::load_snapshot::qemu_pipe');
 
-    # Ideally we want to send a file descriptor to QEMU, but it doesn't seem
-    # to work for incoming migrations, so we are forced to use exec:cat instead.
-    #
-    # my $fdname = 'incoming';
-    # $self->open_file_and_send_fd_to_qemu(VM_SNAPSHOTS_DIR . '/' . $snapshot->name,
-    #                                     $fdname);
-    $self->set_migrate_capability('compress', 1);
     $self->set_migrate_capability('events', 1);
-    $rsp = $self->handle_qmp_command({execute => 'migrate-incoming',
-            arguments => {uri => 'exec:cat ' . VM_SNAPSHOTS_DIR . '/' . $snapshot->name}},
-        #arguments => { uri => "fd:$fdname" }},
-        fatal => 1);
+
+    if ($migration_use_multifd) {
+        $self->set_migrate_capability('multifd', 1);
+        $self->set_migrate_capability('mapped-ram', 1) if (version->declare($self->{qemu_version}) ge version->declare(9.0));
+        $self->open_file_and_send_fd_to_qemu(VM_SNAPSHOTS_DIR . '/' . $snapshot->name,
+            $fdname);
+        $rsp = $self->handle_qmp_command({execute => 'migrate-incoming',
+                arguments => {uri => "file:$fdname"}},
+            fatal => 1);
+    } else {
+        $self->set_migrate_capability('compress', 1);
+        $rsp = $self->handle_qmp_command({execute => 'migrate-incoming',
+                arguments => {uri => 'exec:cat ' . VM_SNAPSHOTS_DIR . '/' . $snapshot->name}},
+            fatal => 1);
+    }
 
     $self->load_console_snapshots($vmname);
 
@@ -552,19 +596,12 @@ sub setup_tpm ($self) {
     return unless ($vars->{QEMUTPM});
     my $tpmn = $vars->{QEMUTPM} eq 'instance' ? $vars->{WORKER_INSTANCE} : $vars->{QEMUTPM};
     my $vmpath = ($vars->{QEMUTPM_PATH_PREFIX} // '/tmp/mytpm') . $tpmn;
-    mkdir $vmpath unless -d $vmpath;
+    path($vmpath)->remove_tree->make_path;
     my $vmsock = "$vmpath/swtpm-sock";
-    unless (-e $vmsock) {
-        # Before create swtpm-sock, we should make sure there is no tpm*.permall file
-        # When tpm version is 2.0, the file is tpm2-00.permall.
-        # When tpm version is 1.x, the file is tpm-00.permall.
-        # See: https://progress.opensuse.org/issues/107155
-        unlink glob "$vmpath/tpm*.permall";
+    my @args = ('swtpm', 'socket', '--tpmstate', "dir=$vmpath", '--ctrl', "type=unixio,path=$vmsock", '--log', 'level=20', '-d');
+    push @args, '--tpm2' if (($vars->{QEMUTPM_VER} // '2.0') == '2.0');
+    runcmd(@args);
 
-        my @args = ('swtpm', 'socket', '--tpmstate', "dir=$vmpath", '--ctrl', "type=unixio,path=$vmsock", '--log', 'level=20', '-d');
-        push @args, '--tpm2' if (($vars->{QEMUTPM_VER} // '2.0') == '2.0');
-        runcmd(@args);
-    }
     sp('chardev', "socket,id=chrtpm,path=$vmsock");
     sp('tpmdev', 'emulator,id=tpm0,chardev=chrtpm');
     my $arch = $vars->{ARCH} // '';
@@ -1045,11 +1082,11 @@ sub start_qemu ($self) {
         });
 
         $self->{proc}->_process->on(cleanup => sub {
-                eval {
+                try {
                     for (my $i = 0; $i < $self->{allocated_networks}; $i++) {
                         $self->_dbus_call('unset_vlan', (@{$self->{allocated_tap_devices}})[$i], (@{$self->{allocated_vlan_tags}})[$i]);
                     }
-                }
+                } catch ($e) { }
         });
 
         if (exists $vars->{OVS_DEBUG} && $vars->{OVS_DEBUG} == 1) {
@@ -1080,6 +1117,7 @@ Pass send_fd => $fd to send $fd to QEMU using SCM rights. Probably only useful
 with the getfd command.
 
 =cut
+
 sub handle_qmp_command ($self, $cmd, %optargs) {
     $optargs{fatal} ||= 0;
     my $sk = $self->{qmpsocket};
@@ -1089,8 +1127,23 @@ sub handle_qmp_command ($self, $cmd, %optargs) {
         bmwqemu::fctinfo("Skipping the following qmp_command because QEMU_ONLY_EXEC is enabled:\n$line");
         return undef;
     }
-    my $wb = defined $optargs{send_fd} ? tinycv::send_with_fd($sk, $line, $optargs{send_fd}) : syswrite($sk, $line);
-    die "handle_qmp_command: syswrite failed $!" unless ($wb == length($line));
+    local $SIG{__DIE__} = undef;    # prevent custom die handler so that a broken pipe can be handled
+    my $wb;
+    try {
+        # die explicitly to workaround bug resulting in a warning when a function fails that got undef as an argument:
+        # "Use of uninitialized value $args[0] in join or string at /usr/lib/perl5/5.40.1/autodie/exception.pm line 507"
+        die "Can't syswrite(<UNDEF>, <BUFFER>): Bad file descriptor" unless $sk;
+        $wb = defined $optargs{send_fd} ? tinycv::send_with_fd($sk, $line, $optargs{send_fd}) : syswrite($sk, $line);
+    }
+    catch ($e) {
+        if ($line =~ qr/query-status/ && $self->{expected_shutdown} && $e =~ qr/(Broken pipe|Bad file descriptor)/) {
+            return {return => {status => 'shutdown'}};
+        }
+        # these two lines are actually covered via t/99-full-stack-stop.t but the coverage doesn't detect it
+        bmwqemu::fctwarn("The following qmp_command failed because qemu was explicitly stopped from test code via power('off'):\n$line") if $self->{expected_shutdown}; # uncoverable statement
+        die "handle_qmp_command: Unexpected error: $e";    # uncoverable statement
+    }
+    die "handle_qmp_command: syswrite failed $!" unless $wb && $wb == length($line);
 
     my $hash;
     do {
@@ -1126,7 +1179,8 @@ sub read_qemupipe ($self) {
     return $bytes;
 }
 
-sub close_pipes ($self) {
+sub close_pipes ($self, $closeall = 0) {
+    # if closeall is 1, close not only pipes to qemu but also jsonrpc connection to autotest
     $self->do_stop_vm() if $self->{started};
 
     if (my $qemu_pipe = $self->{qemupipe}) {
@@ -1144,7 +1198,7 @@ sub close_pipes ($self) {
         $self->{qmpsocket} = undef;
     }
 
-    $self->SUPER::close_pipes() unless exists $self->{stop_only_qemu} && $self->{stop_only_qemu};
+    $self->SUPER::close_pipes() if $closeall || !((exists $self->{stop_only_qemu} && $self->{stop_only_qemu}) || $self->{expected_shutdown});
 }
 
 sub is_shutdown ($self, @) {

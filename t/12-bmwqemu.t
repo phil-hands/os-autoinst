@@ -6,6 +6,7 @@
 use Test::Most;
 use Mojo::Base -strict, -signatures;
 use Test::Mock::Time;
+use Feature::Compat::Try;
 use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
 use OpenQA::Test::TimeLimit '5';
@@ -33,14 +34,15 @@ sub read_vars () {
     local $/;
     open(my $varsfh, '<', 'vars.json') || BAIL_OUT('can not open vars.json for reading');
     my $ret;
-    eval { $ret = Cpanel::JSON::XS->new->relaxed->decode(<$varsfh>); };
-    die "parse error in vars.json:\n$@" if $@;
+    try { $ret = Cpanel::JSON::XS->new->relaxed->decode(<$varsfh>) }
+    catch ($e) { die "parse error in vars.json:\n$e" }    # uncoverable statement
     close($varsfh);
     return $ret;
 }
 
 subtest 'log_call' => sub {
     require bmwqemu;
+
     sub log_call_test {
         bmwqemu::log_call(foo => "bar\tbaz\rboo\n");
     }
@@ -98,12 +100,11 @@ subtest 'CASEDIR is mandatory' => sub {
     my $dir = '/var/lib/openqa';
     create_vars({DISTRI => 'test'});
 
-    eval {
+    throws_ok {
         use bmwqemu ();
         bmwqemu::init;
         bmwqemu::ensure_valid_vars();
-    };
-    like($@, qr(CASEDIR variable not set.*), 'bmwqemu refuses to init');
+    } qr(CASEDIR variable not set.*), 'bmwqemu refuses to init';
 
 
     my %vars = %{read_vars()};
@@ -116,16 +117,20 @@ subtest 'save_vars' => sub {
     create_vars({CASEDIR => $dir, _SECRET_TEST => 'my_credentials'});
     $bmwqemu::openqa_default_share = $data_dir;
 
-    eval {
+    lives_ok {
         use bmwqemu ();
         bmwqemu::init;
         bmwqemu::save_vars();
-    };
-    ok(!$@, 'init successful');
+    } 'init successful';
 
     my %vars = %{read_vars()};
     is($vars{_SECRET_TEST}, 'my_credentials', '_SECRET_TEST unchanged');
     is($vars{CASEDIR}, $dir, 'CASEDIR unchanged');
+};
+
+subtest load_vars => sub {
+    path('vars.json')->spew(']]]');
+    throws_ok { bmwqemu::load_vars() } qr/parse error in vars.json.*malformed/s, "load_vars dies on invalid vars.json";
 };
 
 subtest 'save_vars no_secret' => sub {
@@ -133,12 +138,11 @@ subtest 'save_vars no_secret' => sub {
     create_vars({CASEDIR => $dir, _SECRET_TEST => 'my_credentials', MY_PASSWORD => 'secret'});
     $bmwqemu::openqa_default_share = $data_dir;
 
-    eval {
+    lives_ok {
         use bmwqemu ();
         bmwqemu::init;
         bmwqemu::save_vars(no_secret => 1);
-    };
-    ok(!$@, 'init successful');
+    } 'init successful';
 
     my %vars = %{read_vars()};
     ok(!$vars{_SECRET_TEST}, '_SECRET_TEST not written to vars.json');
@@ -172,10 +176,17 @@ is_deeply decode_json(path('new_json_file.json')->slurp), \%new_json, 'JSON file
 
 ok bmwqemu::wait_for_one_more_screenshot, 'wait for one more screenshot is ok';
 
+subtest 'serializing state' => sub {
+    bmwqemu::serialize_state(msg => 'myjsonrpc: remote end terminated');
+    ok !-e bmwqemu::STATE_FILE, 'no statefile created for shutdown-related message';
+    bmwqemu::serialize_state(msg => 'foo');
+    is_deeply decode_json(path(bmwqemu::STATE_FILE)->slurp), {msg => 'foo'}, 'state serialized';
+};
+
 done_testing;
 
 END {
-    unlink for qw(vars.json new_json_file.json);
+    unlink for qw(vars.json new_json_file.json), bmwqemu::STATE_FILE;
 }
 
 1;

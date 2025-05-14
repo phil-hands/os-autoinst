@@ -7,6 +7,7 @@ package bmwqemu;
 use Mojo::Base -strict, -signatures;
 use autodie ':all';
 use Fcntl ':flock';
+use Feature::Compat::Try;
 use Time::HiRes qw(sleep);
 use IO::Socket;
 use Carp;
@@ -70,11 +71,14 @@ use constant STATE_FILE => 'base_state.json';
 
 # Write a JSON representation of the process termination to disk
 sub serialize_state (%state) {
-    bmwqemu::fctwarn($state{msg}) if delete $state{error};
-    bmwqemu::diag($state{msg}) if delete $state{log};
+    my $message = $state{msg};
+    bmwqemu::fctwarn($message) if delete $state{error};
+    bmwqemu::diag($message) if delete $state{log};
+    # avoid adding message about termination from myjsonrpc as reason, can happen during shutdown and very unlikely about the actual problem
+    return undef if $message =~ m/myjsonrpc: remote end terminated/;
     return undef if -e STATE_FILE;
-    eval { path(STATE_FILE)->spew(encode_json(\%state)) };
-    bmwqemu::diag("Unable to serialize fatal error: $@") if $@;
+    try { path(STATE_FILE)->spew(encode_json(\%state)) }
+    catch ($e) { bmwqemu::diag("Unable to serialize fatal error: $e") }    # uncoverable statement
 }
 
 sub load_vars () {
@@ -82,10 +86,10 @@ sub load_vars () {
     my $ret = {};
     local $/;
     my $fh;
-    eval { open($fh, '<', $fn) };
-    return 0 if $@;
-    eval { $ret = Cpanel::JSON::XS->new->relaxed->decode(<$fh>); };
-    die "parse error in vars.json:\n$@" if $@;
+    try { open($fh, '<', $fn) }
+    catch ($e) { return 0 }
+    try { $ret = Cpanel::JSON::XS->new->relaxed->decode(<$fh>) }
+    catch ($e) { die "parse error in vars.json:\n$e" }
     close($fh);
     %vars = %{$ret};
     return;
@@ -110,8 +114,6 @@ sub save_vars (%args) {
     close($fd);
     return;
 }
-
-our $gocrbin = "/usr/bin/gocr";
 
 # set from isotovideo during initialization
 our $topdir;
@@ -151,10 +153,6 @@ sub ensure_valid_vars () {
     $vars{VNC} ||= 90;
     # openQA already sets a random string we can reuse
     $vars{JOBTOKEN} ||= random_string(10);
-
-    if ($gocrbin && !-x $gocrbin) {
-        $gocrbin = undef;
-    }
 
     die "CASEDIR variable not set, unknown test case directory" if !defined $vars{CASEDIR};
     die "No scripts in CASEDIR '$vars{CASEDIR}'\n" unless -e $vars{CASEDIR};
@@ -272,10 +270,11 @@ sub mydie ($cause_of_death) {
 # store the obj as json into the given filename
 sub save_json_file ($result, $fn) {
     open(my $fd, ">", "$fn.new");
-    my $json = eval { Cpanel::JSON::XS->new->utf8->pretty->canonical->encode($result) };
-    if (my $err = $@) {
+    my $json;
+    try { $json = Cpanel::JSON::XS->new->utf8->pretty->canonical->encode($result) }
+    catch ($e) {
         my $dump = Data::Dumper->Dump([$result], ['result']);
-        croak "Cannot encode input: $@\n$dump";
+        croak "Cannot encode input: $e\n$dump";
     }
     print $fd $json;
     close($fd);
@@ -292,6 +291,7 @@ sub scale_timeout ($timeout) {
 
 Just a random string useful for pseudo security or temporary files.
 =cut
+
 sub random_string ($count) {
     $count //= 4;
     my $string;

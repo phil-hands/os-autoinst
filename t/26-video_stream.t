@@ -6,6 +6,7 @@
 use Config;
 use Test::Most;
 use Mojo::Base -strict, -signatures;
+use Feature::Compat::Try;
 use Mojo::UserAgent;
 use Mojo::Transaction::HTTP;
 use Test::Warnings qw(:all :report_warnings);
@@ -16,7 +17,6 @@ use lib "$Bin/../external/os-autoinst-common/lib";
 use OpenQA::Test::TimeLimit '5';
 use Test::MockModule;
 use Test::MockObject;
-use Test::Fatal;
 
 use consoles::video_stream;
 use tinycv;
@@ -106,31 +106,57 @@ subtest 'connect stream' => sub {
     is_deeply $cmd, [
         'ffmpeg', '-loglevel', 'fatal', '-i', '/dev/video0',
         '-vcodec', 'ppm', '-f', 'rawvideo', '-r', 3, '-'], "correct cmd built for fps=3";
+
+    # unsupported format=
+    throws_ok { $mock_console->original('_get_ffmpeg_cmd')->($console, '/dev/video0?fps=3&format=BGR3') } qr/does not support format/, 'dies ok - ffmpeg cmdline with format=';
+
+    $mock_console->redefine(update_framebuffer => sub ($self) { $self->{_last_update_received} = 200; return 0; });
+    $console->request_screen_update();
+    is $console->{dv_timings_supported}, 1, 'dv timings are supported';
+    $mock_console->unmock('update_framebuffer');
+    $console->disable_video;
 };
 
 subtest 'connect stream ustreamer' => sub {
     plan skip_all => 'unsupported arch' unless ($Config{archname} =~ /^aarch64|x86_64/);
     my $console = consoles::video_stream->new(undef, {url => 'udp://@:5004'});
     @v4l2_ctl_calls = ();
-    copy($data_dir . "frame1.ppm", '/dev/shm/raw-sink-dev-video0');
+    copy($data_dir . "frame1.ppm", '/dev/shm/raw-sink-dev-video0.raw');
     $console->connect_remote({url => 'ustreamer:///dev/video0'});
     is $console->{dv_timings_supported}, 0, "correctly skipping DV timing";
     is_deeply \@v4l2_ctl_calls, [], "calls to v4l2-ctl";
 
-    my $cmd = $mock_console->original('_get_ustreamer_cmd')->($console, '/dev/video0', 'raw-sink-dev-video0');
+    @v4l2_ctl_calls = ();
+    %v4l2_ctl_results = (
+        '--set-edid type=hdmi' => "CTA-861 Header\n...\n\nHDMI Vendor-Specific Data Block\n...\n",
+    );
+    $console->connect_remote({url => 'ustreamer:///dev/video0', edid => 'type=hdmi'});
+    is $console->{dv_timings_supported}, 0, "use v4l2-ctl and set edid";
+    is_deeply \@v4l2_ctl_calls, [
+        [('/dev/video0', undef, '--set-edid type=hdmi')],
+    ], "calls to v4l2-ctl";
+
+    my $cmd = $mock_console->original('_get_ustreamer_cmd')->($console, '/dev/video0', 'raw-sink-dev-video0.raw');
     is_deeply $cmd, [
         'ustreamer', '--device', '/dev/video0', '-f', '5',
         '-m', 'UYVY',
         '-c', 'NOOP',
-        '--raw-sink', 'raw-sink-dev-video0', '--raw-sink-rm',
+        '--raw-sink', 'raw-sink-dev-video0.raw', '--raw-sink-rm',
         '--dv-timings'], "correct cmd built for ustreamer";
-    $cmd = $mock_console->original('_get_ustreamer_cmd')->($console, '/dev/video0?fps=2', 'raw-sink-dev-video0');
+    $cmd = $mock_console->original('_get_ustreamer_cmd')->($console, '/dev/video0?fps=2&format=BGR3', 'raw-sink-dev-video0.raw');
     is_deeply $cmd, [
         'ustreamer', '--device', '/dev/video0', '-f', '2',
-        '-m', 'UYVY',
+        '-m', 'BGR3',
         '-c', 'NOOP',
-        '--raw-sink', 'raw-sink-dev-video0', '--raw-sink-rm',
-        '--dv-timings'], "correct cmd built for fps=2";
+        '--raw-sink', 'raw-sink-dev-video0.raw', '--raw-sink-rm',
+        '--dv-timings'], "correct cmd built for fps=2 and format=BGR3";
+    $cmd = $mock_console->original('_get_ustreamer_cmd')->($console, '/dev/video0&format=BGR3', 'raw-sink-dev-video0.raw');
+    is_deeply $cmd, [
+        'ustreamer', '--device', '/dev/video0', '-f', '5',
+        '-m', 'BGR3',
+        '-c', 'NOOP',
+        '--raw-sink', 'raw-sink-dev-video0.raw', '--raw-sink-rm',
+        '--dv-timings'], "correct cmd built for format=BGR3";
 };
 
 subtest 'frames parsing' => sub {
@@ -166,22 +192,30 @@ subtest 'frames parsing' => sub {
     my $received_update = $console->update_framebuffer();
     is $received_update, 0, "detected incomplete frame";
     $console->disable_video;
+
+    # now invalid frame - not in PPM format to test exception
+    $mock_video_source = $data_dir . 'accept-ssh-host-key.png';
+    $console->connect_remote({url => 'udp://@:5004'});
+    waitpid($console->{ffmpegpid}, 0);
+
+    throws_ok { $console->update_framebuffer() } qr/Invalid PPM header/, 'dies ok - input is not in PPM format';
+    $console->disable_video;
 };
 
 subtest 'frame parsing - ustreamer' => sub {
     # ustreamer requires pack("D") support, not availabe in openSUSE Leap 15.5's Perl
-    eval { $_ = pack("D", 1.0); };
-    plan skip_all => 'packing long double is not supported' if $@;
     # frame unpacking is only correct on little-endian 64-bit arches, in
     # practice ustreamer is only used on aarch64, restrict tests to
     # aarch64 and x86_64 (x86_64 for CI convenience)
     # see https://progress.opensuse.org/issues/161969
+    try { pack("D", 1.0) }
+    catch ($e) { plan skip_all => 'packing long double is not supported' }    # uncoverable statement
     plan skip_all => 'unsupported arch' unless ($Config{archname} =~ /^aarch64|x86_64/);
 
     my ($img, $received_img);
 
     # ustreamer frame, invalid magic
-    copy($data_dir . "frame1.ppm", '/dev/shm/raw-sink-dev-video0');
+    copy($data_dir . "frame1.ppm", '/dev/shm/raw-sink-dev-video0.raw');
     my $console = consoles::video_stream->new(undef, {url => 'ustreamer:///dev/video0'});
     $console->connect_remote({url => 'ustreamer:///dev/video0'});
 
@@ -189,8 +223,16 @@ subtest 'frame parsing - ustreamer' => sub {
     is $received_update, 0, "detected invalid data";
     $console->disable_video;
 
+    # ustreamer frame, unsupported version
+    copy($data_dir . "ustreamer6-invalid", '/dev/shm/raw-sink-dev-video0.raw');
+    $console = consoles::video_stream->new(undef, {url => 'ustreamer:///dev/video0'});
+    $console->connect_remote({url => 'ustreamer:///dev/video0'});
+    throws_ok { $console->update_framebuffer(); }
+    qr/Unsupported ustreamer version '6'/, "detected unsupported version";
+    $console->disable_video;
+
     # ustreamer frame, "no signal" message encoded as JPEG
-    copy($data_dir . "ustreamer-shared-no-signal", '/dev/shm/raw-sink-dev-video0');
+    copy($data_dir . "ustreamer-shared-no-signal", '/dev/shm/raw-sink-dev-video0.raw');
     $console->connect_remote({url => 'ustreamer:///dev/video0'});
 
     $img = tinycv::read($data_dir . "ustreamer-shared-no-signal.png");
@@ -200,13 +242,53 @@ subtest 'frame parsing - ustreamer' => sub {
     $console->disable_video;
 
     # ustreamer frame, actual data, encoded as UYVY
-    copy($data_dir . "ustreamer-shared-full-frame", '/dev/shm/raw-sink-dev-video0');
+    copy($data_dir . "ustreamer-shared-full-frame", '/dev/shm/raw-sink-dev-video0.raw');
     $console->connect_remote({url => 'ustreamer:///dev/video0'});
 
     $img = tinycv::read($data_dir . "ustreamer-shared-full-frame.png");
     $received_img = $console->current_screen();
     ok $received_img, 'current screen available to read for UYVY frame' or return;
     is $received_img->similarity($img), 1_000_000, "received correct UYVY frame";
+    $console->disable_video;
+
+    # ustreamer v7 frame, "no signal" message encoded as RGB3
+    copy($data_dir . "ustreamer7-shared-no-signal", '/dev/shm/raw-sink-dev-video0.raw');
+    $console->connect_remote({url => 'ustreamer:///dev/video0'});
+
+    $img = tinycv::read($data_dir . "ustreamer7-shared-no-signal.png");
+    $received_img = $console->current_screen();
+    ok $received_img, 'current screen available to read for RGB3 v7 no-signal message' or return;
+    is $received_img->similarity($img), 1_000_000, "received correct RGB3 v7 no-signal message";
+    $console->disable_video;
+
+    # ustreamer v7 frame, full frame encoded as RGB3
+    copy($data_dir . "ustreamer7-shared-full-frame-rgb3", '/dev/shm/raw-sink-dev-video0.raw');
+    $console->connect_remote({url => 'ustreamer:///dev/video0'});
+
+    $img = tinycv::read($data_dir . "ustreamer7-shared-full-frame-rgb3.png");
+    $received_img = $console->current_screen();
+    ok $received_img, 'current screen available to read for RGB3 v7 frame' or return;
+    is $received_img->similarity($img), 1_000_000, "received correct RGB3 v7 frame";
+    $console->disable_video;
+
+    # ustreamer v7 frame, actual data, encoded as UYVY
+    copy($data_dir . "ustreamer7-shared-full-frame", '/dev/shm/raw-sink-dev-video0.raw');
+    $console->connect_remote({url => 'ustreamer:///dev/video0'});
+
+    $img = tinycv::read($data_dir . "ustreamer7-shared-full-frame.png");
+    $received_img = $console->current_screen();
+    ok $received_img, 'current screen available to read for UYVY v7 frame' or return;
+    is $received_img->similarity($img), 1_000_000, "received correct UYVY v7 frame";
+    $console->disable_video;
+
+    # ustreamer v7 frame, actual data, encoded as BGR3 aka BGR24
+    copy($data_dir . "ustreamer7-shared-full-frame-bgr3", '/dev/shm/raw-sink-dev-video0.raw');
+    $console->connect_remote({url => 'ustreamer:///dev/video0'});
+
+    $img = tinycv::read($data_dir . "ustreamer7-shared-full-frame-bgr3.png");
+    $received_img = $console->current_screen();
+    ok $received_img, 'current screen available to read for BGR3 v7 frame' or return;
+    is $received_img->similarity($img), 1_000_000, "received correct BGR3 v7 frame";
     $console->disable_video;
 };
 
@@ -228,7 +310,7 @@ subtest 'v4l2 resolution' => sub {
     %v4l2_ctl_results = (
         '--query-dv-timings' => '640x480p60',
     );
-    $console->{dv_timings_last_check} = time - 4;
+    $console->{dv_timings_last_check} = consoles::video_stream::DV_TIMINGS_CHECK_INTERVAL;
 
     $console->update_framebuffer();
     is $console->{dv_timings}, '640x480p60', 'correct resolution detected';
@@ -244,7 +326,7 @@ subtest 'v4l2 resolution' => sub {
         '--get-dv-timings' => '1024x768p60',
         '--set-dv-bt-timings query' => 'BT timings set',
     );
-    $console->{dv_timings_last_check} = time - 4;
+    $console->{dv_timings_last_check} = consoles::video_stream::DV_TIMINGS_CHECK_INTERVAL;
 
     $console->update_framebuffer();
     is $console->{dv_timings}, '1024x768p60', 'correct resolution detected';
@@ -253,6 +335,23 @@ subtest 'v4l2 resolution' => sub {
         [('/dev/video0', 'ssh host', '--set-dv-bt-timings query')],
         [('/dev/video0', 'ssh host', '--get-dv-timings')],
     ], "calls to v4l2-ctl";
+
+    @v4l2_ctl_calls = ();
+
+    # test video disconnection
+    %v4l2_ctl_results = (
+        '--query-dv-timings' => '0',
+        '--get-dv-timings' => '1024x768p60',
+        '--set-dv-bt-timings query' => 'BT timings set',
+    );
+    $console->{dv_timings_last_check} = consoles::video_stream::DV_TIMINGS_CHECK_INTERVAL;
+
+    $console->update_framebuffer();
+    is $console->{dv_timings}, '', 'correct dv_timings returned';
+    is_deeply \@v4l2_ctl_calls, [
+        [('/dev/video0', 'ssh host', '--query-dv-timings')]
+    ], "calls to v4l2-ctl matching";
+
     $console->disable_video;
 };
 
@@ -323,6 +422,12 @@ subtest 'input events' => sub {
         'http://127.0.0.42:42000/cmd?sendkey=ctrl-x',
         'http://127.0.0.42:42000/cmd?type=some+test%0A'
     ], "correct kbd emu requests sent";
+
+    $console->activate;
+    $console->mouse_set({x => 60, y => 60});
+    my $mouse_position = $console->get_last_mouse_set();
+    is_deeply($mouse_position, {x => 60, y => 60}, 'Got correct mouse position');
+    $console->disable;
 };
 
 done_testing;
