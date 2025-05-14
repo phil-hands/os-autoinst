@@ -1,8 +1,9 @@
-os-autoinst (4.6.1745509934.49afb509-1) UNRELEASED; urgency=medium
+os-autoinst (4.6.1747239567.0e09f5de-1) UNRELEASED; urgency=medium
 
   * Update to new upstream version 4.6.1745509934.49afb509.
+  * Update to new upstream version 4.6.1747239567.0e09f5de.
 
- -- Philip Hands <phil@hands.com>  Wed, 14 May 2025 18:17:21 +0200
+ -- Philip Hands <phil@hands.com>  Wed, 14 May 2025 19:13:43 +0200
 
 os-autoinst (4.6.1731418769.97d9a7fd-4) unstable; urgency=medium
 
