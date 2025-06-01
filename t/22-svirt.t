@@ -228,7 +228,7 @@ subtest 'test config encoding' => sub {
     my $test_script = $test_script_dir->child('data')->make_path;
     $test_script = $test_script->child($bmwqemu::vars{GUESTINFO_COMBUSTION});
     my $test_string = 'combustion' x 100;
-    $test_script->spew($test_string);
+    $test_script->spurt($test_string);
 
     my $console_mock = Test::MockModule->new('consoles::sshVirtsh');
     my $conf_encoded = $svirt_console->_encode_config($test_script->basename, 'GUESTINFO_COMBUSTION');

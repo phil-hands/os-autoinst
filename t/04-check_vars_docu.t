@@ -100,7 +100,7 @@ EO_BACKEND_HEADER
 
 EO_BACKEND_FOOTER
     }
-    path(VARS_DOC . '.newvars')->spew($data);
+    path(VARS_DOC . '.newvars')->spurt($data);
 }
 
 sub read_backend_pm {    # no:style:signatures

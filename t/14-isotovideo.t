@@ -137,13 +137,13 @@ subtest 'isotovideo with wheels' => sub {
     my $case_dir = "$data_dir/tests";
     my $wheels_dir = "$data_dir/wheels_dir";
     my $specfile = path($case_dir)->make_path->child('wheels.yaml');
-    $specfile->spew("wheels: [foo/bar]");
+    $specfile->spurt("wheels: [foo/bar]");
     throws_ok { checkout_wheels(
             $case_dir, $wheels_dir) } qr@Invalid.*\Q$specfile\E.*Missing property@, 'invalid YAML causes error';
-    $specfile->spew("version: v99\nwheels: [foo/bar]");
+    $specfile->spurt("version: v99\nwheels: [foo/bar]");
     throws_ok { checkout_wheels(
             $case_dir, $wheels_dir) } qr@Unsupported version.*\Q$specfile\E.*@, 'unsupported version';
-    $specfile->spew("version: v0.1\nwheels: [https://github.com/foo/bar.git]");
+    $specfile->spurt("version: v0.1\nwheels: [https://github.com/foo/bar.git]");
     my $utils_mock = Test::MockModule->new('OpenQA::Isotovideo::Utils');
     my $bmwqemu_mock = Test::MockModule->new('bmwqemu');
     my @repos;
@@ -154,16 +154,16 @@ subtest 'isotovideo with wheels' => sub {
     checkout_wheels($case_dir, $wheels_dir);
     is($repos[0][0], 'https://github.com/foo/bar.git', 'repo with full URL');
     is(scalar @repos, 1, 'one wheel');
-    $specfile->spew("version: v0.1\nwheels: [https://github.com/foo/bar.git#branch]");
+    $specfile->spurt("version: v0.1\nwheels: [https://github.com/foo/bar.git#branch]");
     checkout_wheels($case_dir, $wheels_dir);
     is($repos[1][0], 'https://github.com/foo/bar.git', 'repo URL with branch');
     is($repos[1][1], 'branch', 'repo URL with branch');
     is(scalar @repos, 2, 'one wheel');
-    $specfile->spew("version: v0.1\nwheels: [foo/bar]");
+    $specfile->spurt("version: v0.1\nwheels: [foo/bar]");
     checkout_wheels($case_dir, $wheels_dir);
     is(scalar @repos, 3, 'one wheel');
     is($repos[2][0], 'https://github.com/foo/bar.git', 'only wheel');
-    $specfile->spew("version: v0.1\nwheels: [foo/bar, spam/eggs]");
+    $specfile->spurt("version: v0.1\nwheels: [foo/bar, spam/eggs]");
     checkout_wheels($case_dir, $wheels_dir);
     is($repos[4][0], 'https://github.com/spam/eggs.git', 'second wheel');
     is(scalar @repos, 5, 'two wheels');
@@ -172,7 +172,7 @@ subtest 'isotovideo with wheels' => sub {
     is(scalar @repos, 5, 'git never called');
 
     # also verify that isotovideo invokes the wheel code correctly
-    $specfile->spew("version: v0.1\nwheels: [copy/writer]");
+    $specfile->spurt("version: v0.1\nwheels: [copy/writer]");
 
     my @warnings;
     my @infos;
@@ -193,14 +193,14 @@ subtest 'isotovideo with wheels' => sub {
 
         subtest "wheels in $wheels_dir" => sub {
             @diags = ();
-            path($wheels_dir, 'writer', 'lib', 'Copy', 'Writer')->make_path->child("Content$i.pm")->spew(<<~"EOM");
+            path($wheels_dir, 'writer', 'lib', 'Copy', 'Writer')->make_path->child("Content$i.pm")->spurt(<<~"EOM");
             package Copy::Writer::Content$i;
             use Mojo::Base 'Exporter';
             our \@EXPORT_OK = qw(write);
             sub write { "val$i"};
             1;
             EOM
-            path($wheels_dir, 'writer', 'tests', 'pen')->make_path->child("ink$i.pm")->spew("use Mojo::Base 'basetest'; use Copy::Writer::Content$i 'write'; sub run {}; 1");
+            path($wheels_dir, 'writer', 'tests', 'pen')->make_path->child("ink$i.pm")->spurt("use Mojo::Base 'basetest'; use Copy::Writer::Content$i 'write'; sub run {}; 1");
             is(0, checkout_wheels($case_dir, $wheels_dir), 'wheels checkout out');
             load_test_schedule;
             like $diags[0], qr/scheduling ink$i/, 'module from the wheel scheduled';
