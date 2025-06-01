@@ -76,9 +76,9 @@ subtest 'loading test schedule from different locations' => sub {
 
     # put distinct main.pm files under the locations load_test_schedule is supposed to check
     my $main_pm = $dir->child('main.pm');
-    $main_pm->spew('die "tried to load main.pm directly under CASEDIR";');
+    $main_pm->spurt('die "tried to load main.pm directly under CASEDIR";');
     my $nested_main_pm = $dir->child('products/foodistri')->make_path->child('main.pm');
-    $nested_main_pm->spew('die "tried to load main.pm from products dir";');
+    $nested_main_pm->spurt('die "tried to load main.pm from products dir";');
 
     throws_ok { load_test_schedule } qr/tried to load main\.pm directly under CASEDIR/, 'loading main.pm from CASEDIR by default';
     is $bmwqemu::vars{PRODUCTDIR}, $bmwqemu::vars{CASEDIR}, 'PRODUCTDIR is still CASEDIR';

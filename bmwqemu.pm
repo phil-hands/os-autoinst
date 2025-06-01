@@ -77,7 +77,7 @@ sub serialize_state (%state) {
     # avoid adding message about termination from myjsonrpc as reason, can happen during shutdown and very unlikely about the actual problem
     return undef if $message =~ m/myjsonrpc: remote end terminated/;
     return undef if -e STATE_FILE;
-    try { path(STATE_FILE)->spew(encode_json(\%state)) }
+    try { path(STATE_FILE)->spurt(encode_json(\%state)) }
     catch ($e) { bmwqemu::diag("Unable to serialize fatal error: $e") }    # uncoverable statement
 }
 

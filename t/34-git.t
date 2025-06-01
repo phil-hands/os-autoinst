@@ -175,7 +175,7 @@ subtest 'cloning with caching' => sub {
         # pretend we have made other Git checkouts
         my $fake_checkout_relative1 = path('foo');
         my $fake_checkout1 = $git_cache_dir->child('foo')->make_path;
-        $fake_checkout1->child('some-file')->spew('This file is 27 bytes long.');
+        $fake_checkout1->child('some-file')->spurt('This file is 27 bytes long.');
         my $fake_checkout_relative2 = path('bar');
         my $fake_checkout2 = $git_cache_dir->child('bar')->make_path;
 

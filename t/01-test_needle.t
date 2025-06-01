@@ -51,7 +51,7 @@ subtest 'handle broken JSON file' => sub {
     needle::set_needles_dir($sandbox);
     my $broken_json_path = path($sandbox, 'broken.json');
 
-    $broken_json_path->spew('{ "tags": ["test');
+    $broken_json_path->spurt('{ "tags": ["test');
 
     like(warning {
             my $needle = needle->new($broken_json_path->basename);
@@ -65,8 +65,8 @@ subtest 'handle tags duplicates' => sub {
     my $tag_json_path = path($sandbox, 'tag.json');
     my $tag_png_path = path($sandbox, 'tag.png');
 
-    $tag_png_path->spew('foobar');
-    $tag_json_path->spew('{"area": [{"x" : 123, "y" : 456}],"tags": ["tag1", "tag1"]}');
+    $tag_png_path->spurt('foobar');
+    $tag_json_path->spurt('{"area": [{"x" : 123, "y" : 456}],"tags": ["tag1", "tag1"]}');
 
     my $needle;
     combined_like { $needle = needle->new($tag_json_path->basename) } qr/\[debug\].*tag contains tag1 twice/, 'tag contains tag1 twice';
@@ -78,7 +78,7 @@ subtest 'handle invalid click point' => sub {
     needle::set_needles_dir($sandbox);
     my $invalid_click_point_json_path = path($sandbox, 'invalid-click-point.json');
 
-    $invalid_click_point_json_path->spew('{"area": [{"click_point": "invalid"}]}');
+    $invalid_click_point_json_path->spurt('{"area": [{"click_point": "invalid"}]}');
 
     like(warning {
             my $needle = needle->new($invalid_click_point_json_path->basename);
