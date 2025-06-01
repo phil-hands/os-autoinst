@@ -414,7 +414,7 @@ subtest 'Check exit_code_from_test_results' => sub {
     subtest 'tests scheduled' => sub {
         path('testresults/')->make_path;
         my $json = encode_json({result => 'failing'});
-        my $resfile = path('testresults/result-failed_module.json')->spew($json);
+        my $resfile = path('testresults/result-failed_module.json')->spurt($json);
         is($runner->exit_code_from_test_results(), 101, 'EXIT_STATUS_ERR_FROM_TEST_RESULTS returns if test failed');
         path('testresults/')->remove_tree;
         like $diags[0], qr/result-failed_module.json.*failing/;
@@ -424,7 +424,7 @@ subtest 'Check exit_code_from_test_results' => sub {
     subtest 'softfailed module' => sub {
         path('testresults/')->make_path;
         my $json = encode_json({result => 'softfail'});
-        my $resfile = path('testresults/result-softfailed_module.json')->spew($json);
+        my $resfile = path('testresults/result-softfailed_module.json')->spurt($json);
         is($runner->exit_code_from_test_results(), 0, 'EXIT_STATUS_OK returns if test is not failed');
         like $diags[0], qr/result-softfailed_module.json.*softfail/;
         @diags = ();

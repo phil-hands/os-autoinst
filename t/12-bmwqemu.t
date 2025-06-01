@@ -129,7 +129,7 @@ subtest 'save_vars' => sub {
 };
 
 subtest load_vars => sub {
-    path('vars.json')->spew(']]]');
+    path('vars.json')->spurt(']]]');
     throws_ok { bmwqemu::load_vars() } qr/parse error in vars.json.*malformed/s, "load_vars dies on invalid vars.json";
 };
 

@@ -374,7 +374,7 @@ sub update_status_file ($self) {
     my $json = $coder->encode($data);
 
     my $tmp = AUTOINST_STATUSFILE . ".$$.tmp";
-    path($tmp)->spew($json);
+    path($tmp)->spurt($json);
     rename $tmp, AUTOINST_STATUSFILE or die $!;
 }
 

@@ -119,7 +119,7 @@ sub limit_git_cache_dir ($root_cache_dir, $current_cache_dir, $current_relative_
     try { $index = _open_cache_index($root_cache_dir, $index_file) }
     catch ($e) { die "Unable to open index for Git caching under '$index_file': $e" }    # uncoverable statement
     $index->{$current_relative_cache_dir} = {size => $cache_dir_size, last_use => time};
-    my $index_guard = scope_guard sub { $index_file->spew(encode_json($index)) };
+    my $index_guard = scope_guard sub { $index_file->spurt(encode_json($index)) };
     return undef unless looks_like_number(my $limit = $bmwqemu::vars{GIT_CACHE_DIR_LIMIT});
 
     my $total_size = 0;

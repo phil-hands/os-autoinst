@@ -1116,7 +1116,7 @@ sub save_tmp_file ($relpath, $content) {
     my $path = hashed_string($relpath);
 
     bmwqemu::log_call(path => $relpath);
-    path($path)->spew($content);
+    path($path)->spurt($content);
     return $path;
 }
 
