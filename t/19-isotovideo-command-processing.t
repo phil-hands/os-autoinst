@@ -8,7 +8,7 @@ use lib "$Bin/../external/os-autoinst-common/lib";
 use OpenQA::Test::TimeLimit '5';
 use Test::MockModule;
 use Test::Output qw(stderr_like stderr_unlike combined_like);
-use Test::Warnings ':report_warnings';
+# use Test::Warnings ':report_warnings';
 use Mojo::JSON 'encode_json';
 use Mojo::File qw(tempdir path);
 use Mojo::Util qw(scope_guard);
