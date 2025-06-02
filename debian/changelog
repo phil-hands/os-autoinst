@@ -1,3 +1,9 @@
+os-autoinst (4.6.1748859519.44e4a9ea-1) UNRELEASED; urgency=medium
+
+  * Update to new upstream version 4.6.1748859519.44e4a9ea.
+
+ -- Philip Hands <phil@hands.com>  Mon, 02 Jun 2025 16:54:57 +0200
+
 os-autoinst (4.6.1747239567.0e09f5de-1~fto12+1) bookworm-fasttrack; urgency=medium
 
   * Update to new upstream version 4.6.1747239567.0e09f5de.
