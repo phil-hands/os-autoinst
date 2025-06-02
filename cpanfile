@@ -77,6 +77,7 @@ on 'test' => sub {
     requires 'Benchmark';
     requires 'Devel::Cover';
     requires 'FindBin';
+    requires 'Inline::Lua';
     requires 'Inline::Python';
     requires 'Mojo::IOLoop::ReadWriteProcess', '>= 0.28';
     requires 'Perl::Critic';
@@ -103,6 +104,7 @@ on 'develop' => sub {
     requires 'Module::CPANfile';
     requires 'Perl::Tidy', '== 20250311.0.0';
     requires 'Template::Toolkit';
+    requires 'Test::CheckGitStatus';
 
 };
 
