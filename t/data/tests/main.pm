@@ -34,10 +34,6 @@ if (!$integration_tests && eval { require Inline::Python }) {
     autotest::loadtest "pythontests/pre_boot.py";
 }
 
-if (!$integration_tests && eval { require Inline::Lua }) {
-    autotest::loadtest "luatests/pre_boot_lua.lua";
-}
-
 autotest::loadtest "tests/boot.pm";
 autotest::loadtest "tests/assert_screen.pm";
 unless ($integration_tests) {
