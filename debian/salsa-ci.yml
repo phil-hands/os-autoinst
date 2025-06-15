@@ -5,6 +5,8 @@ include:
 variables:
   SALSA_CI_DISABLE_AUTOPKGTEST: 1
   SALSA_CI_REPROTEST_ARGS: --variations=environment.variables+=DEB_BUILD_OPTIONS=nocheck
+  # let bookworm-fasttrack package be built on salsa:
+  RELEASE: bookworm-backports
 
 reprotest:
   allow_failure: true
