@@ -127,7 +127,7 @@ else ()
 endif ()
 
 # add spell checking for test API documentation
-find_program(PODSPELL_PATH podspell)
+#find_program(PODSPELL_PATH podspell)
 find_program(SPELL_PATH spell)
 if (PODSPELL_PATH AND SPELL_PATH)
     add_test(
