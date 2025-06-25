@@ -1,8 +1,8 @@
-os-autoinst (4.6.1749816802.bfdf10eb-1~fto12+2) UNRELEASED; urgency=medium
+os-autoinst (5.1750841733.3fc0bf73-1) UNRELEASED; urgency=medium
 
-  * bump
+  * Update to new upstream version 5.1750841733.3fc0bf73.
 
- -- Philip Hands <phil@hands.com>  Sun, 15 Jun 2025 19:50:12 +0200
+ -- Philip Hands <phil@hands.com>  Wed, 25 Jun 2025 19:30:39 +0200
 
 os-autoinst (4.6.1749816802.bfdf10eb-1~fto12+1) bookworm-fasttrack; urgency=medium
 
