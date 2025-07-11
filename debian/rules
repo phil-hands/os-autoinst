@@ -21,6 +21,10 @@ ifneq (,$(filter $(DEB_BUILD_ARCH), mips64el))
   # on mips64el it's soo slow we might as well give up on this test
   tests_excl += 01-test_needle
 endif
+ifneq ($(DEB_BUILD_ARCH), $(DEB_HOST_ARCH))
+  PERL_VERSION := $(shell perl -MConfig -e 'print $$Config{version}')
+  export PERL5LIB := /usr/lib/${DEB_HOST_MULTIARCH}/perl/cross-config-${PERL_VERSION}
+endif
 
 # kludge dodgy tests for now
 tests_excl += t/22-svirt.t t/27-consoles-s3270.t t/27-consoles-sshXtermIPMI.t t/27-consoles-sshXtermVt.t
