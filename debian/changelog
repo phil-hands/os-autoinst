@@ -1,3 +1,9 @@
+os-autoinst (5.1751470028.ff900af2-1~fto12+2) bookworm-fasttrack; urgency=medium
+
+  * crossbuild: make perl extension build use the host configuration
+
+ -- Philip Hands <phil@hands.com>  Sat, 12 Jul 2025 10:23:56 +0200
+
 os-autoinst (5.1751470028.ff900af2-1~fto12+1) bookworm-fasttrack; urgency=medium
 
   * Update to new upstream version 5.1751470028.ff900af2.
