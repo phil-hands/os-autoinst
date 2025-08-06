@@ -1,0 +1,22 @@
+From: Philip Hands <phil@hands.com>
+Date: Wed, 29 Sep 2021 11:57:35 +0200
+Subject: avoid installing another copy of GPLv2
+
+Forwarded: not-needed
+---
+ CMakeLists.txt | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 59924a0..765b72f 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -210,7 +210,7 @@ install(
+     DESTINATION "${CMAKE_INSTALL_BINDIR}"
+     PERMISSIONS ${EXECUTABLE_PERMISSIONS}
+ )
+-foreach (FILE README.asciidoc COPYING ${GENERATED_DOC_FILES})
++foreach (FILE README.asciidoc ${GENERATED_DOC_FILES})
+     install(FILES "${FILE}" DESTINATION "${OS_AUTOINST_DOC_DIR}")
+ endforeach ()
+ foreach (PYTHON_BINDING IN LISTS PYTHON_BINDINGS)

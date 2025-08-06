@@ -1,0 +1,633 @@
+From: Philip Hands <phil@hands.com>
+Date: Sun, 1 Jun 2025 20:55:05 +0200
+Subject: spew --> spurt
+
+---
+ OpenQA/Isotovideo/Backend.pm                  |  2 +-
+ OpenQA/Isotovideo/CommandHandler.pm           |  2 +-
+ OpenQA/Isotovideo/NeedleDownloader.pm         |  2 +-
+ OpenQA/Isotovideo/Utils.pm                    |  2 +-
+ OpenQA/Qemu/Proc.pm                           |  2 +-
+ backend/svirt.pm                              |  2 +-
+ backend/vagrant.pm                            |  2 +-
+ basetest.pm                                   |  2 +-
+ bmwqemu.pm                                    |  2 +-
+ external/os-autoinst-common/tools/update-deps |  6 +++---
+ t/01-test_needle.t                            |  8 ++++----
+ t/04-check_vars_docu.t                        |  2 +-
+ t/07-commands.t                               |  4 ++--
+ t/12-bmwqemu.t                                |  2 +-
+ t/13-osutils.t                                |  4 ++--
+ t/14-isotovideo.t                             | 18 +++++++++---------
+ t/18-qemu-options.t                           |  2 +-
+ t/18-qemu.t                                   | 16 ++++++++--------
+ t/19-isotovideo-command-processing.t          |  4 ++--
+ t/20-openqa-isotovideo-utils.t                |  4 ++--
+ t/22-svirt.t                                  |  2 +-
+ t/23-baseclass.t                              |  2 +-
+ t/33-vagrant.t                                | 24 ++++++++++++------------
+ t/34-git.t                                    |  2 +-
+ t/99-full-stack.t                             |  2 +-
+ testapi.pm                                    |  2 +-
+ 26 files changed, 61 insertions(+), 61 deletions(-)
+
+diff --git a/OpenQA/Isotovideo/Backend.pm b/OpenQA/Isotovideo/Backend.pm
+index 2619a0c..93c4b39 100644
+--- a/OpenQA/Isotovideo/Backend.pm
++++ b/OpenQA/Isotovideo/Backend.pm
+@@ -13,7 +13,7 @@ sub new ($class, @args) {
+     $bmwqemu::vars{BACKEND} ||= "qemu";
+     $bmwqemu::backend = backend::driver->new($bmwqemu::vars{BACKEND});
+ 
+-    path('os-autoinst.pid')->spew("$$");
++    path('os-autoinst.pid')->spurt("$$");
+     # might throw an exception
+     $bmwqemu::backend->start_vm;
+     $class->SUPER::new(@args);
+diff --git a/OpenQA/Isotovideo/CommandHandler.pm b/OpenQA/Isotovideo/CommandHandler.pm
+index f80abc9..00347ef 100644
+--- a/OpenQA/Isotovideo/CommandHandler.pm
++++ b/OpenQA/Isotovideo/CommandHandler.pm
+@@ -374,7 +374,7 @@ sub update_status_file ($self) {
+     my $json = $coder->encode($data);
+ 
+     my $tmp = AUTOINST_STATUSFILE . ".$$.tmp";
+-    path($tmp)->spew($json);
++    path($tmp)->spurt($json);
+     rename $tmp, AUTOINST_STATUSFILE or die $!;
+ }
+ 
+diff --git a/OpenQA/Isotovideo/NeedleDownloader.pm b/OpenQA/Isotovideo/NeedleDownloader.pm
+index ab9dbc5..27f703c 100644
+--- a/OpenQA/Isotovideo/NeedleDownloader.pm
++++ b/OpenQA/Isotovideo/NeedleDownloader.pm
+@@ -98,7 +98,7 @@ sub _download_file ($self, $download) {
+     return unless ($download_res);
+     try {
+         unlink($download_target);
+-        path($download_target)->spew($download_res->body);
++        path($download_target)->spurt($download_res->body);
+     }
+     catch ($e) { bmwqemu::diag("unable to store download under $download_target: $e") }
+ }
+diff --git a/OpenQA/Isotovideo/Utils.pm b/OpenQA/Isotovideo/Utils.pm
+index dcead68..3b7052b 100644
+--- a/OpenQA/Isotovideo/Utils.pm
++++ b/OpenQA/Isotovideo/Utils.pm
+@@ -119,7 +119,7 @@ sub limit_git_cache_dir ($root_cache_dir, $current_cache_dir, $current_relative_
+     try { $index = _open_cache_index($root_cache_dir, $index_file) }
+     catch ($e) { die "Unable to open index for Git caching under '$index_file': $e" }    # uncoverable statement
+     $index->{$current_relative_cache_dir} = {size => $cache_dir_size, last_use => time};
+-    my $index_guard = scope_guard sub { $index_file->spew(encode_json($index)) };
++    my $index_guard = scope_guard sub { $index_file->spurt(encode_json($index)) };
+     return undef unless looks_like_number(my $limit = $bmwqemu::vars{GIT_CACHE_DIR_LIMIT});
+ 
+     my $total_size = 0;
+diff --git a/OpenQA/Qemu/Proc.pm b/OpenQA/Qemu/Proc.pm
+index 68b5ccb..59c71ba 100644
+--- a/OpenQA/Qemu/Proc.pm
++++ b/OpenQA/Qemu/Proc.pm
+@@ -472,7 +472,7 @@ Save our object model of QEMU to a file.
+ sub save_state ($self) {
+     if ($self->has_state) {
+         bmwqemu::fctinfo('Saving QEMU state to ' . STATE_FILE);
+-        path(STATE_FILE)->spew($self->serialise_state());
++        path(STATE_FILE)->spurt($self->serialise_state());
+     } else {
+         bmwqemu::fctinfo('Refusing to save an empty state file to avoid overwriting a useful one');
+     }
+diff --git a/backend/svirt.pm b/backend/svirt.pm
+index 7b94a31..8fd7258 100644
+--- a/backend/svirt.pm
++++ b/backend/svirt.pm
+@@ -99,7 +99,7 @@ sub scp_get ($self, $src, $dest) {
+     bmwqemu::diag("SCP file: '$src' => '$dest'");
+     my $output = IO::Scalar->new;
+     $ssh->scp_get($src, $output) or die "SCP failed";
+-    path($dest)->spew($output);
++    path($dest)->spurt($output);
+     $ssh->disconnect();
+ }
+ 
+diff --git a/backend/vagrant.pm b/backend/vagrant.pm
+index a3424b0..dbbdb9a 100644
+--- a/backend/vagrant.pm
++++ b/backend/vagrant.pm
+@@ -80,7 +80,7 @@ END
+ end
+ END
+ 
+-    $self->{vagrantfile}->spew($vagrant_file_contents);
++    $self->{vagrantfile}->spurt($vagrant_file_contents);
+ 
+     return $self;
+ }
+diff --git a/basetest.pm b/basetest.pm
+index 5f5ff3b..3b3f5a9 100644
+--- a/basetest.pm
++++ b/basetest.pm
+@@ -424,7 +424,7 @@ sub next_resultname ($self, $type, $name = undef) {
+ }
+ 
+ sub write_resultfile ($self, $filename, $output) {
+-    path(bmwqemu::result_dir(), $filename)->spew($output);
++    path(bmwqemu::result_dir(), $filename)->spurt($output);
+ }
+ 
+ =head2 record_resultfile
+diff --git a/bmwqemu.pm b/bmwqemu.pm
+index 436ebf9..12905af 100755
+--- a/bmwqemu.pm
++++ b/bmwqemu.pm
+@@ -77,7 +77,7 @@ sub serialize_state (%state) {
+     # avoid adding message about termination from myjsonrpc as reason, can happen during shutdown and very unlikely about the actual problem
+     return undef if $message =~ m/myjsonrpc: remote end terminated/;
+     return undef if -e STATE_FILE;
+-    try { path(STATE_FILE)->spew(encode_json(\%state)) }
++    try { path(STATE_FILE)->spurt(encode_json(\%state)) }
+     catch ($e) { bmwqemu::diag("Unable to serialize fatal error: $e") }    # uncoverable statement
+ }
+ 
+diff --git a/external/os-autoinst-common/tools/update-deps b/external/os-autoinst-common/tools/update-deps
+index 3b6bdb3..6b07926 100755
+--- a/external/os-autoinst-common/tools/update-deps
++++ b/external/os-autoinst-common/tools/update-deps
+@@ -79,7 +79,7 @@ RUN zypper in -y -C \\
+ $dep   && zypper clean
+ EOM
+     $docker =~ s/($begin\n)(.*)($end\n)/$1$run$3/s;
+-    path($dockerfile)->spew($docker);
++    path($dockerfile)->spurt($docker);
+     say "Updated $dockerfile";
+ }
+ 
+@@ -114,7 +114,7 @@ sub update_spec {
+         }
+     }
+ 
+-    path($specfile)->spew($spec);
++    path($specfile)->spurt($spec);
+     say "Updated $specfile";
+ }
+ 
+@@ -189,7 +189,7 @@ $cover_requires
+ };
+ EOM
+ 
+-    path($cpanfile_location)->spew($cpan);
++    path($cpanfile_location)->spurt($cpan);
+     say "Updated $cpanfile_location";
+ }
+ 
+diff --git a/t/01-test_needle.t b/t/01-test_needle.t
+index 897a372..0740706 100755
+--- a/t/01-test_needle.t
++++ b/t/01-test_needle.t
+@@ -51,7 +51,7 @@ subtest 'handle broken JSON file' => sub {
+     needle::set_needles_dir($sandbox);
+     my $broken_json_path = path($sandbox, 'broken.json');
+ 
+-    $broken_json_path->spew('{ "tags": ["test');
++    $broken_json_path->spurt('{ "tags": ["test');
+ 
+     like(warning {
+             my $needle = needle->new($broken_json_path->basename);
+@@ -65,8 +65,8 @@ subtest 'handle tags duplicates' => sub {
+     my $tag_json_path = path($sandbox, 'tag.json');
+     my $tag_png_path = path($sandbox, 'tag.png');
+ 
+-    $tag_png_path->spew('foobar');
+-    $tag_json_path->spew('{"area": [{"x" : 123, "y" : 456}],"tags": ["tag1", "tag1"]}');
++    $tag_png_path->spurt('foobar');
++    $tag_json_path->spurt('{"area": [{"x" : 123, "y" : 456}],"tags": ["tag1", "tag1"]}');
+ 
+     my $needle;
+     combined_like { $needle = needle->new($tag_json_path->basename) } qr/\[debug\].*tag contains tag1 twice/, 'tag contains tag1 twice';
+@@ -78,7 +78,7 @@ subtest 'handle invalid click point' => sub {
+     needle::set_needles_dir($sandbox);
+     my $invalid_click_point_json_path = path($sandbox, 'invalid-click-point.json');
+ 
+-    $invalid_click_point_json_path->spew('{"area": [{"click_point": "invalid"}]}');
++    $invalid_click_point_json_path->spurt('{"area": [{"click_point": "invalid"}]}');
+ 
+     like(warning {
+             my $needle = needle->new($invalid_click_point_json_path->basename);
+diff --git a/t/04-check_vars_docu.t b/t/04-check_vars_docu.t
+index 0a01b3f..dfe827e 100755
+--- a/t/04-check_vars_docu.t
++++ b/t/04-check_vars_docu.t
+@@ -100,7 +100,7 @@ EO_BACKEND_HEADER
+ 
+ EO_BACKEND_FOOTER
+     }
+-    path(VARS_DOC . '.newvars')->spew($data);
++    path(VARS_DOC . '.newvars')->spurt($data);
+ }
+ 
+ sub read_backend_pm {    # no:style:signatures
+diff --git a/t/07-commands.t b/t/07-commands.t
+index 2c58ccc..d24230a 100755
+--- a/t/07-commands.t
++++ b/t/07-commands.t
+@@ -125,7 +125,7 @@ subtest 'data api (directory download)' => sub {
+     $t->get_ok("$base_url/$job/data")->status_is(200)->content_type_is('application/x-cpio');
+     my $tmpdir = tempdir;
+     my $outfile = path($tmpdir . '/data_full.cpio');
+-    $outfile->spew($t->tx->res->body);
++    $outfile->spurt($t->tx->res->body);
+     ok(system("cd $tmpdir && cpio -id < data_full.cpio >/dev/null 2>&1") == 0, 'Extract cpio archive');
+     ok(-d $tmpdir . '/data/mod1', 'Recursive directory download 1.1');
+     ok(-d $tmpdir . '/data/mod1/sub', 'Recursive directory download 1.2');
+@@ -140,7 +140,7 @@ subtest 'data api (directory download)' => sub {
+     $t->content_type_is("application/x-cpio");
+     $tmpdir = tempdir;
+     $outfile = path($tmpdir . '/data_full.cpio');
+-    $outfile->spew($t->tx->res->body);
++    $outfile->spurt($t->tx->res->body);
+     ok(system("cd $tmpdir && cpio -id < data_full.cpio >/dev/null 2>&1") == 0, 'Extract cpio archive');
+     ok(-d $tmpdir . '/data/sub', 'Recursive directory download 2.1');
+     ok(-f $tmpdir . '/data/test1.txt', 'Recursive directory download 2.2');
+diff --git a/t/12-bmwqemu.t b/t/12-bmwqemu.t
+index f1313ba..d7260f0 100755
+--- a/t/12-bmwqemu.t
++++ b/t/12-bmwqemu.t
+@@ -129,7 +129,7 @@ subtest 'save_vars' => sub {
+ };
+ 
+ subtest load_vars => sub {
+-    path('vars.json')->spew(']]]');
++    path('vars.json')->spurt(']]]');
+     throws_ok { bmwqemu::load_vars() } qr/parse error in vars.json.*malformed/s, "load_vars dies on invalid vars.json";
+ };
+ 
+diff --git a/t/13-osutils.t b/t/13-osutils.t
+index 8261aff..9a6258a 100755
+--- a/t/13-osutils.t
++++ b/t/13-osutils.t
+@@ -120,11 +120,11 @@ subtest find_bin => sub {
+ 
+     my $sandbox = tempdir;
+ 
+-    my $test_file = path($sandbox, "test")->spew("testfile");
++    my $test_file = path($sandbox, "test")->spurt("testfile");
+     chmod 0755, $test_file;
+     is find_bin($sandbox, qw(test)), $test_file, "Executable file found";
+ 
+-    $test_file = path($sandbox, "test2")->spew("testfile");
++    $test_file = path($sandbox, "test2")->spurt("testfile");
+     is find_bin($sandbox, qw(test2)), undef, "Executable file found but not executable";
+     is find_bin($sandbox, qw(test3)), undef, "Executable file not found";
+ 
+diff --git a/t/14-isotovideo.t b/t/14-isotovideo.t
+index d0242fa..b778b83 100755
+--- a/t/14-isotovideo.t
++++ b/t/14-isotovideo.t
+@@ -137,13 +137,13 @@ subtest 'isotovideo with wheels' => sub {
+     my $case_dir = "$data_dir/tests";
+     my $wheels_dir = "$data_dir/wheels_dir";
+     my $specfile = path($case_dir)->make_path->child('wheels.yaml');
+-    $specfile->spew("wheels: [foo/bar]");
++    $specfile->spurt("wheels: [foo/bar]");
+     throws_ok { checkout_wheels(
+             $case_dir, $wheels_dir) } qr@Invalid.*\Q$specfile\E.*Missing property@, 'invalid YAML causes error';
+-    $specfile->spew("version: v99\nwheels: [foo/bar]");
++    $specfile->spurt("version: v99\nwheels: [foo/bar]");
+     throws_ok { checkout_wheels(
+             $case_dir, $wheels_dir) } qr@Unsupported version.*\Q$specfile\E.*@, 'unsupported version';
+-    $specfile->spew("version: v0.1\nwheels: [https://github.com/foo/bar.git]");
++    $specfile->spurt("version: v0.1\nwheels: [https://github.com/foo/bar.git]");
+     my $utils_mock = Test::MockModule->new('OpenQA::Isotovideo::Utils');
+     my $bmwqemu_mock = Test::MockModule->new('bmwqemu');
+     my @repos;
+@@ -154,16 +154,16 @@ subtest 'isotovideo with wheels' => sub {
+     checkout_wheels($case_dir, $wheels_dir);
+     is($repos[0][0], 'https://github.com/foo/bar.git', 'repo with full URL');
+     is(scalar @repos, 1, 'one wheel');
+-    $specfile->spew("version: v0.1\nwheels: [https://github.com/foo/bar.git#branch]");
++    $specfile->spurt("version: v0.1\nwheels: [https://github.com/foo/bar.git#branch]");
+     checkout_wheels($case_dir, $wheels_dir);
+     is($repos[1][0], 'https://github.com/foo/bar.git', 'repo URL with branch');
+     is($repos[1][1], 'branch', 'repo URL with branch');
+     is(scalar @repos, 2, 'one wheel');
+-    $specfile->spew("version: v0.1\nwheels: [foo/bar]");
++    $specfile->spurt("version: v0.1\nwheels: [foo/bar]");
+     checkout_wheels($case_dir, $wheels_dir);
+     is(scalar @repos, 3, 'one wheel');
+     is($repos[2][0], 'https://github.com/foo/bar.git', 'only wheel');
+-    $specfile->spew("version: v0.1\nwheels: [foo/bar, spam/eggs]");
++    $specfile->spurt("version: v0.1\nwheels: [foo/bar, spam/eggs]");
+     checkout_wheels($case_dir, $wheels_dir);
+     is($repos[4][0], 'https://github.com/spam/eggs.git', 'second wheel');
+     is(scalar @repos, 5, 'two wheels');
+@@ -172,7 +172,7 @@ subtest 'isotovideo with wheels' => sub {
+     is(scalar @repos, 5, 'git never called');
+ 
+     # also verify that isotovideo invokes the wheel code correctly
+-    $specfile->spew("version: v0.1\nwheels: [copy/writer]");
++    $specfile->spurt("version: v0.1\nwheels: [copy/writer]");
+ 
+     my @warnings;
+     my @infos;
+@@ -193,14 +193,14 @@ subtest 'isotovideo with wheels' => sub {
+ 
+         subtest "wheels in $wheels_dir" => sub {
+             @diags = ();
+-            path($wheels_dir, 'writer', 'lib', 'Copy', 'Writer')->make_path->child("Content$i.pm")->spew(<<~"EOM");
++            path($wheels_dir, 'writer', 'lib', 'Copy', 'Writer')->make_path->child("Content$i.pm")->spurt(<<~"EOM");
+             package Copy::Writer::Content$i;
+             use Mojo::Base 'Exporter';
+             our \@EXPORT_OK = qw(write);
+             sub write { "val$i"};
+             1;
+             EOM
+-            path($wheels_dir, 'writer', 'tests', 'pen')->make_path->child("ink$i.pm")->spew("use Mojo::Base 'basetest'; use Copy::Writer::Content$i 'write'; sub run {}; 1");
++            path($wheels_dir, 'writer', 'tests', 'pen')->make_path->child("ink$i.pm")->spurt("use Mojo::Base 'basetest'; use Copy::Writer::Content$i 'write'; sub run {}; 1");
+             is(0, checkout_wheels($case_dir, $wheels_dir), 'wheels checkout out');
+             load_test_schedule;
+             like $diags[0], qr/scheduling ink$i/, 'module from the wheel scheduled';
+diff --git a/t/18-qemu-options.t b/t/18-qemu-options.t
+index 1ea3dea..a370998 100755
+--- a/t/18-qemu-options.t
++++ b/t/18-qemu-options.t
+@@ -43,7 +43,7 @@ my $log_file = path('autoinst-log.txt');
+ my $log = '';
+ 
+ sub run_isotovideo (@args) {
+-    $vars_json->spew(encode_json({@common_options, @args}));
++    $vars_json->spurt(encode_json({@common_options, @args}));
+     ok system("cd $toplevel_dir && perl $toplevel_dir/isotovideo --workdir $pool_dir -d qemu_disable_snapshots=1 2>&1 | tee $pool_dir/autoinst-log.txt") == 0, 'zero exit status';
+     $log = $log_file->slurp;
+ }
+diff --git a/t/18-qemu.t b/t/18-qemu.t
+index e2cdd49..b3af0d0 100755
+--- a/t/18-qemu.t
++++ b/t/18-qemu.t
+@@ -170,7 +170,7 @@ is_deeply(\@gcmdl, \@cmdl, 'Generate qemu command line for new drives on multipa
+ 
+ path(TMPPATH)->make_path();
+ my $path = TMPPATH . '/multipath.json';
+-path($path)->spew($proc->serialise_state());
++path($path)->spurt($proc->serialise_state());
+ $proc = OpenQA::Qemu::Proc->new()
+   ->_static_params(['-foo'])
+   ->qemu_bin('qemu-kvm');
+@@ -207,7 +207,7 @@ $proc = qemu_proc('-static-args', \%vars);
+ @gcmdl = $proc->gen_cmdline();
+ is_deeply(\@gcmdl, \@cmdl, 'Generate qemu command line for new drive and cdrom using vars');
+ 
+-path('/tmp/18-qemu.t/new-drive-and-cdrom.json')->spew($proc->serialise_state);
++path('/tmp/18-qemu.t/new-drive-and-cdrom.json')->spurt($proc->serialise_state);
+ 
+ my $ssc;
+ my $ss;
+@@ -244,7 +244,7 @@ $bdc->for_each_drive(sub {
+ is_deeply(\@gcmdl, \@cmdl, 'Generate qemu command line after reverting a snapshot');
+ 
+ $path = TMPPATH . '/reverted-snapshot.json';
+-path($path)->spew($proc->serialise_state());
++path($path)->spurt($proc->serialise_state());
+ $proc = OpenQA::Qemu::Proc->new()
+   ->_static_params(['-static-args'])
+   ->qemu_bin('qemu-kvm')
+@@ -291,7 +291,7 @@ for my $i (1 .. 10) {
+ $bdc->mark_all_created();
+ 
+ $path = TMPPATH . '/many-snapshots.json';
+-path($path)->spew($proc->serialise_state());
++path($path)->spurt($proc->serialise_state());
+ $proc = OpenQA::Qemu::Proc->new()
+   ->_static_params(['-static-args'])
+   ->qemu_bin('qemu-kvm');
+@@ -347,7 +347,7 @@ for my $i (1 .. 11) {
+ $bdc->mark_all_created();
+ 
+ $path = TMPPATH . '/many-snapshots-pflash.json';
+-path($path)->spew($proc->serialise_state());
++path($path)->spurt($proc->serialise_state());
+ $proc = OpenQA::Qemu::Proc->new()
+   ->_static_params(['-static-args'])
+   ->qemu_bin('qemu-kvm');
+@@ -404,7 +404,7 @@ subtest 'relative assets' => sub {
+     $vars{$_} = "Core-7.2.iso" for qw(ISO ISO_1 UEFI_PFLASH_VARS);
+     $vars{$_} = "some.qcow2" for qw(HDD_1 UEFI_PFLASH_VARS);
+     symlink("$Bin/data/Core-7.2.iso", "./Core-7.2.iso");
+-    path('./some.qcow2')->spew('123');
++    path('./some.qcow2')->spurt('123');
+     $proc = qemu_proc('-foo', \%vars);
+     my @gcmdl = $proc->blockdev_conf->gen_qemu_img_cmdlines();
+     @cmdl = (
+@@ -473,7 +473,7 @@ subtest 'configure_blockdevs xz' => sub {
+     my $proc = OpenQA::Qemu::Proc->new;
+     my $mock_proc = Test::MockModule->new('OpenQA::Qemu::Proc');
+     my %vars = (NUMDISKS => 1, HDD_1 => 'foo.xz', HDDMODEL => 'model');
+-    path('foo.xz')->spew('123');
++    path('foo.xz')->spurt('123');
+     $mock_proc->redefine(runcmd => sub (@args) {
+             move 'foo.xz', 'foo';
+     });
+@@ -581,7 +581,7 @@ subtest revert_to_snapshot => sub {
+     my @diag;
+     $mock_bmwqemu->redefine(diag => sub ($msg) { push @diag, $msg });
+ 
+-    path('foo')->spew('123');
++    path('foo')->spurt('123');
+     $proc->revert_to_snapshot('foo');
+     is $scname, 'foo', 'SnapshotConf->revert_to_snapshot called';
+     is $bdcname, 'foo', 'BlockDevConf->revert_to_snapshot called';
+diff --git a/t/19-isotovideo-command-processing.t b/t/19-isotovideo-command-processing.t
+index 3801e84..e6ee533 100755
+--- a/t/19-isotovideo-command-processing.t
++++ b/t/19-isotovideo-command-processing.t
+@@ -414,7 +414,7 @@ subtest 'Check exit_code_from_test_results' => sub {
+     subtest 'tests scheduled' => sub {
+         path('testresults/')->make_path;
+         my $json = encode_json({result => 'failing'});
+-        my $resfile = path('testresults/result-failed_module.json')->spew($json);
++        my $resfile = path('testresults/result-failed_module.json')->spurt($json);
+         is($runner->exit_code_from_test_results(), 101, 'EXIT_STATUS_ERR_FROM_TEST_RESULTS returns if test failed');
+         path('testresults/')->remove_tree;
+         like $diags[0], qr/result-failed_module.json.*failing/;
+@@ -424,7 +424,7 @@ subtest 'Check exit_code_from_test_results' => sub {
+     subtest 'softfailed module' => sub {
+         path('testresults/')->make_path;
+         my $json = encode_json({result => 'softfail'});
+-        my $resfile = path('testresults/result-softfailed_module.json')->spew($json);
++        my $resfile = path('testresults/result-softfailed_module.json')->spurt($json);
+         is($runner->exit_code_from_test_results(), 0, 'EXIT_STATUS_OK returns if test is not failed');
+         like $diags[0], qr/result-softfailed_module.json.*softfail/;
+         @diags = ();
+diff --git a/t/20-openqa-isotovideo-utils.t b/t/20-openqa-isotovideo-utils.t
+index 2d2d824..5c4a456 100755
+--- a/t/20-openqa-isotovideo-utils.t
++++ b/t/20-openqa-isotovideo-utils.t
+@@ -76,9 +76,9 @@ subtest 'loading test schedule from different locations' => sub {
+ 
+     # put distinct main.pm files under the locations load_test_schedule is supposed to check
+     my $main_pm = $dir->child('main.pm');
+-    $main_pm->spew('die "tried to load main.pm directly under CASEDIR";');
++    $main_pm->spurt('die "tried to load main.pm directly under CASEDIR";');
+     my $nested_main_pm = $dir->child('products/foodistri')->make_path->child('main.pm');
+-    $nested_main_pm->spew('die "tried to load main.pm from products dir";');
++    $nested_main_pm->spurt('die "tried to load main.pm from products dir";');
+ 
+     throws_ok { load_test_schedule } qr/tried to load main\.pm directly under CASEDIR/, 'loading main.pm from CASEDIR by default';
+     is $bmwqemu::vars{PRODUCTDIR}, $bmwqemu::vars{CASEDIR}, 'PRODUCTDIR is still CASEDIR';
+diff --git a/t/22-svirt.t b/t/22-svirt.t
+index 774b17b..85b212e 100755
+--- a/t/22-svirt.t
++++ b/t/22-svirt.t
+@@ -228,7 +228,7 @@ subtest 'test config encoding' => sub {
+     my $test_script = $test_script_dir->child('data')->make_path;
+     $test_script = $test_script->child($bmwqemu::vars{GUESTINFO_COMBUSTION});
+     my $test_string = 'combustion' x 100;
+-    $test_script->spew($test_string);
++    $test_script->spurt($test_string);
+ 
+     my $console_mock = Test::MockModule->new('consoles::sshVirtsh');
+     my $conf_encoded = $svirt_console->_encode_config($test_script->basename, 'GUESTINFO_COMBUSTION');
+diff --git a/t/23-baseclass.t b/t/23-baseclass.t
+index 113972a..64e0538 100755
+--- a/t/23-baseclass.t
++++ b/t/23-baseclass.t
+@@ -429,7 +429,7 @@ subtest 'wait_serial' => sub {
+     $baseclass->{current_console} = $current_console;
+ 
+     #mock content of serial0.txt
+-    path($baseclass->{serialfile})->spew(<<EOT);
++    path($baseclass->{serialfile})->spurt(<<EOT);
+ Just a simple text
+ Just a simple another text that will disappear
+ Welcome to GRUB2
+diff --git a/t/33-vagrant.t b/t/33-vagrant.t
+index fa7519e..2f0a4cd 100755
+--- a/t/33-vagrant.t
++++ b/t/33-vagrant.t
+@@ -66,13 +66,13 @@ $mock_base->redefine('check_socket', sub ($self, $fh, $write) {
+ my $mock_run = Test::MockModule->new("IPC::Run");
+ my $mock_file = Test::MockModule->new("File::chdir");
+ 
+-my $expected_spew_str = undef;
++my $expected_spurt_str = undef;
+ my $mock_path = Test::MockObject->new();
+ $mock_path->mock('make_path', sub ($self, %opts) { return $self; });
+ $mock_path->mock('child', sub ($self, $child_name) { return $self; });
+-$mock_path->mock('spew', sub ($self, $str) {
+-        if (defined($expected_spew_str)) {
+-            die "Invalid spew contents '$str', expected '$expected_spew_str'" unless $str eq $expected_spew_str;
++$mock_path->mock('spurt', sub ($self, $str) {
++        if (defined($expected_spurt_str)) {
++            die "Invalid spurt contents '$str', expected '$expected_spurt_str'" unless $str eq $expected_spurt_str;
+         }
+         return $self;
+ });
+@@ -115,7 +115,7 @@ subtest 'Vagrantfile for the libvirt provider' => sub {
+     $backend_vars->{QEMUCPUS} = 3;
+     $backend_vars->{QEMURAM} = 3072;
+ 
+-    $expected_spew_str = <<'END';
++    $expected_spurt_str = <<'END';
+ Vagrant.configure("2") do |config|
+   config.vm.box = "foobar"
+   config.vm.synced_folder ".", "/vagrant", disabled: true
+@@ -130,7 +130,7 @@ END
+     is($libvirt_vagrant->{box_name}, $backend_vars->{VAGRANT_BOX}, 'Backend variable matches box_name class variable');
+     is($libvirt_vagrant->{provider}, $backend_vars->{VAGRANT_PROVIDER}, 'Backend variable matches provider class variable');
+ 
+-    $expected_spew_str = undef;
++    $expected_spurt_str = undef;
+ };
+ 
+ subtest 'Vagrantfile for the virtualbox provider' => sub {
+@@ -139,7 +139,7 @@ subtest 'Vagrantfile for the virtualbox provider' => sub {
+     $backend_vars->{QEMUCPUS} = 18;
+     $backend_vars->{QEMURAM} = 2042;
+ 
+-    $expected_spew_str = <<'END';
++    $expected_spurt_str = <<'END';
+ Vagrant.configure("2") do |config|
+   config.vm.box = "barBaz"
+   config.vm.synced_folder ".", "/vagrant", disabled: true
+@@ -153,7 +153,7 @@ END
+     is($virtualbox_backend->{box_name}, $backend_vars->{VAGRANT_BOX}, 'Backend variable matches box_name class variable');
+     is($virtualbox_backend->{provider}, $backend_vars->{VAGRANT_PROVIDER}, 'Backend variable matches provider class variable');
+ 
+-    $expected_spew_str = undef;
++    $expected_spurt_str = undef;
+ };
+ 
+ subtest 'Vagrantfile with a box url' => sub {
+@@ -164,7 +164,7 @@ subtest 'Vagrantfile with a box url' => sub {
+     $backend_vars->{QEMURAM} = 1024;
+ 
+ 
+-    $expected_spew_str = <<'END';
++    $expected_spurt_str = <<'END';
+ Vagrant.configure("2") do |config|
+   config.vm.box = "Leap-15.2.x86_64"
+   config.vm.box_url = "http://download.opensuse.org/distribution/leap/15.2/appliances/boxes/Leap-15.2.x86_64.json"
+@@ -181,7 +181,7 @@ END
+     is($provider_with_url->{provider}, $backend_vars->{VAGRANT_PROVIDER}, 'Backend variable matches provider class variable');
+     is($provider_with_url->{box_url}, $backend_vars->{VAGRANT_BOX_URL}, 'Backend variable matches box_url class variable');
+ 
+-    $expected_spew_str = undef;
++    $expected_spurt_str = undef;
+     $backend_vars->{VAGRANT_BOX_URL} = undef;
+ };
+ 
+@@ -216,7 +216,7 @@ subtest 'Vagrantfile with a box file existing in VAGRANT_ASSETDIR' => sub {
+     $backend_vars->{QEMUCPUS} = 1;
+     $backend_vars->{QEMURAM} = 1024;
+ 
+-    $expected_spew_str = <<END;
++    $expected_spurt_str = <<END;
+ Vagrant.configure("2") do |config|
+   config.vm.box = "$box_file"
+   config.vm.synced_folder ".", "/vagrant", disabled: true
+@@ -231,7 +231,7 @@ END
+     like($local_file_backend->{box_name}, qr/$backend_vars->{VAGRANT_BOX}/, 'Backend variable matches box_name class variable');
+     is($local_file_backend->{provider}, $backend_vars->{VAGRANT_PROVIDER}, 'Backend variable matches provider class variable');
+ 
+-    $expected_spew_str = undef;
++    $expected_spurt_str = undef;
+     $backend_vars->{ASSETDIR} = undef;
+     $backend_vars->{VAGRANT_BOX} = "foobar";
+ 
+diff --git a/t/34-git.t b/t/34-git.t
+index 8855a45..4cfa915 100755
+--- a/t/34-git.t
++++ b/t/34-git.t
+@@ -175,7 +175,7 @@ subtest 'cloning with caching' => sub {
+         # pretend we have made other Git checkouts
+         my $fake_checkout_relative1 = path('foo');
+         my $fake_checkout1 = $git_cache_dir->child('foo')->make_path;
+-        $fake_checkout1->child('some-file')->spew('This file is 27 bytes long.');
++        $fake_checkout1->child('some-file')->spurt('This file is 27 bytes long.');
+         my $fake_checkout_relative2 = path('bar');
+         my $fake_checkout2 = $git_cache_dir->child('bar')->make_path;
+ 
+diff --git a/t/99-full-stack.t b/t/99-full-stack.t
+index 1d80051..c6f2d52 100755
+--- a/t/99-full-stack.t
++++ b/t/99-full-stack.t
+@@ -29,7 +29,7 @@ chdir($pool_dir);
+ my $cleanup = scope_guard sub { chdir $Bin; undef $dir };
+ 
+ my $casedir = path($data_dir, 'tests');
+-path('vars.json')->spew(<<EOV);
++path('vars.json')->spurt(<<EOV);
+ {
+    "ARCH" : "i386",
+    "BACKEND" : "qemu",
+diff --git a/testapi.pm b/testapi.pm
+index b9434ac..1849852 100644
+--- a/testapi.pm
++++ b/testapi.pm
+@@ -1116,7 +1116,7 @@ sub save_tmp_file ($relpath, $content) {
+     my $path = hashed_string($relpath);
+ 
+     bmwqemu::log_call(path => $relpath);
+-    path($path)->spew($content);
++    path($path)->spurt($content);
+     return $path;
+ }
+ 
