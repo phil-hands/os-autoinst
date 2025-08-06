@@ -1,3 +1,9 @@
+os-autoinst (5.1753993900.1487e479-1) UNRELEASED; urgency=medium
+
+  * Update to new upstream version 5.1753993900.1487e479.
+
+ -- Philip Hands <phil@hands.com>  Wed, 06 Aug 2025 11:43:15 +0200
+
 os-autoinst (5.1751470028.ff900af2-1~fto12+2) bookworm-fasttrack; urgency=medium
 
   * crossbuild: make perl extension build use the host configuration
