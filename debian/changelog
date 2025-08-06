@@ -6,7 +6,7 @@ os-autoinst (5.1753993900.1487e479-1~fto12+1) bookworm-fasttrack; urgency=medium
   * Revert "Add support for lua test modules"
   * temporarily disable python tests (for bookworm)
 
- -- Philip Hands <phil@hands.com>  Wed, 06 Aug 2025 15:41:02 +0200
+ -- Philip Hands <phil@hands.com>  Wed, 06 Aug 2025 16:02:59 +0200
 
 os-autoinst (5.1751470028.ff900af2-1~fto12+2) bookworm-fasttrack; urgency=medium
 
