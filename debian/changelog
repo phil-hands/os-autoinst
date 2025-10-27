@@ -1,3 +1,9 @@
+os-autoinst (5.1753993900.1487e479-1) unstable; urgency=medium
+
+  * switch back to building for unstable
+
+ -- Philip Hands <phil@hands.com>  Mon, 27 Oct 2025 10:16:13 +0100
+
 os-autoinst (5.1753993900.1487e479-1~fto13+1) trixie-fasttrack; urgency=medium
 
   * rebuild for trixie-fasttrack
