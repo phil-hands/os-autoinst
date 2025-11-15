@@ -1,3 +1,9 @@
+os-autoinst (5.1753993900.1487e479-2) unstable; urgency=medium
+
+  * build-dep: libcrypt-dev (closes: 1102832)
+
+ -- Philip Hands <phil@hands.com>  Sat, 15 Nov 2025 07:52:15 +0100
+
 os-autoinst (5.1753993900.1487e479-1~bpo13+1) trixie-backports; urgency=medium
 
   * Rebuild for trixie-backports.
