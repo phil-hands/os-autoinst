@@ -1,4 +1,4 @@
 version=4
-opts="mode=git, pretty=4.6.%ct.%h" \
+opts="mode=git, pretty=5.%ct.%h" \
    https://github.com/os-autoinst/os-autoinst \
    HEAD debian uupdate
