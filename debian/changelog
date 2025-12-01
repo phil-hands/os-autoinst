@@ -1,3 +1,9 @@
+os-autoinst (5.1764330105.c5cfd48b-1) UNRELEASED; urgency=medium
+
+  * Update to new upstream version 5.1764330105.c5cfd48b.
+
+ -- Philip Hands <phil@hands.com>  Mon, 01 Dec 2025 11:36:22 +0100
+
 os-autoinst (5.1753993900.1487e479-2) unstable; urgency=medium
 
   * build-dep: libcrypt-dev (closes: 1102832)
