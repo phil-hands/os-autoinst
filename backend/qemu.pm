@@ -99,6 +99,11 @@ sub eject_cd ($self, $args = {}) {
     $self->handle_qmp_command({execute => 'blockdev-remove-medium', arguments => {id => $id}});
 }
 
+sub disconnect_usb ($self, $args = {}) {
+    my $id = $args->{id} // 'usbstick-device';
+    $self->handle_qmp_command({execute => 'device_del', arguments => {id => $id}});
+}
+
 sub execute_qmp_command ($self, $args) { $self->handle_qmp_command($args->{query}) }
 
 sub cpu_stat ($self) {
@@ -271,7 +276,10 @@ sub _migrate_to_file ($self, %args) {
                 execute => 'migrate-set-parameters',
                 arguments => {
                     'multifd-channels' => $multifd_channels + 0,
-                    'direct-io' => Mojo::JSON->true,
+                    # With direct-io, migration on qa-power8-3 achieves 3.6 MB/s
+                    # and runs into a timeout, but with it turned off it's 4GB/s
+                    # (not a typo, 1000x faster!)
+                    'direct-io' => Mojo::JSON->false,
                     # Ensure slow dump times are not due to a transfer rate cap
                     'max-bandwidth' => $max_bandwidth + 0,
                 }
@@ -789,7 +797,6 @@ sub start_qemu ($self) {
     # misc
     my $arch_supports_boot_order = $vars->{UEFI} ? 0 : 1;    # UEFI/OVMF supports ",bootindex=N", but not "-boot order=X"
     my $use_usb_kbd;
-    my $use_virtio_kbd;
 
     if (is_arm($arch) || is_riscv($arch)) {
         $arch_supports_boot_order = 0;
@@ -797,7 +804,6 @@ sub start_qemu ($self) {
     }
     elsif (is_s390x($arch)) {
         $arch_supports_boot_order = 0;
-        $use_virtio_kbd = 1;
     }
     elsif ($vars->{OFW}) {
         $use_usb_kbd = $self->qemu_params_ofw;
@@ -935,7 +941,8 @@ sub start_qemu ($self) {
                 die "unknown NICTYPE $vars->{NICTYPE}\n";
             }
             my $bootorder = $vars->{PXEBOOT} ? "bootindex=" . ($i + 1) : '';
-            sp('device', [qv "$vars->{NICMODEL} netdev=qanet$i mac=$nicmac[$i] $bootorder"]);
+            my $nicpciaddr = ($vars->{NICPCIADDR} && $vars->{NICTYPE} eq "user") ? sprintf(" bus=pci.0 addr=0x%x", $vars->{NICPCIADDR} + $i) : '';
+            sp('device', [qv "$vars->{NICMODEL} netdev=qanet$i mac=$nicmac[$i] $bootorder$nicpciaddr"]);
         }
 
         # Keep additional virtio _after_ Ethernet setup to keep virtio-net as eth0
@@ -955,7 +962,9 @@ sub start_qemu ($self) {
         }
         if ($vars->{NBF}) {
             die "Need variable WORKER_HOSTNAME\n" unless $vars->{WORKER_HOSTNAME};
-            sp('kernel', -e '/usr/share/ipxe/ipxe.lkrn' ? '/usr/share/ipxe/ipxe.lkrn' : '/usr/share/qemu/ipxe.lkrn');
+            my $ipxe_binary = $vars->{UEFI} ? 'ipxe-x86_64.efi' : 'ipxe.lkrn';
+            my $ipxe_binary_path = "/usr/share/ipxe/$ipxe_binary";
+            sp('kernel', -e $ipxe_binary_path ? $ipxe_binary_path : "/usr/share/qemu/$ipxe_binary");
             my $worker_ip = inet_ntoa(inet_aton($vars->{WORKER_HOSTNAME}));
             die "Unable to determine worker IP from WORKER_HOSTNAME\n" unless $worker_ip;
             sp('append', "dhcp && sanhook iscsi:${worker_ip}::3260:1:$vars->{NBF}", no_quotes => 1);
@@ -994,7 +1003,9 @@ sub start_qemu ($self) {
         }
 
         sp('device', 'usb-kbd') if $use_usb_kbd;
-        sp('device', 'virtio-keyboard') if $use_virtio_kbd;
+        # Enable virtio-keyboard by default on s390x qemu but not on others
+        # See https://progress.opensuse.org/issues/193258
+        sp('device', 'virtio-keyboard') if $vars->{QEMU_VIRTIO_KEYBOARD} // is_s390x($arch);
 
         sp("device", "canokey,file=canokey") if $vars->{FIDO2};
 

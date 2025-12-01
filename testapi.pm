@@ -28,8 +28,16 @@ use Time::Seconds;
 
 require bmwqemu;
 use constant OPENQA_LIBPATH => '/usr/share/openqa/lib';
+use constant DEFAULT_MAX_INTERVAL => 250;
 
-our @EXPORT = qw($realname $username $password $serialdev %cmd
+our @EXPORT = qw(
+
+  $realname get_realname set_realname
+  $username get_username set_username
+  $password get_password set_password
+
+  $serialdev get_serialdev set_serialdev
+  %cmd
 
   get_var get_required_var check_var set_var get_var_array check_var_array autoinst_url
 
@@ -52,7 +60,7 @@ our @EXPORT = qw($realname $username $password $serialdev %cmd
 
   wait_screen_change assert_screen_change wait_still_screen assert_still_screen wait_serial
   record_soft_failure record_info force_soft_failure
-  become_root x11_start_program ensure_installed eject_cd power
+  become_root x11_start_program ensure_installed eject_cd disconnect_usb power
 
   switch_network
   save_memory_dump freeze_vm resume_vm save_storage
@@ -901,7 +909,7 @@ sub _handle_script_run_ret {    # no:style:signatures
 
 =head2 assert_script_run
 
-  assert_script_run($cmd [, timeout => $timeout] [, fail_message => $fail_message] [,quiet => $quiet]);
+  assert_script_run($cmd [, timeout => $timeout] [, fail_message => $fail_message] [,quiet => $quiet] [,max_interval => $max_interval]);
 
 Positional mode (not suggested)
 
@@ -912,6 +920,10 @@ Run C<$cmd> via C<< $distri->script_run >> and C<die> unless it returns zero
 Use C<script_run> instead if C<$cmd> may fail.
 
 C<$fail_message> is returned in the die message if specified.
+
+C<$quiet> and C<$max_interval> are passed through to C<< $distri->script_run >>. In
+the default implementation, C<$quiet> is used to avoid recording serial_results.
+C<$max_interval> (1-250) controls typing speed (lower values mean slower typing).
 
 I<The C<script_run> implementation is distribution specific and not always available.
 For this to work correctly, it must return 0 if and only if C<$command> completes
@@ -929,18 +941,19 @@ sub assert_script_run {    # no:style:signatures
             # not change default timeout.
             timeout => 90,
             fail_message => '',
-            quiet => testapi::get_var('_QUIET_SCRIPT_CALLS')
+            quiet => testapi::get_var('_QUIET_SCRIPT_CALLS'),
+            max_interval => DEFAULT_MAX_INTERVAL
         }, ['timeout', 'fail_message'], @_);
 
     bmwqemu::log_call(cmd => $cmd, %args);
-    my $ret = $distri->script_run($cmd, timeout => $args{timeout}, quiet => $args{quiet});
+    my $ret = $distri->script_run($cmd, timeout => $args{timeout}, quiet => $args{quiet}, max_interval => $args{max_interval});
     _handle_script_run_ret($ret, $cmd, %args);
     return;
 }
 
 =head2 script_run
 
-  script_run($cmd [, timeout => $timeout] [, output => ''] [, quiet => $quiet]);
+  script_run($cmd [, timeout => $timeout] [, output => ''] [, quiet => $quiet] [,max_interval => $max_interval]);
 
 Positional mode (not suggested)
 
@@ -952,6 +965,10 @@ execution to complete.
 
 C<$output> can be used as an explanatory text that will be displayed with the execution of
 the command.
+
+C<$quiet> and C<$max_interval> are passed through to C<< $distri->script_run >>. In
+the default implementation, C<$quiet> is used to avoid recording serial_results.
+C<$max_interval> (1-250) controls typing speed (lower values mean slower typing).
 
 C<script_run> will throw an exception if the timeout has expired.
 
@@ -971,7 +988,8 @@ sub script_run {    # no:style:signatures
         {
             timeout => $bmwqemu::default_timeout,
             output => '',
-            quiet => testapi::get_var('_QUIET_SCRIPT_CALLS')
+            quiet => testapi::get_var('_QUIET_SCRIPT_CALLS'),
+            max_interval => DEFAULT_MAX_INTERVAL
         }, ['timeout'], @_);
 
     bmwqemu::log_call(cmd => $cmd, %args);
@@ -1383,7 +1401,7 @@ sub type_string {    # no:style:signatures
         return;
     }
 
-    my $max_interval = $args{max_interval} // 250;
+    my $max_interval = $args{max_interval} // DEFAULT_MAX_INTERVAL;
     my $wait = $args{wait_screen_change} // 0;
     my $wait_still = $args{wait_still_screen} // 0;
     my $wait_timeout = $args{timeout} // 30;
@@ -1878,6 +1896,19 @@ sub eject_cd (%nargs) {
     query_isotovideo(backend_eject_cd => \%nargs);
 }
 
+=head2 disconnect_usb
+
+  disconnect_usb;
+
+if backend supports it, disconnect the USB stick (or other device specified by id)
+
+=cut
+
+sub disconnect_usb (%nargs) {
+    bmwqemu::log_call(%nargs);
+    query_isotovideo(backend_disconnect_usb => \%nargs);
+}
+
 =head2 switch_network
 
   switch_network network_enabled => $boolean, [network_link_name => $string];
@@ -2249,5 +2280,57 @@ sub backend_get_wait_still_screen_on_here_doc_input () {
     $ret = query_isotovideo('backend_get_wait_still_screen_on_here_doc_input', {}) unless defined($ret);
     return get_var(_WAIT_STILL_SCREEN_ON_HERE_DOC_INPUT => $ret);
 }
+
+=head2 get_username, set_username
+
+    my $old = get_username;
+    set_username($new);
+
+Wrapper around the exported C<$username> variable.
+
+=cut
+
+sub get_username () { $username }
+
+sub set_username ($new) { $username = $new }
+
+=head2 get_realname, set_realname
+
+    my $old = get_realname;
+    set_realname($new);
+
+Wrapper around the exported C<$realname> variable.
+
+=cut
+
+sub get_realname () { $realname }
+
+sub set_realname ($new) { $realname = $new }
+
+=head2 get_password, set_password
+
+    my $old = get_password;
+    set_password($new);
+
+Wrapper around the exported C<$password> variable.
+
+=cut
+
+sub get_password () { $password }
+
+sub set_password ($new) { $password = $new }
+
+=head2 get_serialdev, set_serialdev
+
+    my $old = get_serialdev;
+    set_serialdev($new);
+
+Wrapper around the exported C<$serialdev> variable.
+
+=cut
+
+sub get_serialdev () { $serialdev }
+
+sub set_serialdev ($new) { $serialdev = $new }
 
 1;

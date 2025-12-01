@@ -234,6 +234,13 @@ subtest 'eject_cd' => sub {
     $cmds = [];
 };
 
+subtest 'disconnect_usb' => sub {
+    disconnect_usb;
+    disconnect_usb device => 'foo';
+    is_deeply $cmds, [{cmd => 'backend_disconnect_usb'}, {cmd => 'backend_disconnect_usb', device => 'foo'}];
+    $cmds = [];
+};
+
 subtest 'switch_network' => sub {
     switch_network network_enabled => 0;
     is_deeply $cmds, [{cmd => 'backend_switch_network', network_enabled => 0}] or always_explain $cmds;
@@ -365,6 +372,26 @@ subtest 'script_run' => sub {
     $mock_testapi->redefine(wait_serial => 'XXXfoo-SCRIPT_FINISHEDXXX');
 
     throws_ok { background_script_run('foo') } qr/PID marker not found/, 'dies without PID marker';
+    $cmds = [];
+    $mock_testapi->redefine(hashed_string => 'XXX');
+    is(assert_script_run('true', max_interval => 1), undef, 'nothing happens on success (slow typing)');
+    is_deeply($cmds, [
+            {
+                text => 'true',
+                cmd => 'backend_type_string',
+                max_interval => 1
+            },
+            {
+                text => '; echo XXX-$?-',
+                cmd => 'backend_type_string',
+                max_interval => 1
+            },
+            {
+                text => "\n",
+                cmd => 'backend_type_string',
+                max_interval => 1
+            }
+    ]);
     $mock_testapi->unmock('wait_serial');
 };
 
@@ -568,15 +595,18 @@ subtest 'upload_logs' => sub {
     is_deeply($cmds, [
             {
                 text => 'curl --form upload=@/var/log/messages --form upname=basetest-messages http://localhost:4243/LookAtMeImAToken/uploadlog/messages',
-                cmd => 'backend_type_string'
+                cmd => 'backend_type_string',
+                max_interval => 250
             },
             {
                 text => '; echo XXX-$?-',
-                cmd => 'backend_type_string'
+                cmd => 'backend_type_string',
+                max_interval => 250
             },
             {
                 text => "\n",
-                cmd => 'backend_type_string'
+                cmd => 'backend_type_string',
+                max_interval => 250
             }
     ]);
     $cmds = [];
@@ -584,15 +614,18 @@ subtest 'upload_logs' => sub {
     is_deeply($cmds, [
             {
                 text => 'curl --form upload=@/var/log/messages --form upname=basetest-messages http://localhost:4243/LookAtMeImAToken/uploadlog/messages',
-                cmd => 'backend_type_string'
+                cmd => 'backend_type_string',
+                max_interval => 250
             },
             {
                 text => '; echo XXX-$?-',
-                cmd => 'backend_type_string'
+                cmd => 'backend_type_string',
+                max_interval => 250
             },
             {
                 text => "\n",
-                cmd => 'backend_type_string'
+                cmd => 'backend_type_string',
+                max_interval => 250
             }
     ]);
     delete $bmwqemu::vars{AUTOINST_URL_HOSTNAME};
@@ -1284,6 +1317,16 @@ subtest 'ensure_installed test' => sub {
     ensure_installed(['openQA', 'os-autoinst-devel']);
     $bmwqemu::vars{DISTRI} = 'debian';
     ensure_installed(['openQA', 'os-autoinst-devel']);
+};
+
+subtest 'retrieve and change various global variables' => sub {
+    my $new = 'new value';
+    for my $func (qw(username realname password serialdev)) {
+        ok my $getter = testapi->can("get_$func"), "get_$func exists" or next;
+        ok my $setter = testapi->can("set_$func"), "set_$func exists" or next;
+        $setter->($new);
+        is $getter->(), $new, "get/set $func works";
+    }
 };
 
 done_testing;

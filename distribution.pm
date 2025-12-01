@@ -84,9 +84,27 @@ sub become_root ($self) {
     testapi::enter_cmd('cd /tmp');
 }
 
+=head 2 disable_key_repeat
+
+  disable_key_repeat()
+
+Disable the key repetition in a Linux tty. Needs to be called in each newly
+activated tty, e.g. in C<activate_console> in the distribution implementation.
+
+kbdrate can control the key repeat rate and delay but only if Linux controls
+the input stream. For this suggested way is to use "virtio-keyboard" which is
+enabled in os-autoinst by default. Alternatively set the Linux kernel parameter
+"atkbd.softrepeat=1".
+
+=cut
+
+sub disable_key_repeat ($self) {
+    testapi::enter_cmd('kbdrate -s -d99999');
+}
+
 =head2 script_run
 
-  script_run($cmd [, timeout => $timeout] [, output => $output] [,quiet => $quiet])
+  script_run($cmd [, timeout => $timeout] [, output => $output] [,quiet => $quiet] [,max_interval => $max_interval])
 
 Deprecated mode
 
@@ -102,6 +120,9 @@ Use C<output> to add a description or a comment of the $cmd.
 
 Use C<quiet> to avoid recording serial_results.
 
+Use C<max_interval> (1-250) to control the typing speed. Lower values mean slower
+typing.
+
 <Returns> exit code received from I<$cmd>, or C<undef> in case of C<not> waiting for I<$cmd>
 to return.
 
@@ -112,25 +133,26 @@ sub script_run ($self, $cmd, @args) {
         {
             timeout => $bmwqemu::default_timeout,
             output => '',
-            quiet => undef
+            quiet => undef,
+            max_interval => testapi::DEFAULT_MAX_INTERVAL
         }, ['timeout'], @args);
 
     if (testapi::is_serial_terminal) {
         testapi::wait_serial($self->{serial_term_prompt}, no_regex => 1, quiet => $args{quiet});
     }
-    testapi::type_string "$cmd";
+    testapi::type_string "$cmd", max_interval => $args{max_interval};
     if ($args{timeout} > 0) {
         die "Terminator '&' found in script_run call. script_run can not check script success. Use 'background_script_run' instead."
           if $cmd =~ qr/(?<!\\)&$/;
         my $str = testapi::hashed_string("SR" . $cmd . $args{timeout});
         my $marker = "; echo $str-\$?-" . ($args{output} ? "Comment: $args{output}" : '');
         if (testapi::is_serial_terminal) {
-            testapi::type_string($marker);
+            testapi::type_string($marker, max_interval => $args{max_interval});
             testapi::wait_serial($cmd . $marker, no_regex => 1, quiet => $args{quiet}, buffer_size => length($cmd) + 128);
-            testapi::type_string("\n");
+            testapi::type_string("\n", max_interval => $args{max_interval});
         }
         else {
-            testapi::type_string "$marker > /dev/$testapi::serialdev\n";
+            testapi::type_string "$marker > /dev/$testapi::serialdev\n", max_interval => $args{max_interval};
         }
         my $res = testapi::wait_serial(qr/$str-\d+-/, timeout => $args{timeout}, quiet => $args{quiet});
         return unless $res;

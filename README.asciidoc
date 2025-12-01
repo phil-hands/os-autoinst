@@ -192,6 +192,10 @@ Issues are tracked on https://progress.opensuse.org/projects/openqav3/.
 For an overview of the architecture, see
 link:doc/architecture.md[doc/architecture.md].
 
+Additionally the AI generated os-autoinst deepwiki can provide a good overview
+about the complete project but without a guarantee for correctness:
+https://deepwiki.com/os-autoinst/os-autoinst
+
 === Rules for commits
 
 * Every commit is checked by our CI system as soon as you create a pull request

@@ -2,9 +2,9 @@
 set -euo pipefail
 instances="${instances:-20}"
 bridge="${bridge:-"br1"}"
-default_ethernet=$(ip -json route show default | jq -r '.[]|.dev')
-ethernet="${ethernet:-"$default_ethernet"}"
+ethernet="${ethernet:-""}"
 zone="${zone:-"trusted"}"
+firewall="${firewall:-"nftables"}"
 
 # Set the MTU of the bridge interface according to https://docs.openvswitch.org/en/latest/faq/issues
 # * See https://progress.opensuse.org/issues/151310
@@ -41,33 +41,80 @@ ensure_ip_forwarding() {
 
 install_packages() {
     command -v retry > /dev/null || zypper -n in retry
-    retry -e -s 30 -r 7 -- sh -c "zypper ref && zypper -n in openvswitch os-autoinst-openvswitch firewalld libcap-progs"
+    pkgs=(openvswitch os-autoinst-openvswitch firewalld libcap-progs)
+    [[ $network == NetworkManager ]] && pkgs+=(NetworkManager-ovs)
+    rpm -q ${pkgs[*]} > /dev/null || retry -e -s 30 -r 7 -- sh -c "zypper ref && zypper -n in ${pkgs[*]}"
 }
 
-configure_firewall() {
+configure_firewalld() {
+    echo "Now configuring firewalld..."
     systemctl enable --now firewalld
     default_zone=$(firewall-cmd --get-default-zone)
+    echo "- default_zone=$default_zone"
+    echo "- Creating isotovideo firewall service"
     firewall-cmd --permanent --get-services | grep -q isotovideo && firewall-cmd --permanent --delete-service=isotovideo
     firewall-cmd --permanent --new-service isotovideo
     for i in $(seq 1 "$instances"); do firewall-cmd --permanent --service=isotovideo --add-port=$((i * 10 + 20003))/tcp; done
     firewall-cmd --permanent --zone="$zone" --add-service=isotovideo
     if [[ $default_zone != "$zone" ]]; then
+        echo "- Setting new default_zone=$zone"
         firewall-cmd -q --permanent --remove-interface="$ethernet" --zone="$default_zone"
         firewall-cmd --set-default-zone="$zone"
     fi
-    cat > /etc/firewalld/zones/"$zone".xml << EOF
-<?xml version="1.0" encoding="utf-8"?>
-<zone target="ACCEPT">
-  <short>"${zone^}"</short>
-  <description>All network connections are accepted.</description>
-  <service name="isotovideo"/>
-  <interface name="$bridge"/>
-  <interface name="ovs-system"/>
-  <interface name="$ethernet"/>
-  <masquerade/>
-</zone>
-EOF
+    for itf in "$bridge" "ovs-system" "$ethernet"; do
+        echo "- Adding network interface $itf to zone $zone"
+        firewall-cmd -q --permanent --remove-interface="$itf" || :
+        firewall-cmd --permanent --zone="$zone" --add-interface="$itf"
+    done
+    if ! firewall-cmd -q --permanent --query-masquerade --zone="$zone"; then
+        echo "- Enabling masquerading for zone $zone"
+        firewall-cmd --permanent --add-masquerade --zone="$zone"
+    fi
     systemctl restart firewalld
+    echo "DONE configuring firewalld!"
+}
+
+configure_nftables() {
+    rpm -q firewalld && systemctl disable --now firewalld
+    cat > /etc/systemd/system/nftables.service << EOF
+[Unit]
+Description=Apply firewall rules from /etc/firewall.nft
+After=network-online.target
+Wants=network-online.target
+Conflicts=firewalld.service
+
+[Install]
+WantedBy=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=true
+ExecStart=/usr/sbin/nft -f /etc/firewall.nft
+ExecStop=/usr/sbin/nft flush ruleset
+EOF
+    cat > /etc/firewall.nft << EOF
+#!/usr/sbin/nft -f
+
+# dump with "nft --stateless list ruleset"
+
+flush ruleset
+
+EOF
+    for proto in ip ip6; do
+        cat >> /etc/firewall.nft << EOF
+table $proto nat {
+    chain postrouting {
+        type nat hook postrouting priority 100; policy accept;
+        oifname "$ethernet" masquerade
+        oifname "$bridge" masquerade
+        oifname "ovs-system" masquerade
+    }
+}
+
+EOF
+    done
+    systemctl daemon-reload
+    systemctl enable --now nftables
 }
 
 create_gre_preup_script() {
@@ -91,7 +138,7 @@ setup_multi_machine_with_networkmanager() {
     # Create bridge, port and interface connection
     nmcli con add type ovs-bridge con.int "$bridge"
     nmcli con add type ovs-port con.int "$bridge" con.master "$bridge"
-    nmcli con add type ovs-interface con.int "$bridge" con.master "$bridge" ipv4.method manual ipv4.address 10.0.2.2/15 ethernet.mtu "$mtu" con.zone "$zone"
+    nmcli con add type ovs-interface con.int "$bridge" con.master "$bridge" ipv4.method manual ipv4.address 10.0.2.2/15 ipv6.method manual ipv6.address fec0::2/63 ethernet.mtu "$mtu" con.zone "$zone"
     # Create tap interfaces
     for i in 0 $(
         seq 1 "$instances"
@@ -111,6 +158,7 @@ setup_multi_machine_with_wicked() {
     cat > "/etc/sysconfig/network/ifcfg-$bridge" << EOF
 BOOTPROTO='static'
 IPADDR='10.0.2.2/15'
+IPADDR_1='fec0::2/63'
 STARTMODE='auto'
 ZONE="$zone"
 OVS_BRIDGE='yes'
@@ -145,6 +193,10 @@ configure_openvswitch() {
     systemctl restart openvswitch os-autoinst-openvswitch
 }
 
+determine_ethernet_interface() {
+    ethernet=${ethernet:-$(ip -json route show default | jq -r 'sort_by(.metric)|.[0].dev')}
+}
+
 main() {
     network=$(basename -s.service "$(readlink /etc/systemd/system/network.service)")
     if [[ -z "${network}" ]]; then
@@ -157,7 +209,12 @@ main() {
     }
     ensure_ip_forwarding
     install_packages
-    configure_firewall
+    determine_ethernet_interface
+    if [[ "${firewall}" == "firewalld" ]]; then
+        configure_firewalld
+    else
+        configure_nftables
+    fi
     systemctl enable --now openvswitch
     case "$network" in
         wicked)

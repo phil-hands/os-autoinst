@@ -113,6 +113,20 @@ subtest 'eject cd' => sub {
     is_deeply $called{handle_qmp_command}[1], \%custom_remove_params, 'blockdev-remove-medium called with custom parameters';
 };
 
+subtest 'disconnect_usb' => sub {
+    my %default_delete_params = (execute => 'device_del', arguments => {id => 'usbstick-device'});
+    my %custom_delete_params = (execute => 'device_del', arguments => {id => 'usb1'});
+
+    $called{handle_qmp_command} = undef;
+    $backend->disconnect_usb;
+    is_deeply $called{handle_qmp_command}[0], \%default_delete_params, 'device_del called with correct defaults';
+    $called{handle_qmp_command} = undef;
+    $backend->disconnect_usb({id => 'usb1'});
+    is_deeply $called{handle_qmp_command}[0], \%custom_delete_params, 'device_del called with custom parameters';
+};
+
+
+
 subtest 'switch_network' => sub {
     my %switch_network_params = (arguments => {name => 'qanet0', up => Mojo::JSON->false}, execute => 'set_link');
     $called{handle_qmp_command} = undef;
@@ -303,9 +317,9 @@ subtest qemu_tpm_option => sub {
 
 subtest s390x_options => sub {
     my $cmdline = qemu_cmdline(ARCH => 's390x', QEMU_VIDEO_DEVICE => 'virtio-gpu', OFW => 0);
+    like $cmdline, qr/-device virtio-keyboard/, '-device virtio-keyboard option added by default';
     like $cmdline, qr/-device virtio-gpu,edid=on/, '-device virtio-gpu,edid=on option added';
     unlike $cmdline, qr/-boot.*/, '-boot options not added';
-    like $cmdline, qr/-device virtio-keyboard/, '-device virtio-keyboard option added';
     unlike $cmdline, qr/(audiodev|soundhw)/, 'audio options not added';
     unlike $cmdline, qr/isa-fdc.fdtypeA=none/, 'isa-fdc.fdtypeA=none option is not added';
     like $cmdline, qr/-device virtio-rng/, '-device virtio-rng option added';
@@ -389,7 +403,7 @@ subtest 'migration to file_qemu9' => sub {
         {execute => 'migrate-set-capabilities', arguments => {capabilities => [{capability => 'events', state => Mojo::JSON->true}]}},
         {execute => 'migrate-set-capabilities', arguments => {capabilities => [{capability => 'multifd', state => Mojo::JSON->true}]}},
         {execute => 'migrate-set-capabilities', arguments => {capabilities => [{capability => 'mapped-ram', state => Mojo::JSON->true}]}},
-        {execute => 'migrate-set-parameters', arguments => {'multifd-channels' => 2, 'direct-io' => Mojo::JSON->true, 'max-bandwidth' => '9223372036854775807'}},
+        {execute => 'migrate-set-parameters', arguments => {'multifd-channels' => 2, 'direct-io' => Mojo::JSON->false, 'max-bandwidth' => '9223372036854775807'}},
         {execute => 'getfd', arguments => {fdname => 'dumpfd'}},
         {execute => 'stop'},
         {execute => 'migrate', arguments => {uri => 'file:dumpfd'}}
@@ -486,7 +500,7 @@ subtest 'saving memory dump qemu9' => sub {
         },
         {
             execute => 'migrate-set-parameters',
-            arguments => {'multifd-channels' => 2, 'direct-io' => Mojo::JSON->true, 'max-bandwidth' => '9223372036854775807'},
+            arguments => {'multifd-channels' => 2, 'direct-io' => Mojo::JSON->false, 'max-bandwidth' => '9223372036854775807'},
         },
         {execute => 'getfd', arguments => {fdname => 'dumpfd'}},
         {execute => 'stop'},
@@ -700,7 +714,7 @@ subtest 'special cases when starting QEMU' => sub {
     is $load_state, 1, 'load_state called once due to KEEPHDDS=1';
     my $qemu_params = Mojo::Collection->new(\@qemu_params)->flatten->join(' ');
     like $qemu_params, qr{smbios file=.*dmidata/hp_elitebook_820g1/smbios_type_1.bin}, 'smbios params present';
-    like $qemu_params, qr{kernel /usr/share/.*/ipxe.lkrn}, 'ipxe kernel param for NBF=1 present';
+    like $qemu_params, qr{kernel /usr/share/.*/ipxe.*}, 'ipxe kernel param for NBF=1 present';
     like $qemu_params, qr{menu=on,splash-time=\d+}, 'menu parameter present for BOOT_MENU=1';
     unlike $qemu_params, qr{order=}, 'order parameter not present despite BOOT_HDD_IMAGE=1 because UEFI=1';
     unlike $qemu_params, qr{\sbios}, 'bios parameter not present despite BIOS=1 because UEFI=1';
@@ -748,6 +762,12 @@ subtest 'special cases when starting QEMU' => sub {
         $process_mock->called_pos_ok(3, 'emit', 'emit called');
         $process_mock->called_args_pos_is(3, 2, 'cleanup', 'cleanup event emitted');
     }
+
+    $bmwqemu::vars{NICPCIADDR} = 19;
+    $bmwqemu::vars{NICTYPE} = 'user';
+    combined_like { $backend->start_qemu } qr{.*}s, 'invoked with NICPCIADDR';
+    $qemu_params = Mojo::Collection->new(\@qemu_params)->flatten->join(' ');
+    like $qemu_params, qr/bus=pci\.0 addr=0x13/, 'parameters for NICPCIADDR present';
 
     # set different parameters to test remaining cases
     @qemu_params = ();
