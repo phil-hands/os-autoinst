@@ -1,7 +1,7 @@
 #
 # spec file for package os-autoinst
 #
-# Copyright 2018 SUSE LLC
+# Copyright SUSE LLC and contributors
 #
 # All modifications and additions to the file contributed by third parties
 # remain the property of their copyright owners, unless otherwise agreed
@@ -12,7 +12,7 @@
 # license that conforms to the Open Source Definition (Version 1.9)
 # published by the Open Source Initiative.
 
-# Please submit bugfixes or comments via http://bugs.opensuse.org/
+# Please submit bugfixes or comments via https://bugs.opensuse.org/
 #
 
 
@@ -22,7 +22,7 @@ Release:        0
 Summary:        OS-level test automation
 License:        GPL-2.0-or-later
 Group:          Development/Tools/Other
-Url:            https://github.com/os-autoinst/os-autoinst
+URL:            https://github.com/os-autoinst/os-autoinst
 Source0:        %{name}-%{version}.tar.xz
 %{perl_requires}
 %define opencv_require pkgconfig(opencv4)
@@ -67,11 +67,15 @@ Source0:        %{name}-%{version}.tar.xz
 %bcond_with black
 %endif
 # SLE is missing Python and Lua support requirements
+# older openSUSE versions are missing requirements for Lua support
 %if 0%{?is_opensuse}
 %bcond_without python_support
-%bcond_without lua_support
 %else
 %bcond_with python_support
+%endif
+%if 0%{?is_opensuse} && (0%{?suse_version} >= 1600 || 0%{?sle_version} >= 150600)
+%bcond_without lua_support
+%else
 %bcond_with lua_support
 %endif
 %if %{with python_support}
@@ -118,8 +122,14 @@ Source0:        %{name}-%{version}.tar.xz
 %define test_version_only_requires perl(Mojo::IOLoop::ReadWriteProcess) >= 0.28
 # The following line is generated from dependencies.yaml
 %define test_requires %build_requires %lua_support_requires %ocr_requires %python_support_requires %spellcheck_requires %test_base_requires %test_non_s390_requires %yamllint_requires ffmpeg python3-Pillow-tk
+%ifnarch s390x
 # The following line is generated from dependencies.yaml
-%define devel_requires %python_style_requires %test_requires ShellCheck file perl(Code::TidyAll) perl(Devel::Cover) perl(Module::CPANfile) perl(Perl::Tidy) perl(Template::Toolkit) perl(Test::CheckGitStatus) sed shfmt
+%define devel_non_s390_requires ShellCheck
+%else
+%define devel_non_s390_requires %{nil}
+%endif
+# The following line is generated from dependencies.yaml
+%define devel_requires %devel_non_s390_requires %python_style_requires %test_requires file perl(Code::TidyAll) perl(Devel::Cover) perl(Module::CPANfile) perl(Perl::Tidy) perl(Template::Toolkit) perl(Test::CheckGitStatus) sed shfmt
 %define s390_zvm_requires /usr/bin/xkbcomp /usr/bin/Xvnc x3270 icewm xterm xterm-console xdotool fonts-config mkfontdir mkfontscale openssh-clients
 %define ipmi_requires ipmitool
 %define qemu_requires qemu-tools e2fsprogs
@@ -130,9 +140,9 @@ Requires:       %main_requires
 %if %{with ocr}
 Recommends:     tesseract-ocr
 %endif
+Recommends:     %qemu_requires
 Recommends:     dumponlyconsole %s390_zvm_requires
 Recommends:     qemu >= 4.0.0
-Recommends:     %qemu_requires
 %if %{with python_support}
 # Optional dependency for Python test API support
 Recommends:     %python_support_requires
@@ -182,18 +192,18 @@ This package contains openvswitch support for os-autoinst.
 %package qemu-kvm
 Summary:        Convenience package providing os-autoinst+qemu-kvm
 Group:          Development/Tools/Other
+Requires:       %qemu_requires
 Requires:       os-autoinst
 Requires:       qemu-kvm >= 4.0.0
-Requires:       %qemu_requires
 
 %description qemu-kvm
 
 %package qemu-x86
 Summary:        Convenience package providing os-autoinst+qemu-x86
 Group:          Development/Tools/Other
+Requires:       %qemu_requires
 Requires:       os-autoinst
 Requires:       qemu-x86 >= 4.0.0
-Requires:       %qemu_requires
 
 %description qemu-x86
 Convenience package providing os-autoinst and qemu-x86 dependencies.
@@ -212,8 +222,8 @@ Convenience package providing os-autoinst and swtpm dependencies.
 %package s390-deps
 Summary:        Convenience package providing os-autoinst + s390 worker jumphost deps
 Group:          Development/Tools/Other
-Requires:       os-autoinst
 Requires:       %s390_zvm_requires
+Requires:       os-autoinst
 
 %description s390-deps
 Convenience package providing os-autoinst + s390 worker jumphost dependencies.
@@ -221,13 +231,12 @@ Convenience package providing os-autoinst + s390 worker jumphost dependencies.
 %package ipmi-deps
 Summary:        Convenience package providing os-autoinst + ipmi worker jumphost deps
 Group:          Development/Tools/Other
-Requires:       os-autoinst
 Requires:       %ipmi_requires
+Requires:       os-autoinst
 
 %description ipmi-deps
 Convenience package providing os-autoinst + ipmi worker jumphost dependencies.
 %endif
-
 
 %prep
 %setup -q
@@ -254,6 +263,10 @@ rm t/02-test_ocr.t
 %if 0%{?qemu_user_space_build}
 # qemu emulation always starts a separate thread
 rm t/28-signalblocker.t
+%endif
+%ifarch aarch64
+# https://progress.opensuse.org/issues/194359
+rm -f t/28-signalblocker.t
 %endif
 
 %build
@@ -358,11 +371,14 @@ fi
 %endif
 %ifarch x86_64
 %files qemu-kvm
+
 %files qemu-x86
 %endif
+
 %files swtpm
 %if %{with deps_package}
 %files s390-deps
+
 %files ipmi-deps
 %endif
 
