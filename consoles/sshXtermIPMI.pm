@@ -16,13 +16,13 @@ sub start_sol ($self) {
     my $testapi_console = $self->{testapi_console};
 
     my @command = $self->backend->ipmi_cmdline;
-    push(@command, qw(sol activate));
+    push @command, qw(sol activate);
     my $serial = $self->{args}->{serial};
-    my $cstr = join(' ', @command);
+    my $cstr = join ' ', @command;
 
     # Try to deactivate IPMI SOL before activate
     # IPMI response like SOL payload already de-activated is expected
-    try { $self->backend->ipmitool("sol deactivate") }
+    try { $self->backend->ipmitool('sol deactivate') }
     catch ($e) { die "Unexpected IPMI response: $e" unless $e =~ /SOL payload already de-activated/ }
     $self->{xterm_pid} = $self->callxterm($cstr, "ipmitool:$testapi_console");
 }
@@ -37,7 +37,7 @@ sub activate ($self) {
 sub reset ($self) {
     # Deactivate sol connection if it is activated
     if ($self->{activated}) {
-        $self->backend->ipmitool("sol deactivate");
+        $self->backend->ipmitool('sol deactivate');
         $self->{activated} = 0;
     }
     return;

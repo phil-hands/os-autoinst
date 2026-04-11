@@ -29,7 +29,9 @@ my $fail_severity = {
     canceled => 800
 };
 
-# enable strictures and warnings in all tests globally but allow signatures
+# enable modern Perl features in code consuming this module via `use basetest;`
+# note: This does NOT cover `use base 'basetest';`, see https://perldoc.perl.org/base#DESCRIPTION. Hence the use
+#       of `use Mojo::Base 'basetest', -signatures;` is still recommended in the documentation.
 sub import ($self, @) {
     strict->import;
     warnings->import;
@@ -71,32 +73,11 @@ This code is run during test.
 
 Return false if the test should be skipped.
 
-By default it checks the test name and fullname against a comma-separated
-blocklist in C<EXCLUDE_MODULES> variable and returns false if it is found there.
-
-If C<INCLUDE_MODULES> is set it will only return true for modules matching the
-passlist specified in a comma-separated list in C<EXCLUDE_MODULES> matching
-either test name or fullname.
-
-C<EXCLUDE_MODULES> has precedence over C<INCLUDE_MODULES> and can be combined
-to blocklist test modules from the passlist specified in C<INCLUDE_MODULES>.
-
 Can eg. check vars{BIGTEST}, vars{LIVETEST}
 
 =cut
 
 sub is_applicable ($self) {
-    if ($bmwqemu::vars{EXCLUDE_MODULES}) {
-        my %excluded = map { $_ => 1 } split(/\s*,\s*/, $bmwqemu::vars{EXCLUDE_MODULES});
-
-        return 0 if $excluded{$self->{class}};
-        return 0 if $excluded{$self->{fullname}};
-    }
-    if ($bmwqemu::vars{INCLUDE_MODULES}) {
-        my %included = map { $_ => 1 } split(/\s*,\s*/, $bmwqemu::vars{INCLUDE_MODULES});
-
-        return 0 unless ($included{$self->{class}} || $included{$self->{fullname}});
-    }
     return 1;
 }
 
@@ -105,6 +86,7 @@ sub is_applicable ($self) {
 Return a hash of flags that are either there or not
 
   'fatal'          - abort whole test suite if this fails (and set overall state 'failed')
+  'always_run'      - requests that a test module is always executed regardless if a previous test module is set to 'fatal'
   'ignore_failure' - if this module fails, it will not affect the overall result at all
   'milestone'      - after this test succeeds, update 'lastgood'
   'no_rollback'     - don't roll back to 'lastgood' snapshot if this fails
@@ -137,7 +119,7 @@ Create a media fragment time from a given framenumber
 =cut
 
 sub _framenumber_to_timerange ($frame) {
-    return defined($frame) ? [sprintf("%.2f", $frame / 24.0), sprintf("%.2f", ($frame + 1) / 24.0)] : undef;
+    return defined($frame) ? [sprintf('%.2f', $frame / 24.0), sprintf '%.2f', ($frame + 1) / 24.0] : undef;
 }
 
 sub record_screenmatch ($self, $img, $match, $tags = [], $failed_needles = [], $frame = undef) {
@@ -156,13 +138,13 @@ sub record_screenmatch ($self, $img, $match, $tags = [], $failed_needles = [], $
     };
 
     # make sure needle is blessed
-    my $foundneedle = bless $match->{needle}, "needle";
+    my $foundneedle = bless $match->{needle}, 'needle';
 
     # When the needle has the workaround property,
     # mark the result as dent and increase the dents
     if (my $workaround = $foundneedle->has_property('workaround')) {
         $result->{dent} = 1;
-        $result->{result} = "softfail";
+        $result->{result} = 'softfail';
 
         # write a test result file
         my $reason = $foundneedle->get_property_value('workaround');
@@ -178,7 +160,7 @@ sub record_screenmatch ($self, $img, $match, $tags = [], $failed_needles = [], $
     }
     $result->{needles} = $candidates if $candidates;
 
-    my $fn = join('/', bmwqemu::result_dir(), $result->{screenshot});
+    my $fn = join '/', bmwqemu::result_dir(), $result->{screenshot};
     $img->write_with_thumbnail($fn);
 
     $self->{result} ||= 'ok';
@@ -235,7 +217,7 @@ sub record_screenfail ($self, %args) {
     $result->{needles} = \@candidates if @candidates;
     $result->{tags} = [@$tags] if $tags;    # make a copy
 
-    my $fn = join('/', bmwqemu::result_dir(), $result->{screenshot});
+    my $fn = join '/', bmwqemu::result_dir(), $result->{screenshot};
     $img->write_with_thumbnail($fn);
 
     $self->{result} = $overall if $overall;
@@ -288,7 +270,7 @@ sub skip_if_not_running ($self) {
 
 sub timeout_screenshot ($self) {
     my $n = ++$self->{timeoutcounter};
-    $self->take_screenshot(sprintf("timeout-%02i", $n));
+    $self->take_screenshot(sprintf 'timeout-%02i', $n);
 }
 
 sub pre_run_hook ($self) {
@@ -328,7 +310,7 @@ sub execution_time ($now) { time - $now }
 sub compute_test_execution_time ($self) {
     # Set the execution time for a general time spent
     $self->{execution_time} = execution_time($self->{test_start_time});
-    bmwqemu::modstate(sprintf("finished %s %s (runtime: %d s)", $self->{name}, $self->{category}, $self->{execution_time}));
+    bmwqemu::modstate(sprintf 'finished %s %s (runtime: %d s)', $self->{name}, $self->{category}, $self->{execution_time});
 }
 
 sub runtest ($self) {
@@ -402,7 +384,7 @@ sub save_test_result ($self) {
     $result->{extra_test_results} = $self->{extra_test_results} if $self->{extra_test_results};
 
     # be aware that $name has to be unique within one job (also assumed in several other places)
-    my $fn = bmwqemu::result_dir() . sprintf("/result-%s.json", $self->{name});
+    my $fn = bmwqemu::result_dir() . sprintf '/result-%s.json', $self->{name};
     bmwqemu::save_json_file($result, $fn);
     return $result;
 }
@@ -418,9 +400,9 @@ sub _increment_test_count ($self, $max = $bmwqemu::vars{MAX_TEST_STEPS} // 50_00
     ++$self->{test_count};
 }
 
-sub next_resultname ($self, $type, $name = undef) {
+sub next_resultname ($self, $type, $name = undef, $inc = 1) {
     my $testname = $self->{name};
-    my $count = $self->_increment_test_count;
+    my $count = $inc ? $self->_increment_test_count : $self->{test_count};
     return $name ? "$testname-$count.$name.$type" : "$testname-$count.$type";
 }
 
@@ -510,7 +492,7 @@ sub record_testresult ($self, $result = undef, %args) {
     # add detail
     $self->_increment_test_count;
     my $detail = {result => $result};
-    push(@{$self->{details}}, $detail);
+    push @{$self->{details}}, $detail;
     return $detail;
 }
 
@@ -528,8 +510,8 @@ sub _result_add_screenshot ($self, $result) {
     $img = tinycv::from_ppm(decode_base64($img));
     return $result unless $img;
 
-    my $file_name = $self->next_resultname('png');
-    $img->write_with_thumbnail(join('/', bmwqemu::result_dir(), $file_name));
+    my $file_name = $self->next_resultname('png', undef, 0);
+    $img->write_with_thumbnail(join '/', bmwqemu::result_dir(), $file_name);
 
     $result->{screenshot} = $file_name;
     $result->{frametime} = _framenumber_to_timerange($rsp->{frame});
@@ -555,7 +537,7 @@ sub take_screenshot ($self, $res = undef) {
 
 sub capture_filename ($self) {
     die "audio capture already in progress. Stop it first!\n" if ($self->{wav_fn});
-    my $fn = sprintf('%s-%03d-captured.wav', $self->{name}, ++$self->{recording_number});
+    my $fn = sprintf '%s-%03d-captured.wav', $self->{name}, ++$self->{recording_number};
     $self->{wav_fn} = $fn;
     return $fn;
 }
@@ -583,10 +565,10 @@ sub verify_sound_image ($self, $imgpath, $mustmatch, $check) {
         my $foundneedle = $rsp->{found};
         $self->record_screenmatch($img, $foundneedle, [$mustmatch], $rsp->{candidates});
         my $lastarea = $foundneedle->{area}->[-1];
-        bmwqemu::fctres(sprintf("found %s, similarity %.2f @ %d/%d", $foundneedle->{needle}->{name}, $lastarea->{similarity}, $lastarea->{x}, $lastarea->{y}));
+        bmwqemu::fctres(sprintf 'found %s, similarity %.2f @ %d/%d', $foundneedle->{needle}->{name}, $lastarea->{similarity}, $lastarea->{x}, $lastarea->{y});
         return $foundneedle;
     }
-    bmwqemu::fctres(sprintf("failed to find %s", $mustmatch));
+    bmwqemu::fctres(sprintf 'failed to find %s', $mustmatch);
     my @needles_params = (img => $img, needles => $rsp->{candidates}, tags => [$mustmatch]);
     if ($check) {
         $self->record_screenfail(@needles_params, result => 'unk');
@@ -618,7 +600,7 @@ sub parse_serial_output_qemu ($self) {
     my $die = 0;
     my %regexp_matched;
     # loop line by line
-    for my $line (split(/^/, $serial)) {
+    for my $line (split /^/, $serial) {
         chomp $line;
         for my $regexp_table (@{$failures}) {
             my $regexp = $regexp_table->{pattern};
@@ -648,7 +630,7 @@ sub parse_serial_output_qemu ($self) {
             }
         }
     }
-    die "Got serial hard failure" if $die;
+    die 'Got serial hard failure' if $die;
     return;
 }
 

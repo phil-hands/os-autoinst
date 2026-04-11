@@ -17,14 +17,14 @@ sub screen ($self) { $self->{screen} }
 
 sub disable ($self) {
     return unless $self->{ssh};
-    bmwqemu::diag("Closing SSH connection with " . $self->{ssh}->hostname);
+    bmwqemu::diag('Closing SSH connection with ' . $self->{ssh}->hostname);
     $self->{ssh}->disconnect;
     $self->{ssh} = $self->{screen} = undef;
     return;
 }
 
 sub activate ($self) {
-    my $hostname = $self->{args}->{hostname} || die('we need a hostname to ssh to');
+    my $hostname = $self->{args}->{hostname} || die 'we need a hostname to ssh to';
     my $password = $self->{args}->{password} // $testapi::password;
     my $username = $self->{args}->{username} // 'root';
     my $use_ssh_agent = $self->{args}->{use_ssh_agent} // 0;
@@ -55,7 +55,7 @@ sub activate ($self) {
     $self->{screen} = consoles::ssh_screen->new(
         ssh_connection => $ssh,
         ssh_channel => $chan,
-        logfile => $self->{args}->{logfile} // "serial_terminal.txt"
+        logfile => $self->{args}->{logfile} // 'serial_terminal.txt'
     );
     $self->{ssh} = $ssh;
     return;

@@ -7,7 +7,7 @@
 # threads upfront.
 
 use Test::Most;
-use Mojo::Base -strict, -signatures;
+use Mojo::Base -signatures;
 
 use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
@@ -26,7 +26,7 @@ no warnings 'redefine';
 my $no_signal_blocker = $ENV{OS_AUTOINST_TEST_NO_SIGNAL_BLOCKER};
 
 # define a helper to find the number of threads spawned by this test
-sub thread_count () { scalar split("\n", qx{ps huH p $$}) }
+sub thread_count () { scalar split "\n", qx{ps huH p $$} }
 is(my $last_thread_count = thread_count, 1, 'initially one thread');
 
 # count SIGTERMs we receive; those handlers should work after creating/destroying the signal blocker
@@ -73,7 +73,7 @@ ok($received_sigterm > 0, "received SIGTERM $received_sigterm times; no crashes 
 
 $received_sigchld = 0;
 # 0 here means WIFEXITED and WEXITSTATUS == 0
-cmp_ok(system("true"), '==', 0, 'system returns exit status');
+cmp_ok(system('true'), '==', 0, 'system returns exit status');
 is($received_sigchld, 1, 'got SIGCHLD after system');
 
 cmp_ok(thread_count, '<=', $last_thread_count, 'still no new threads after sending signals');

@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 
 use Test::Most;
-use Mojo::Base -strict, -signatures;
+use Mojo::Base -signatures;
 
 use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
@@ -47,13 +47,16 @@ my @fake_extra_responses;
 # define 'write_with_thumbnail' to fake image
 sub write_with_thumbnail (@) { }
 
-sub fake_send_json ($to_fd, $cmd) { push(@$cmds, $cmd) }
+sub fake_send_json ($to_fd, $cmd) { push @$cmds, $cmd }
 
 sub fake_read_json ($fd) {
     my $lcmd = $cmds->[-1];
     my $cmd = $lcmd->{cmd};
     if ($cmd eq 'backend_wait_serial') {
         my $str = $lcmd->{regexp};
+        $str =~ s/\(\?\^.*?://;
+        $str =~ s/\)$//;
+        $str =~ s/\((.*?)\)/$1/g;
         $str =~ s,\\d\+(\\s\+\\S\+)?,$fake_exit,;
         return {ret => {matched => $fake_matched, string => $str}};
     }
@@ -402,7 +405,7 @@ sub assert_script_sudo_test ($waittime, $is_serial_terminal) {
     $mock_testapi->redefine(hashed_string => 'XXX');
     $mock_testapi->redefine(wait_serial => 'XXX-0-');
     $mock_testapi->redefine(is_serial_terminal => $is_serial_terminal);
-    $mock_testapi->redefine(script_sudo => sub { $script_sudo = "$_[0]"; return "XXX-0-" });
+    $mock_testapi->redefine(script_sudo => sub { $script_sudo = "$_[0]"; return 'XXX-0-' });
     is assert_script_sudo('echo foo', $waittime), undef, 'successful assertion of script_sudo (1)';
     is $script_sudo, 'echo foo', 'script_sudo called like expected(1)';
     is assert_script_sudo('bash', $waittime), undef, 'successful assertion of script_sudo (2)';
@@ -438,7 +441,7 @@ subtest 'check_assert_screen' => sub {
     $mock_testapi->redefine(_handle_found_needle => sub { return $_[0] });
 
     my $mock_tinycv = Test::MockModule->new('tinycv');
-    $mock_tinycv->redefine(from_ppm => sub : prototype($) { return bless({} => __PACKAGE__); });
+    $mock_tinycv->redefine(from_ppm => sub : prototype($) { return bless {} => __PACKAGE__ });
 
     throws_ok { assert_screen('') } qr/no tags specified/, 'error if tag(s) is falsy scalar';
     throws_ok { assert_screen([]) } qr/no tags specified/, 'error if tag(s) is empty array';
@@ -633,7 +636,7 @@ subtest 'upload_logs' => sub {
 };
 
 subtest 'script_sudo' => sub {
-    script_sudo "rm /boot/grub/menu.lst";
+    script_sudo 'rm /boot/grub/menu.lst';
     is_deeply($cmds, [
             {
                 text => "sudo rm /boot/grub/menu.lst; echo XXX > /dev/null\n",
@@ -654,7 +657,7 @@ subtest 'script_sudo' => sub {
             }
     ]);
     $cmds = [];
-    script_sudo("ls /", 0);
+    script_sudo('ls /', 0);
     is $cmds->[0]{text}, "sudo ls /\n", 'text argument of script_sudo matched';
     is_deeply $cmds->[0], {text => "sudo ls /\n", cmd => 'backend_type_string'}, 'sudo command is typed';
     ok $cmds->[2]{secret}, 'password is treated as secret';
@@ -666,13 +669,13 @@ subtest 'parse_extra_log' => sub {
     my $mock_testapi = Test::MockModule->new('testapi');
     $mock_testapi->define(parser => sub { $mock_parser });
     my $i = 0;
-    $mock_parser->fake_module("OpenQA::Parser", import => sub { $i++; });
+    $mock_parser->fake_module('OpenQA::Parser', import => sub { $i++; });
     $mock_parser->mock(write_output => sub { $i++; });
     $mock_parser->mock(write_test_result => sub { $i++; });
     $mock_parser->mock(tests => sub { $mock_parser });
     $mock_parser->mock(each => sub($self, $cb) { $_ = $mock_parser; $cb->() });
     $mock_parser->mock(to_openqa => sub { return {name => 'foo'} });
-    parse_junit_log "foo.log";
+    parse_junit_log 'foo.log';
     is $i, 3, 'Correct number of methods called';
     is_deeply($autotest::current_test->{extra_test_results}->[0], {name => 'foo', script => undef});
 };
@@ -713,7 +716,7 @@ subtest 'assert_and_click' => sub {
     ], 'assert_and_click succeeds and move to old mouse set') or always_explain $cmds;
 
     $cmds = [];
-    push(@areas, {x => 50, y => 60, w => 22, h => 20, click_point => {xpos => 5, ypos => 7}});
+    push @areas, {x => 50, y => 60, w => 22, h => 20, click_point => {xpos => 5, ypos => 7}};
     ok(assert_and_click('foo'));
     is_deeply($cmds->[1], {
             cmd => 'backend_mouse_set',
@@ -789,9 +792,9 @@ sub script_output_test ($is_serial_terminal) {
     $mock_testapi->redefine(is_serial_terminal => sub { return $is_serial_terminal });
 
     $mock_testapi->redefine(wait_serial => "XXXfoo\nSCRIPT_FINISHEDXXX-0-");
-    $bmwqemu::vars{'OFFLINE_SUT'} = 1;
+    $bmwqemu::vars{OFFLINE_SUT} = 1;
     is(script_output('echo foo'), 'foo', 'sucessfull retrieves output of script');
-    $bmwqemu::vars{'OFFLINE_SUT'} = 0;
+    $bmwqemu::vars{OFFLINE_SUT} = 0;
 
     $mock_testapi->redefine(wait_serial => 'SCRIPT_FINISHEDXXX-0-');
     is(script_output('foo'), '', 'calling script_output does not fail if script returns with success');
@@ -866,10 +869,10 @@ subtest 'validate_script_output' => sub {
     $mock_testapi->redefine(script_output => sub ($script, @args) { $arguments = {@args}; return '' });
     my @exp_args_list = (
         [123, proceed_on_failure => 1, type_command => 1, fail_message => 'fail_message'] => {%script_output_defaults, timeout => 123, proceed_on_failure => 1, type_command => 1},
-        [123, title => "FOO"] => {%script_output_defaults, timeout => 123},
-        [title => "FOO", timeout => 123] => {%script_output_defaults, timeout => 123},
+        [123, title => 'FOO'] => {%script_output_defaults, timeout => 123},
+        [title => 'FOO', timeout => 123] => {%script_output_defaults, timeout => 123},
         [123] => {%script_output_defaults, timeout => 123},
-        [fail_message => "FOO"] => {%script_output_defaults},
+        [fail_message => 'FOO'] => {%script_output_defaults},
 
     );
     while (@exp_args_list) {
@@ -1040,7 +1043,7 @@ subtest '_calculate_clickpoint' => sub {
     is $y, 110, 'clickpoint y';
 
     # Everything is provided but the click point is 'center'
-    ($x, $y) = testapi::_calculate_clickpoint(\%fake_needle, \%fake_needle_area, "center");
+    ($x, $y) = testapi::_calculate_clickpoint(\%fake_needle, \%fake_needle_area, 'center');
     is $x, 125, 'clickpoint x centered';
     is $y, 120, 'clickpoint y centered';
 
@@ -1062,7 +1065,7 @@ subtest 'mouse_drag' => sub {
 
     my ($startx, $starty) = (0, 0);
     my ($endx, $endy) = (200, 200);
-    my $button = "left";
+    my $button = 'left';
     $cmds = [];
     # Startpoint from a needle. Endpoint coordinates.
     mouse_drag(startpoint => 'foo', endx => $endx, endy => $endy, button => $button, timeout => 30);
@@ -1143,7 +1146,7 @@ subtest 'mouse_drag' => sub {
 
     # Both needle and coordinates provided for startpoint (coordinates should win).
     $cmds = [];
-    mouse_drag(startpoint => "foo", endx => $endx, endy => $endy, startx => $startx, starty => $starty, button => $button, timeout => 30);
+    mouse_drag(startpoint => 'foo', endx => $endx, endy => $endy, startx => $startx, starty => $starty, button => $button, timeout => 30);
     is_deeply($cmds, [
             {
                 cmd => 'backend_mouse_set',
@@ -1229,7 +1232,7 @@ subtest 'send_key_until_needlematch' => sub {
     $mock_testapi->redefine(assert_screen => sub { die 'assert_screen reached' });
 
     my $mock_tinycv = Test::MockModule->new('tinycv');
-    $mock_tinycv->redefine(from_ppm => sub : prototype($) { return bless({} => __PACKAGE__); });
+    $mock_tinycv->redefine(from_ppm => sub : prototype($) { return bless {} => __PACKAGE__ });
 
     # Check immediate needle match
     $fake_needle_found = 1;
@@ -1249,7 +1252,7 @@ subtest 'send_key_until_needlematch' => sub {
     # Skip the first check_screen
     shift @$cmds;
     for my $cmd (@$cmds) {
-        is($cmd->{timeout}, 1, "timeout for other check_screen is nonzero") if $cmd->{cmd} eq 'check_screen';
+        is($cmd->{timeout}, 1, 'timeout for other check_screen is nonzero') if $cmd->{cmd} eq 'check_screen';
         $count_send_key++ if $cmd->{cmd} eq 'backend_send_key';
     }
     is($count_send_key, 3, 'tried to send_key three times') || always_explain $cmds;

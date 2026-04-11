@@ -37,20 +37,26 @@ our $openqa_default_share = '/var/lib/openqa/share';
 
 my @ocrrect;
 
-our $screenshotpath = "qemuscreenshot";
+our $screenshotpath = 'qemuscreenshot';
 
 # global vars
 
 # Known locations of OVMF (UEFI) firmware: first is openSUSE, second is
 # the kraxel.org nightly packages, third is Fedora's edk2-ovmf package,
 # fourth is Debian's ovmf package.
+our @ovmf_locations_no_secure_boot = (
+    '/usr/share/qemu/ovmf-x86_64-4m-code.bin', '/usr/share/qemu/ovmf-x86_64-ms-code.bin',
+);
 our @ovmf_locations = (
-    '/usr/share/qemu/ovmf-x86_64-ms-code.bin', '/usr/share/edk2.git/ovmf-x64/OVMF_CODE-pure-efi.fd',
+    '/usr/share/qemu/ovmf-x86_64-ms-4m-code.bin', '/usr/share/qemu/ovmf-x86_64-ms-code.bin',
+    '/usr/share/edk2.git/ovmf-x64/OVMF_CODE-pure-efi.fd',
     '/usr/share/edk2/ovmf/OVMF_CODE.fd', '/usr/share/OVMF/OVMF_CODE.fd'
 );
 
 our %vars;
 tie %vars, 'bmwqemu::tiedvars', %vars;
+
+sub ovmf_locations () { ($vars{UEFI_SECURE_BOOT} // 1) ? \@ovmf_locations : \@ovmf_locations_no_secure_boot }
 
 sub result_dir () { 'testresults' }
 
@@ -82,36 +88,33 @@ sub serialize_state (%state) {
 }
 
 sub load_vars () {
-    my $fn = "vars.json";
     my $ret = {};
-    local $/;
-    my $fh;
-    try { open($fh, '<', $fn) }
+    my $data;
+    try { $data = path('vars.json')->slurp }
     catch ($e) { return 0 }
-    try { $ret = Cpanel::JSON::XS->new->relaxed->decode(<$fh>) }
+    try { $ret = Cpanel::JSON::XS->new->relaxed->decode($data) }
     catch ($e) { die "parse error in vars.json:\n$e" }
-    close($fh);
     %vars = %{$ret};
     return;
 }
 
 sub save_vars (%args) {
-    my $fn = "vars.json";
-    unlink "vars.json" if -e "vars.json";
-    open(my $fd, ">", $fn);
-    flock($fd, LOCK_EX) or die "cannot lock vars.json: $!\n";
-    truncate($fd, 0) or die "cannot truncate vars.json: $!\n";
+    my $f = path('vars.json');
+    my $fd = $f->open('>');
+    flock $fd, LOCK_EX or die "cannot lock vars.json: $!\n";
+    truncate $fd, 0 or die "cannot truncate vars.json: $!\n";
 
     my $write_vars = \%vars;
     if ($args{no_secret}) {
         $write_vars = {};
-        $write_vars->{$_} = $vars{$_} for (grep !/(^_SECRET_|_PASSWORD)/, keys(%vars));
+        my $hide_re = '^_SECRET_|_PASSWORD';
+        $hide_re .= "|$vars{_HIDE_SECRETS_REGEX}" if $vars{_HIDE_SECRETS_REGEX};
+        $write_vars->{$_} = $vars{$_} for (grep !/($hide_re)/, keys %vars);
     }
 
     # make sure the JSON is sorted
     my $json = Cpanel::JSON::XS->new->pretty->canonical;
     print $fd $json->encode($write_vars);
-    close($fd);
     return;
 }
 
@@ -121,15 +124,15 @@ our $topdir;
 sub init () {
     load_vars();
 
-    $vars{BACKEND} ||= "qemu";
+    $vars{BACKEND} ||= 'qemu';
 
     # remove directories for asset upload
-    remove_tree("assets_public");
-    remove_tree("assets_private");
+    remove_tree('assets_public');
+    remove_tree('assets_private');
 
     remove_tree(result_dir);
     mkdir result_dir;
-    mkdir join('/', result_dir, 'ulogs');
+    mkdir join '/', result_dir, 'ulogs';
 
     log::init_logger;
 }
@@ -154,7 +157,7 @@ sub ensure_valid_vars () {
     # openQA already sets a random string we can reuse
     $vars{JOBTOKEN} ||= random_string(10);
 
-    die "CASEDIR variable not set, unknown test case directory" if !defined $vars{CASEDIR};
+    die 'CASEDIR variable not set, unknown test case directory' if !defined $vars{CASEDIR};
     die "No scripts in CASEDIR '$vars{CASEDIR}'\n" unless -e $vars{CASEDIR};
     die "WHEELS_DIR '$vars{WHEELS_DIR}' does not exist" if defined $vars{WHEELS_DIR} && !-d $vars{WHEELS_DIR};
     _check_publish_vars();
@@ -185,12 +188,12 @@ sub update_line_number () {
     my @out;
     my $casedir = $vars{CASEDIR} // '';
     for (my $i = 10; $i > 0; $i--) {
-        my ($package, $filename, $line, $subroutine) = caller($i);
+        my ($package, $filename, $line, $subroutine) = caller $i;
         next unless $filename && $filename =~ /\Q$casedir/;
         $filename =~ s@$casedir/?@@;
         push @out, "$filename:$line called $subroutine";
     }
-    log::logger->debug(join(' -> ', @out));
+    log::logger->debug(join ' -> ', @out);
     return;
 }
 
@@ -198,7 +201,7 @@ sub update_line_number () {
 sub pp (@args) {
     # FTR, I actually hate Data::Dumper.
     my $value_with_trailing_newline = Data::Dumper->new(\@args)->Terse(1)->Useqq(1)->Dump();
-    chomp($value_with_trailing_newline);
+    chomp $value_with_trailing_newline;
     return $value_with_trailing_newline;
 }
 
@@ -206,7 +209,7 @@ sub pp (@args) {
 # It can be specified multiple times and or the value can be a ARRAY_REF or
 # scalar.
 sub log_call (@args) {
-    my $fname = (caller(1))[3];
+    my $fname = (caller 1)[3];
     update_line_number();
 
     # extract -masked parameter out of argument list
@@ -229,14 +232,14 @@ sub log_call (@args) {
     else {
         # key/value pairs
         my @result;
-        while (my ($key, $value) = splice(@effective_args, 0, 2)) {
+        while (my ($key, $value) = splice @effective_args, 0, 2) {
             if ($key =~ tr/0-9a-zA-Z_//c) {
                 # only quote if needed
                 $key = pp($key);
             }
-            push @result, join("=", $key, pp($value));
+            push @result, join '=', $key, pp($value);
         }
-        $params = join(", ", @result);
+        $params = join ', ', @result;
     }
 
     foreach (@masked) {
@@ -261,7 +264,7 @@ sub stop_vm () {
 
 sub mydie ($cause_of_death) {
     log_call(cause_of_death => $cause_of_death);
-    croak "mydie";
+    croak 'mydie';
 }
 
 # runtime information gathering functions end
@@ -269,7 +272,7 @@ sub mydie ($cause_of_death) {
 
 # store the obj as json into the given filename
 sub save_json_file ($result, $fn) {
-    open(my $fd, ">", "$fn.new");
+    open my $fd, '>', "$fn.new";
     my $json;
     try { $json = Cpanel::JSON::XS->new->utf8->pretty->canonical->encode($result) }
     catch ($e) {
@@ -277,8 +280,8 @@ sub save_json_file ($result, $fn) {
         croak "Cannot encode input: $e\n$dump";
     }
     print $fd $json;
-    close($fd);
-    return rename("$fn.new", $fn);
+    close $fd;
+    return rename "$fn.new", $fn;
 }
 
 sub scale_timeout ($timeout) {

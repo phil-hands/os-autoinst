@@ -6,6 +6,7 @@ package distribution;
 use Mojo::Base -strict, -signatures;
 
 use testapi ();
+use log 'fctwarn';
 use Carp 'croak';
 
 sub new ($class, @) {
@@ -13,6 +14,7 @@ sub new ($class, @) {
     $self->{consoles} = {};
     $self->{serial_failures} = [];
     $self->{autoinst_failures} = [];
+    $self->{_serial_marker_level} = {};
 
 =head2 serial_term_prompt
 
@@ -60,7 +62,7 @@ sub add_console ($self, $testapi_console, $backend_console, $backend_args = unde
 }
 
 sub x11_start_program (@) {
-    die "TODO: implement x11_start_program for your distri " . testapi::get_var('DISTRI', '');
+    die 'TODO: implement x11_start_program for your distri ' . testapi::get_var('DISTRI', '');
 }
 
 sub ensure_installed ($self, @pkglist) {
@@ -73,7 +75,7 @@ sub ensure_installed ($self, @pkglist) {
     else {
         die "TODO: implement 'ensure_installed' for your distri " . testapi::get_var('DISTRI', '');
     }
-    if ($testapi::password) { testapi::type_password; testapi::send_key("ret"); }
+    if ($testapi::password) { testapi::type_password; testapi::send_key('ret'); }
     testapi::wait_still_screen(7, 90);    # wait for install
 }
 
@@ -101,6 +103,8 @@ enabled in os-autoinst by default. Alternatively set the Linux kernel parameter
 sub disable_key_repeat ($self) {
     testapi::enter_cmd('kbdrate -s -d99999');
 }
+
+sub _handle_cmd_typing_error ($cmd, $args) { ($args->{check_typing_cmd} // 1 ? \&croak : \&fctwarn)->("typing command '$cmd' timed out") }
 
 =head2 script_run
 
@@ -132,6 +136,7 @@ sub script_run ($self, $cmd, @args) {
     my %args = testapi::compat_args(
         {
             timeout => $bmwqemu::default_timeout,
+            check_typing_cmd => 1,
             output => '',
             quiet => undef,
             max_interval => testapi::DEFAULT_MAX_INTERVAL
@@ -140,25 +145,45 @@ sub script_run ($self, $cmd, @args) {
     if (testapi::is_serial_terminal) {
         testapi::wait_serial($self->{serial_term_prompt}, no_regex => 1, quiet => $args{quiet});
     }
-    testapi::type_string "$cmd", max_interval => $args{max_interval};
+
     if ($args{timeout} > 0) {
         die "Terminator '&' found in script_run call. script_run can not check script success. Use 'background_script_run' instead."
           if $cmd =~ qr/(?<!\\)&$/;
-        my $str = testapi::hashed_string("SR" . $cmd . $args{timeout});
-        my $marker = "; echo $str-\$?-" . ($args{output} ? "Comment: $args{output}" : '');
-        if (testapi::is_serial_terminal) {
-            testapi::type_string($marker, max_interval => $args{max_interval});
-            testapi::wait_serial($cmd . $marker, no_regex => 1, quiet => $args{quiet}, buffer_size => length($cmd) + 128);
-            testapi::type_string("\n", max_interval => $args{max_interval});
+
+        my $level = $self->_detect_serial_marker_capability();
+        my ($str, $wait_pattern);
+        if ($level == 3) {
+            testapi::query_isotovideo('backend_clear_serial_buffer', {});
+            testapi::type_string "$cmd\n", max_interval => $args{max_interval};
+            my $res = testapi::wait_serial(qr/OA:DONE-(\d+)-/, timeout => $args{timeout}, quiet => $args{quiet});
+            return unless $res;
+            return ($res =~ /OA:DONE-(\d+)-/)[0];
+        }
+        $str = testapi::hashed_string('SR' . $cmd . $args{timeout});
+        $wait_pattern = qr/$str-(\d+)-/;
+        if ($level == 2) {
+            testapi::type_string "export __OA_MARK=$str; $cmd\n", max_interval => $args{max_interval};
         }
         else {
-            testapi::type_string "$marker > /dev/$testapi::serialdev\n", max_interval => $args{max_interval};
+            my $marker = "; echo $str-\$?-" . ($args{output} ? "Comment: $args{output}" : '');
+            if (testapi::is_serial_terminal) {
+                testapi::type_string "$cmd", max_interval => $args{max_interval};
+                testapi::type_string $marker, max_interval => $args{max_interval};
+                testapi::wait_serial($cmd . $marker, no_regex => 1, quiet => $args{quiet}, buffer_size => (length $cmd) + 128)
+                  or _handle_cmd_typing_error($cmd, \%args);
+                testapi::type_string "\n", max_interval => $args{max_interval};
+            }
+            else {
+                testapi::type_string "$cmd", max_interval => $args{max_interval};
+                testapi::type_string "$marker > /dev/$testapi::serialdev\n", max_interval => $args{max_interval};
+            }
         }
-        my $res = testapi::wait_serial(qr/$str-\d+-/, timeout => $args{timeout}, quiet => $args{quiet});
+        my $res = testapi::wait_serial($wait_pattern, timeout => $args{timeout}, quiet => $args{quiet});
         return unless $res;
-        return ($res =~ /$str-(\d+)-/)[0];
+        return ($res =~ $wait_pattern)[0];
     }
     else {
+        testapi::type_string "$cmd", max_interval => $args{max_interval};
         testapi::send_key 'ret';
         return;
     }
@@ -186,12 +211,12 @@ sub background_script_run ($self, $cmd, %args) {
 
     $cmd = "( $cmd )";
     testapi::type_string $cmd;
-    my $str = testapi::hashed_string("SR" . $cmd);
+    my $str = testapi::hashed_string('SR' . $cmd);
     my $marker = "& echo $str-\$!-" . ($args{output} ? "Comment: $args{output}" : '');
     if (testapi::is_serial_terminal) {
-        testapi::type_string($marker);
-        testapi::wait_serial($cmd . $marker, no_regex => 1, quiet => $args{quiet});
-        testapi::type_string("\n");
+        testapi::type_string $marker;
+        testapi::wait_serial($cmd . $marker, no_regex => 1, quiet => $args{quiet}) or _handle_cmd_typing_error($cmd, \%args);
+        testapi::type_string "\n";
     }
     else {
         testapi::type_string "$marker > /dev/$testapi::serialdev\n";
@@ -218,9 +243,9 @@ sub script_sudo ($self, $prog, $wait = 10) {
         $prog = "$prog; echo $str > /dev/$testapi::serialdev";
     }
     testapi::type_string "sudo $prog\n";
-    if (testapi::check_screen "sudo-passwordprompt", 3) {
+    if (testapi::check_screen 'sudo-passwordprompt', 3) {
         testapi::type_password;
-        testapi::send_key "ret";
+        testapi::send_key 'ret';
     }
     if ($str) {
         return testapi::wait_serial($str, $wait);
@@ -257,7 +282,7 @@ sub script_output ($self, $script, @args) {
             quiet => undef,
             # 80 is approximate quantity of chars typed during 'curl' approach
             # if script length is lower there is no point to proceed with more complex solution
-            type_command => length($script) < 80,
+            type_command => length $script < 80,
         }, ['timeout'], @args);
 
     my $marker = testapi::hashed_string("SO$script");
@@ -265,7 +290,7 @@ sub script_output ($self, $script, @args) {
 
     # prevent use of network for offline installations
     if (testapi::get_var('OFFLINE_SUT')) {
-        testapi::record_info('forced type_cmd', "Forced typing the command as we are offline");
+        testapi::record_info('forced type_cmd', 'Forced typing the command as we are offline');
         $args{type_command} = 1;
     }
 
@@ -274,29 +299,29 @@ sub script_output ($self, $script, @args) {
         my $cat = "cat > $script_path << '$heretag'; echo $marker-\$?-";
         testapi::wait_serial($self->{serial_term_prompt}, no_regex => 1, quiet => $args{quiet});
         bmwqemu::log_call("Content of $script_path :\n \"$cat\" \n");
-        testapi::type_string($cat . "\n");
+        testapi::type_string $cat . "\n";
         testapi::wait_serial("$cat", no_regex => 1, quiet => $args{quiet});
         # Wait for input prompt of here tag before typing $script. This avoids
         # messy output, like duplicate output of $script. We do this in a second
         # wait_serial() call, to avoid issues during new line detection.
         testapi::wait_serial('> ', no_regex => 1, quiet => $args{quiet});
-        testapi::type_string("$script\n$heretag\n");
+        testapi::type_string "$script\n$heretag\n";
         testapi::wait_serial("> $heretag", no_regex => 1, quiet => $args{quiet});
         testapi::wait_serial("$marker-0-", quiet => $args{quiet});
     }
     elsif ($args{type_command}) {
         my $cat = "cat - > $script_path;";
-        testapi::type_string($cat);
-        testapi::type_string("\n", wait_still_screen => testapi::backend_get_wait_still_screen_on_here_doc_input());
-        testapi::type_string($script . "\n", timeout => $args{timeout});
+        testapi::type_string $cat;
+        testapi::type_string "\n", wait_still_screen => testapi::backend_get_wait_still_screen_on_here_doc_input();
+        testapi::type_string $script . "\n", timeout => $args{timeout};
         testapi::send_key('ctrl-d');
     }
     else {
-        open my $fh, ">", 'current_script' or croak("Could not open file. $!");
+        open my $fh, '>', 'current_script' or croak("Could not open file. $!");
         print $fh $script;
         close $fh;
-        testapi::assert_script_run("curl -f -v " . testapi::autoinst_url("/current_script") . " > $script_path");
-        testapi::script_run "clear";
+        testapi::assert_script_run('curl -f -v ' . testapi::autoinst_url('/current_script') . " > $script_path");
+        testapi::script_run 'clear';
         unlink 'current_script';
     }
 
@@ -308,11 +333,11 @@ sub script_output ($self, $script, @args) {
     my $run_script = "echo $marker; $shell_cmd $script_path ; echo SCRIPT_FINISHED$marker-\$?-";
     if (testapi::is_serial_terminal) {
         testapi::wait_serial($self->{serial_term_prompt}, no_regex => 1, quiet => $args{quiet});
-        testapi::type_string("$run_script\n");
+        testapi::type_string "$run_script\n";
         testapi::wait_serial($run_script, no_regex => 1, quiet => $args{quiet});
     }
     else {
-        testapi::type_string("($run_script) | tee /dev/$testapi::serialdev\n");
+        testapi::type_string "($run_script) | tee /dev/$testapi::serialdev\n";
     }
     my $output = testapi::wait_serial("SCRIPT_FINISHED$marker-\\d+-", timeout => $args{timeout}, record_output => 1, quiet => $args{quiet})
       || croak "script timeout: $script";
@@ -381,5 +406,95 @@ sub activate_console ($self, $console) { }
 
 # override
 sub console_selected ($self, $console) { }
+
+=head2 sut_marker
+
+    sut_marker($cmd)
+
+Generate a unique marker string for a command to be used for synchronization
+with the SUT. Used primarily for internal testing.
+
+=cut
+
+sub sut_marker ($self, $cmd) {
+    my $c = $cmd;
+    $c =~ s/^\s+|\s+$//g;
+    my $l = length $c;
+    my $head = substr $c, 0, 4;
+    my $tail = $l >= 4 ? substr $c, -4 : $c;
+    return "OA:${head}${l}${tail}";
+}
+
+=head2 install_serial_marker_hook
+
+    install_serial_marker_hook($level)
+
+Install shell hooks (like PROMPT_COMMAND) into the SUT to emit synchronization
+markers to serial.
+
+=cut
+
+sub install_serial_marker_hook ($self, $level) {
+    return if $level < 2;
+    my $pc;
+    my $dev = "/dev/$testapi::serialdev";
+    if ($level == 3) {
+        $pc = "PROMPT_COMMAND='printf \"OA:DONE-%d-\\n\" \$? > $dev'";
+    }
+    else {
+        $pc = "PROMPT_COMMAND='if [ -n \"\$__OA_MARK\" ]; then echo \"\${__OA_MARK}-\$?-\" > $dev; unset __OA_MARK; fi'";
+    }
+    testapi::type_string "$pc\n";
+    my $marker_match = $level == 3 ? 'OA:DONE' : '__OA_MARK';
+    my $hook_cmd = "for f in ~/.bashrc ~/.profile; do grep -q '$marker_match' \"\$f\" 2>/dev/null || cat <<'EOF' >> \"\$f\"\n$pc\nEOF\ndone\n";
+    testapi::type_string $hook_cmd;
+    my $console = testapi::current_console() // 'sut';
+    $self->{_serial_marker_hook_installed}->{$console} = 1;
+}
+
+=head2 _detect_serial_marker_capability
+
+    _detect_serial_marker_capability()
+
+Detect the SUT's shell capabilities for pretty serial markers.
+Returns:
+- 1: Fallback (classic markers)
+- 2: Basic bash (PROMPT_COMMAND support)
+- 3: Advanced bash (PROMPT_COMMAND + history/fc support)
+
+=cut
+
+sub _detect_serial_marker_capability ($self) {
+    my $console = testapi::current_console() // 'sut';
+    if (my $level = $self->{_serial_marker_level}->{$console}) {
+        return $level if $level < 2 || $self->{_serial_marker_hook_installed}->{$console};
+
+        $self->install_serial_marker_hook($level);
+        return $level;
+    }
+
+    my $level = 1;
+    my $pretty = testapi::get_var('PRETTY_SERIAL_MARKER');
+    my $serial_term = testapi::is_serial_terminal();
+    return $self->{_serial_marker_level}->{$console} = $level if !$pretty || $serial_term;
+
+    testapi::type_string "echo \"BASH:\$BASH_VERSION:\" > /dev/$testapi::serialdev\n";
+    my $out = testapi::wait_serial(qr/BASH:([^:]*):/, 10);
+    if ($out && $out =~ /BASH:(?:[3-9]|\d{2,})/) {
+        $level = 2;
+        # Check if bash and history features are available to use pretty serial markers
+        testapi::type_string "type fc && set -o | grep -q 'history.*on' && echo \"FC:OK:\" > /dev/$testapi::serialdev\n";
+        if (testapi::wait_serial(qr/FC:OK:/, 10)) {
+            $level = 3;
+        }
+        $self->install_serial_marker_hook($level);
+        bmwqemu::log_call("serial_marker: console '$console' Level $level detected");
+    }
+    else {
+        bmwqemu::log_call("serial_marker: console '$console' Level 1 detected (fallback)");
+        return 1;
+    }
+    return $self->{_serial_marker_level}->{$console} = $level;
+}
 
 1;

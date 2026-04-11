@@ -49,7 +49,7 @@ has _process => sub (@) { process(
 has _static_params => sub ($) { [] };
 has _mut_params => sub ($) { [] };
 
-sub _push_mut ($key, $value) { push(@{$key->_mut_params}, $value) }
+sub _push_mut ($key, $value) { push @{$key->_mut_params}, $value }
 
 has controller_conf => sub ($) { OpenQA::Qemu::ControllerConf->new() };
 has blockdev_conf => sub ($) { return OpenQA::Qemu::BlockDevConf->new() };
@@ -73,7 +73,7 @@ in the array will have '-' prepended to it.
 
 sub static_param ($self, @args) {
     if (@args < 2) {
-        push(@{$self->_static_params}, '-' . $args[0]);
+        push @{$self->_static_params}, '-' . $args[0];
     }
     else {
         gen_params($self->_static_params, shift @args, shift @args, @args);
@@ -92,7 +92,7 @@ sub configure_controllers ($self, $vars) {
     # deprecated for a long time.
     for my $var (qw(HDDMODEL CDMODEL)) {
         if ($vars->{$var} =~ /virtio-scsi.*/) {
-            die "Set $var to scsi-" . lc(substr($var, 0, 1)) . 'd and SCSICONTROLLER to '
+            die "Set $var to scsi-" . lc(substr $var, 0, 1) . 'd and SCSICONTROLLER to '
               . $vars->{$var};
         }
     }
@@ -125,6 +125,11 @@ sub configure_controllers ($self, $vars) {
 
 sub get_img_json_field ($self, $path, $field) {
     my $json = run($self->qemu_img_bin, 'info', '--output=json', $path);
+    if ($json =~ s/^(get_mempolicy: Operation not permitted)//) {
+        # When running in a container with not enough permissions we see this
+        # warning and have to remove it because $json contains stdout and stderr
+        bmwqemu::diag("Got 'qemu-img info' warning: '$1'");    # uncoverable statement
+    }
     # We can't check the exit code of qemu-img, because it sometimes returns 1
     # even for a successful command on ppc. Instead we just hide and ignore
     # JSON decode failures and assume the previous command has printed the
@@ -165,15 +170,15 @@ sub configure_blockdevs ($self, $bootfrom, $basedir, $vars) {
         my $sector_size = $vars->{"HDDSECTORSIZE_$i"};
         my $drive;
 
-        $size .= 'G' if defined($size);
+        $size .= 'G' if defined $size;
 
         if (defined $backing_file) {
             $backing_file = path($backing_file)->to_abs;
             # Handle files compressed as *.xz
-            my ($name, $path, $ext) = fileparse($backing_file, ".xz");
+            my ($name, $path, $ext) = fileparse($backing_file, '.xz');
             if ($ext =~ qr /.xz/) {
                 die 'unxz was not found in PATH' unless defined which('unxz');
-                bmwqemu::diag("Extracting XZ compressed file");
+                bmwqemu::diag('Extracting XZ compressed file');
                 runcmd('nice', 'ionice', 'unxz', '-k', '-f', $backing_file);
                 $backing_file = $path . $name;
             }
@@ -205,12 +210,12 @@ sub configure_blockdevs ($self, $bootfrom, $basedir, $vars) {
         if ($vars->{USBBOOT}) {
             $size = $vars->{USBSIZEGB} . 'G' if $vars->{USBSIZEGB};
             my $drive = $bdc->add_iso_drive('usbstick', $iso, 'usb-storage', $size);
-            $drive->bootindex(0) if $bootfrom ne "disk";
+            $drive->bootindex(0) if $bootfrom ne 'disk';
         }
         else {
             my $drive = $bdc->add_iso_drive('cd0', $iso, $vars->{CDMODEL}, $size);
             $drive->serial('cd0');
-            $drive->bootindex(0) if $bootfrom eq "cdrom";
+            $drive->bootindex(0) if $bootfrom eq 'cdrom';
         }
     }
     my $is_first = 1;
@@ -225,7 +230,7 @@ sub configure_blockdevs ($self, $bootfrom, $basedir, $vars) {
         $drive->serial("cd$i");
         # first connected cdrom gets ",bootindex=0 when booting from cdrom and
         # there wasn't `ISO` defined
-        if ($is_first && $bootfrom eq "cdrom" && !$iso) {
+        if ($is_first && $bootfrom eq 'cdrom' && !$iso) {
             $drive->bootindex(0);
             $is_first = 0;
         }
@@ -305,7 +310,7 @@ This should only be called when QEMU is not running.
 sub init_blockdev_images ($self) {
     for my $file ($self->blockdev_conf->gen_unlink_list()) {
         no autodie 'unlink';
-        unlink($file) if -e $file;
+        unlink $file if -e $file;
     }
     $self->_run_img_cmd($_) for $self->blockdev_conf->gen_qemu_img_cmdlines();
     bmwqemu::diag('init_blockdev_images: Finished creating block devices');
@@ -346,7 +351,7 @@ sub export_blockdev_images ($self, $filter, $img_dir, $name, $qemu_compress_qcow
 sub exec_qemu ($self) {
     my @params = $self->gen_cmdline();
     session->enable;
-    bmwqemu::diag('starting: ' . join(' ', @params));
+    bmwqemu::diag('starting: ' . join ' ', @params);
     session->enable_subreaper;
 
     my $process = $self->_process;
@@ -364,12 +369,12 @@ sub exec_qemu ($self) {
             $SIG{__DIE__} = undef;    # overwrite the default - just exit
             system $self->qemu_bin, '-version';
             # don't try to talk to the host's PA
-            $ENV{QEMU_AUDIO_DRV} = "none";
-            exec(@params);
+            $ENV{QEMU_AUDIO_DRV} = 'none';
+            exec @params;
     });
     $process->separate_err(0)->start();
 
-    fcntl($process->read_stream, Fcntl::F_SETFL, Fcntl::O_NONBLOCK) or die "can't setfl(): $!\n";
+    fcntl $process->read_stream, Fcntl::F_SETFL, Fcntl::O_NONBLOCK or die "can't setfl(): $!\n";
     return $process->read_stream;
 }
 
@@ -380,7 +385,7 @@ sub stop_qemu ($self) {
 
 sub qemu_pid ($process) { $process->_process->process_id }
 
-sub check_qemu_oom ($process) { system("$bmwqemu::topdir/script/check_qemu_oom " . $process->qemu_pid) }    # uncoverable statement
+sub check_qemu_oom ($process) { system "$bmwqemu::topdir/script/check_qemu_oom " . $process->qemu_pid }    # uncoverable statement
 
 =head3 connect_qmp
 
@@ -394,7 +399,7 @@ sub connect_qmp ($self) {
     osutils::attempt {
         attempts => $ENV{QEMU_QMP_CONNECT_ATTEMPTS} // 20,
         condition => sub () { $sk },
-        or => sub () { die "Can't open QMP socket" },
+        or => sub () { die q{Can't open QMP socket} },
         cb => sub () {
             die "QEMU terminated before QMP connection could be established. Check for errors below\n" if $self->{_qemu_terminated};
             $sk = IO::Socket::UNIX->new(
@@ -407,8 +412,8 @@ sub connect_qmp ($self) {
 
     $sk->autoflush(1);
     binmode $sk;
-    my $flags = fcntl($sk, Fcntl::F_GETFL, 0) or die "Can't get file status flags of QMP socket: $!\n";
-    $flags = fcntl($sk, Fcntl::F_SETFL, $flags | Fcntl::O_NONBLOCK) or die "Can't set file status flags of QMP socket: $!\n";
+    my $flags = fcntl $sk, Fcntl::F_GETFL, 0 or die "Can't get file status flags of QMP socket: $!\n";
+    $flags = fcntl $sk, Fcntl::F_SETFL, $flags | Fcntl::O_NONBLOCK or die "Can't set file status flags of QMP socket: $!\n";
     return $sk;
 }
 
@@ -426,7 +431,7 @@ sub revert_to_snapshot ($self, $name) {
     $bdc->for_each_drive(sub ($drive) {
             my $del_files = $bdc->revert_to_snapshot($drive, $snapshot);
 
-            die "Snapshot $name not found for " . $drive->id unless defined($del_files);
+            die "Snapshot $name not found for " . $drive->id unless defined $del_files;
 
             for my $file (@$del_files) {
                 bmwqemu::diag("Unlinking $file");

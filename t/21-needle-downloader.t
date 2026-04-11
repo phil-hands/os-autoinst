@@ -2,7 +2,7 @@
 
 use Test::Most;
 
-use Mojo::Base -strict, -signatures;
+use Mojo::Base -signatures;
 use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
 use OpenQA::Test::TimeLimit '5';
@@ -18,7 +18,7 @@ use needle;
 my $user_agent_mock = Test::MockModule->new('Mojo::UserAgent');
 my @queried_urls;
 $user_agent_mock->redefine(get => sub ($self, $url) {
-        push(@queried_urls, $url);
+        push @queried_urls, $url;
         return $user_agent_mock->original('get')->($self, $url);
 });
 

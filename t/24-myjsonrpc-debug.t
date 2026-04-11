@@ -5,7 +5,7 @@
 
 
 use Test::Most;
-use Mojo::Base -strict, -signatures;
+use Mojo::Base -signatures;
 use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
 use OpenQA::Test::TimeLimit '5';
@@ -23,7 +23,7 @@ sub bmwqemu::diag ($text) { warn $text }
 
 
 my ($child, $isotovideo);
-socketpair($child, $isotovideo, AF_UNIX, SOCK_STREAM, PF_UNSPEC);
+socketpair $child, $isotovideo, AF_UNIX, SOCK_STREAM, PF_UNSPEC;
 
 $child->autoflush(1);
 $isotovideo->autoflush(1);
@@ -36,14 +36,14 @@ $send1->{json_cmd_token} = 'dummy';
 sub debug () {
     myjsonrpc::send_json($child, $send1);
     my $read = myjsonrpc::read_json($isotovideo);
-    is_deeply($read, $send1, "read_json returns what send_json sent");
+    is_deeply($read, $send1, 'read_json returns what send_json sent');
 }
 subtest debug_json => sub {
     my @warnings = warnings { debug() };
-    like($warnings[0], qr{send_json}, "debug send_json");
-    like($warnings[1], qr{read_json}, "debug read_json");
-    like($warnings[2], qr{read_json.*json_cmd_token=dummy}, "debug json_cmd_token");
-    is(scalar @warnings, 3, "Correct number of warnings");
+    like($warnings[0], qr{send_json}, 'debug send_json');
+    like($warnings[1], qr{read_json}, 'debug read_json');
+    like($warnings[2], qr{read_json.*json_cmd_token=dummy}, 'debug json_cmd_token');
+    is(scalar @warnings, 3, 'Correct number of warnings');
 };
 
 close $isotovideo;

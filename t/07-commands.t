@@ -5,12 +5,12 @@
 
 
 use Test::Most;
-use Mojo::Base -strict, -signatures;
+use Mojo::Base -signatures;
 
 use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
 use OpenQA::Test::TimeLimit '5';
-use Mojo::Base -strict, -signatures;
+use Mojo::Base -signatures;
 use File::Find;
 require IPC::System::Simple;
 use autodie ':all';
@@ -55,7 +55,7 @@ my ($cserver, $cfd);
 ok(chdir $data_dir->child('pool'), 'change command server working directory');
 combined_like { ($cserver, $cfd) = commands::start_server($mojoport); } qr//, 'command server started';
 
-my $spid = fork();
+my $spid = fork;
 if ($spid == 0) {
     # we need to fake isotovideo here
     while (1) {    # uncoverable statement
@@ -120,7 +120,7 @@ subtest 'web socket route' => sub {
 };
 
 subtest 'data api (directory download)' => sub {
-    die "'cpio' is needed for these tests" unless which 'cpio';
+    die q{'cpio' is needed for these tests} unless which 'cpio';
 
     $t->get_ok("$base_url/$job/data")->status_is(200)->content_type_is('application/x-cpio');
     my $tmpdir = tempdir;
@@ -137,7 +137,7 @@ subtest 'data api (directory download)' => sub {
 
     $t->get_ok("$base_url/$job/data/mod1");
     $t->status_is(200);
-    $t->content_type_is("application/x-cpio");
+    $t->content_type_is('application/x-cpio');
     $tmpdir = tempdir;
     $outfile = path($tmpdir . '/data_full.cpio');
     $outfile->spew($t->tx->res->body);
@@ -224,7 +224,7 @@ subtest 'current_script test' => sub {
 };
 
 kill TERM => $spid;
-waitpid($spid, 0);
+waitpid $spid, 0;
 combined_like { $cserver->stop() } qr/commands process exited/, 'commands server stopped';
 
 subtest 'decode failure' => sub {

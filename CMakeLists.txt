@@ -4,9 +4,9 @@ project(os-autoinst CXX)
 # list non-C++ source files
 set(DOC_FILES
     doc/architecture.md
-    doc/backend_vars.asciidoc
+    doc/backend_vars.md
     doc/backends.md
-    doc/memorydumps.asciidoc
+    doc/memorydumps.md
     doc/networking.md
 )
 set(PERL_FILES
@@ -62,6 +62,7 @@ set(PERL_FILES
     OpenQA/Isotovideo/CommandHandler.pm
     OpenQA/Isotovideo/Dewebsockify.pm
     OpenQA/Isotovideo/Interface.pm
+    OpenQA/Isotovideo/LLMAnalysis.pm
     OpenQA/Isotovideo/NeedleDownloader.pm
     OpenQA/Isotovideo/Runner.pm
     OpenQA/Isotovideo/Utils.pm
@@ -210,7 +211,7 @@ install(
     DESTINATION "${CMAKE_INSTALL_BINDIR}"
     PERMISSIONS ${EXECUTABLE_PERMISSIONS}
 )
-foreach (FILE README.asciidoc COPYING ${GENERATED_DOC_FILES})
+foreach (FILE README.md COPYING ${GENERATED_DOC_FILES})
     install(FILES "${FILE}" DESTINATION "${OS_AUTOINST_DOC_DIR}")
 endforeach ()
 foreach (PYTHON_BINDING IN LISTS PYTHON_BINDINGS)
@@ -272,5 +273,15 @@ add_custom_target(
     tidy-cpp
     COMMENT "Formatting C++ source code"
     COMMAND sh -c "'${CLANG_FORMAT_PATH}" "--style=WebKit" "-i" "$$(find" "." "-name" "\*.h" "-o" "-name" "\*.cc" "-o" "-name" "\*.cpp)'"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+# add target for formatting Python source code
+find_program(RUFF_PATH ruff)
+add_custom_target(
+    tidy-python
+    COMMENT "Formatting Python source code"
+    COMMAND "${RUFF_PATH}" format .
+    COMMAND "${RUFF_PATH}" check --fix .
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
 )

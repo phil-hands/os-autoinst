@@ -3,8 +3,9 @@
 # Copyright 2016-2020 SUSE LLC
 # SPDX-License-Identifier: GPL-2.0-or-later
 use Test::Most;
-use Mojo::Base -strict, -signatures;
+use Mojo::Base -signatures;
 use Feature::Compat::Try;
+use Mojo::File qw(path);
 use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
 use OpenQA::Test::TimeLimit '5';
@@ -38,7 +39,7 @@ Welcome to SUSE Linux Enterprise Server 12 SP2 RC3 (x86_64) - Kernel 4.4.21-65-d
 
 FIN.
 $login_prompt_data .= 'linux-5rw7 login: ';
-my $user_name_prompt_data = "login: ";
+my $user_name_prompt_data = 'login: ';
 my $user_name_data = "root\n";
 my $password_prompt_data = 'Password: ';
 my $password_data = "$testapi::password\n";
@@ -81,7 +82,7 @@ sub try_write ($fd, $msg) {
             }
             confess "fake_terminal: Failed to write to socket $ERRNO";    # uncoverable statement
         }
-        if ($written < length($msg)) {
+        if ($written < length $msg) {
             confess "fake_terminal: Only wrote $written bytes of: $msg";    # uncoverable statement
         }
         last;
@@ -108,7 +109,7 @@ sub try_read ($fd, $fd_w, $expected) {
     my ($buf, $text);
 
     while (1) {
-        my $read = sysread $fd, $buf, length($expected);
+        my $read = sysread $fd, $buf, length $expected;
         unless (defined $read) {
             if ($ERRNO{EINTR}) {    # uncoverable statement
                 $text .= $buf;    # uncoverable statement
@@ -117,7 +118,7 @@ sub try_read ($fd, $fd_w, $expected) {
             }
             confess "fake_terminal: Could not read from socket: $ERRNO";    # uncoverable statement
         }
-        if ($read < length($expected)) {
+        if ($read < length $expected) {
             $text .= $buf;    # uncoverable statement
             print $logfd $buf;    # uncoverable statement
             usleep(100);    # uncoverable statement
@@ -144,19 +145,15 @@ sub fake_terminal ($pipe_in, $pipe_out) {
 
     $SIG{ALRM} = sub {
         report_child_test(fail => 'fake_terminal timed out while waiting for a connection');    # uncoverable statement
-        exit(1);    # uncoverable statement
+        exit 1;    # uncoverable statement
     };
 
     alarm $timeout;
-
-    open(my $fd_r, "<", $pipe_in)
-      or die "Can't open in pipe for writing $!";
-    open(my $fd_w, ">", $pipe_out)
-      or die "Can't open out pipe for reading $!";
-
+    my $fd_r = path($pipe_in)->open('<');
+    my $fd_w = path($pipe_out)->open('>');
     $SIG{ALRM} = sub {
         report_child_test(fail => 'fake_terminal timed out while performing IO');    # uncoverable statement
-        exit(1);    # uncoverable statement
+        exit 1;    # uncoverable statement
     };
 
     # Test::Most does not support forking, but if these tests fail it should
@@ -204,7 +201,7 @@ sub fake_terminal ($pipe_in, $pipe_out) {
     alarm $timeout;
     $SIG{ALRM} = sub {
         report_child_test(fail => 'fake_terminal timed out first');    # uncoverable statement
-        exit(0);    # uncoverable statement
+        exit 0;    # uncoverable statement
     };
 
     try_read($fd_r, $fd_w, $next_test);
@@ -225,7 +222,7 @@ sub test_terminal_directly () {
     $tb->reset;
 
     my $term = consoles::virtio_terminal->new('unit-test-console', {tty => 3});
-    report_child_test(ok => $term->console_key eq "ctrl-alt-f3", 'console_key set correct');
+    report_child_test(ok => $term->console_key eq 'ctrl-alt-f3', 'console_key set correct');
 
     $term->activate;
     my $scrn = $term->screen;
@@ -307,7 +304,7 @@ sub test_terminal_disabled () {
 
     my $term = consoles::virtio_terminal->new('unit-test-console', {});
     try { $term->activate }
-    catch ($e) { die "Expected message about unavailable terminal" unless $e =~ /no virtio-serial.*available/ }
+    catch ($e) { die 'Expected message about unavailable terminal' unless $e =~ /no virtio-serial.*available/ }
 }
 
 # Called after waitpid to check child's exit
@@ -325,12 +322,12 @@ sub check_child ($child, $expected_exit_status = 0) {
 # so wait for fake terminal to create socket and emit SIGCONT. Sigsuspend only
 # returns if a signal is received which has a handler set. We must initially
 # block the signal in case SIGCONT is emitted before we reach sigsuspend.
-my $pipe_in = $socket_path . ".in";
-my $pipe_out = $socket_path . ".out";
+my $pipe_in = $socket_path . '.in';
+my $pipe_out = $socket_path . '.out';
 
 for (($pipe_in, $pipe_out)) {
-    unlink($_) if (-p $_);
-    mkfifo($_, 0666) or die("Cannot create fifo pipe $_");
+    unlink $_ if -p $_;
+    mkfifo $_, 0666 or die "Cannot create fifo pipe $_";
 }
 
 my $fpid = fork || do {
@@ -348,11 +345,11 @@ my $tpid2 = fork || do {
     exit 0;
 };
 
-waitpid($fpid, 0);
+waitpid $fpid, 0;
 check_child('Fake terminal');
-waitpid($tpid, 0);
+waitpid $tpid, 0;
 check_child('Direct test VIRTIO_CONSOLE not set');
-waitpid($tpid2, 0);
+waitpid $tpid2, 0;
 check_child('Direct test with VIRTIO_CONSOLE=0', 0);
 my $child_tests = retrieve_child_tests();
 for my $pid (sort keys %$child_tests) {
@@ -360,9 +357,7 @@ for my $pid (sort keys %$child_tests) {
     for my $test (@$tests) {
         my ($method, @args) = @$test;
         if (my $sub = Test::Most->can($method)) {
-            if ($method eq 'like') {
-                $args[1] = qr{$args[1]};
-            }
+            $args[1] = qr{$args[1]} if $method eq 'like';
             $args[-1] = "[Child $pid] " . $args[-1];
             $sub->(@args);
         }
@@ -370,8 +365,8 @@ for my $pid (sort keys %$child_tests) {
 }
 
 done_testing;
-unlink $socket_path . ".in";
-unlink $socket_path . ".out";
+unlink $socket_path . '.in';
+unlink $socket_path . '.out';
 say "The IO log file is at $log_path and the error log is $err_path.";
 
 # We need this because the test numbers need to be in the right order
@@ -383,30 +378,29 @@ say "The IO log file is at $log_path and the error log is $err_path.";
 # but it doesn't work with this test
 sub report_child_test ($method, @args) {
     my $json = encode_json([$$, [$method => @args]]);
-    open my $fh, '>>', $sharefile or die $!;
-    flock $fh, LOCK_EX;
-    seek $fh, 0, SEEK_END;
-    print $fh "$json\n";
-    close $fh;
+    my $fd = path($sharefile)->open('>>');
+    flock $fd, LOCK_EX;
+    seek $fd, 0, SEEK_END;
+    print $fd "$json\n";
+    close $fd;
 }
 
 sub retrieve_child_tests () {
     return unless -e $sharefile;
-    open my $fh, '<', $sharefile or die $!;
-    flock $fh, LOCK_SH;
+    my $fd = path($sharefile)->open('<');
+    flock $fd, LOCK_SH;
     my %tests;
-    while (my $json = <$fh>) {
+    while (my $line = <$fd>) {
         my $data;
-        try { $data = decode_json($json) }
+        try { $data = decode_json($line) }
         catch ($e) {
-            diag("Error decoding '$json': $e");    # uncoverable statement
-            ok(0, "Valid JSON");    # uncoverable statement
+            diag("Error decoding '$line': $e");    # uncoverable statement
+            ok(0, 'Valid JSON');    # uncoverable statement
             next;    # uncoverable statement
         }
         my ($pid, $test) = @$data;
         push @{$tests{$pid}}, $test;
     }
-    close $fh;
     return \%tests;
 }
 

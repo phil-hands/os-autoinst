@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 
 use Test::Most;
-use Mojo::Base -strict, -signatures;
+use Mojo::Base -signatures;
 
 use Mojo::File 'path';
 use FindBin '$Bin';
@@ -21,6 +21,7 @@ use OpenQA::Test::RunArgs;
 my $has_lua = eval { require Inline::Lua };
 
 $bmwqemu::vars{CASEDIR} = File::Basename::dirname($0) . '/fake';
+$bmwqemu::vars{ENABLE_MODERN_PERL_FEATURES} = 1;
 
 throws_ok { autotest::runalltests } qr/ERROR: no tests loaded/, 'runalltests needs tests loaded first';
 like warning {
@@ -194,13 +195,50 @@ subtest 'test always_rollback flag' => sub {
         stderr_like { autotest::run_all } qr/.*stopping overall test execution because TESTDEBUG has been set.*/, 'reason logged (TESTDEBUG)';
         delete $bmwqemu::vars{TESTDEBUG};
     };
+    snapshot_subtest 'always_run flag ensures execution after fatal failure' => sub {
+        local %autotest::tests = ();
+        local @autotest::testorder = ();
+        local $autotest::last_milestone = undef;
+        local $autotest::last_milestone_active_consoles = [];
+        local $autotest::activated_consoles = [];
+        local $autotest::last_milestone_console = undef;
+
+        loadtest $_ for qw(fatal start next);
+        my ($fatal_test, $normal_test, $cleanup_test) = @autotest::testorder;
+        $mock_autotest->redefine(query_isotovideo => sub ($command, $arguments) {
+                return 1 if $command eq 'backend_can_handle' && $arguments->{function} eq 'snapshots';
+                return {snapshot_done => 1} if $command eq 'backend_make_snapshot';
+                return {};
+        });
+
+        $mock_basetest->redefine(test_flags => sub ($self) {
+                return {fatal => 1} if $self == $fatal_test;
+                return {always_run => 1} if $self == $cleanup_test;
+                return {};
+        });
+        $mock_basetest->redefine(runtest => sub ($self) {
+                die "fatal failure\n" if $self == $fatal_test;
+                return 1;
+        });
+
+        $vm_stopped = 0;
+        my $output = combined_from { autotest::run_all };
+        like $output, qr/skipping tests-start#?[0-9]* \(after fatal failure\)/, 'skipped normal test';
+        like $output, qr/starting next tests\/next\.pm/, 'executed always_run cleanup test';
+        ($died, $completed) = get_tests_done;
+        is $died, 0, 'tests not considered died';
+        is $completed, 0, 'tests did not complete successfully';
+        ok $vm_stopped, 'VM was stopped eventually';
+        is $reverts_done, 0, 'no snapshots loaded after fatal failure';
+        is $snapshots_made, 0, 'no snapshots made after fatal failure';
+    };
     $mock_basetest->unmock($_) for qw(runtest test_flags);
     $mock_autotest->unmock($_) for qw(load_snapshot make_snapshot query_isotovideo);
 };
 
 my $targs = OpenQA::Test::RunArgs->new();
 stderr_like {
-    autotest::loadtest("tests/run_args.pm", name => 'alt_name', run_args => $targs)
+    autotest::loadtest('tests/run_args.pm', name => 'alt_name', run_args => $targs)
 }
 qr@scheduling alt_name tests/run_args.pm@;
 stderr_like { autotest::run_all } qr/finished alt_name tests/, 'dynamic scheduled alt_name shows up';
@@ -208,13 +246,13 @@ stderr_like { autotest::run_all } qr/finished alt_name tests/, 'dynamic schedule
 is($died, 0, 'run_args test should not die');
 is($completed, 1, 'run_args test should complete');
 
-stderr_like { autotest::loadtest("tests/run_args.pm", name => 'alt_name') } qr@scheduling alt_name tests/run_args.pm@;
+stderr_like { autotest::loadtest('tests/run_args.pm', name => 'alt_name') } qr@scheduling alt_name tests/run_args.pm@;
 stderr_like { autotest::run_all } qr/Snapshots are not supported/, 'run_all outputs status on stderr';
 ($died, $completed) = get_tests_done;
 is($died, 0, 'run_args test should not die if there is no run_args');
 is($completed, 0, 'run_args test should not complete if there is no run_args');
 
-throws_ok { autotest::loadtest("tests/run_args.pm", name => 'alt_name', run_args => {foo => 'bar'}) } qr/The run_args must be a sub-class of OpenQA::Test::RunArgs/, 'error message mentions RunArgs';
+throws_ok { autotest::loadtest('tests/run_args.pm', name => 'alt_name', run_args => {foo => 'bar'}) } qr/The run_args must be a sub-class of OpenQA::Test::RunArgs/, 'error message mentions RunArgs';
 
 # now let's make the tests fail...but so far none is fatal. We also
 # have to mock query_isotovideo so we think snapshots are supported.
@@ -247,7 +285,7 @@ $mock_basetest->unmock('runtest');
 # mock reading of the serial output
 $mock_basetest->redefine(search_for_expected_serial_failures => sub ($self) {
         $self->{fatal_failure} = 1;
-        die "Got serial hard failure";
+        die 'Got serial hard failure';
 });
 
 $bmwqemu::vars{MAKETESTSNAPSHOTS} = 1;
@@ -260,7 +298,7 @@ $bmwqemu::vars{MAKETESTSNAPSHOTS} = 0;
 $mock_basetest->unmock('search_for_expected_serial_failures');
 $mock_basetest->redefine(search_for_expected_serial_failures => sub ($self) {
         $self->{fatal_failure} = 0;
-        die "Got serial hard failure";
+        die 'Got serial hard failure';
 });
 
 $autotest::current_test = Test::MockObject->new->set_true('record_resultfile');
@@ -306,6 +344,37 @@ is(@{$autotest::tests{'tests-fatal'}}{@opts}, @{$autotest::tests{'tests-fatal' .
   && is(@{$autotest::tests{'tests-fatal' . $_}}{name}, 'fatal#' . $_)
   for 1 .. 10;
 
+subtest 'scheduling rules' => sub {
+    %autotest::tests = ();
+    @autotest::testorder = ();
+
+    $bmwqemu::vars{EXCLUDE_MODULES} = 'start';
+    autotest::loadtest('tests/start.pm');
+    is scalar @autotest::testorder, 0, 'exclude by name works';
+
+    $bmwqemu::vars{EXCLUDE_MODULES} = 'tests-next';
+    autotest::loadtest('tests/next.pm');
+    is scalar @autotest::testorder, 0, 'exclude by fullname works';
+
+    $bmwqemu::vars{EXCLUDE_MODULES} = '';
+    $bmwqemu::vars{INCLUDE_MODULES} = 'start';
+    loadtest 'start';
+    is scalar @autotest::testorder, 1, 'include by name works';
+    autotest::loadtest('tests/next.pm');
+    is scalar @autotest::testorder, 1, 'include excludes others';
+
+    $bmwqemu::vars{INCLUDE_MODULES} = '';
+    $bmwqemu::vars{EXIT_AFTER_MODULE} = 'next';
+    loadtest 'next';
+    is scalar @autotest::testorder, 2, 'exit_after_module does not exclude itself';
+    autotest::loadtest('tests/fatal.pm');
+    is scalar @autotest::testorder, 2, 'exit_after_module excludes subsequent modules';
+
+    $bmwqemu::vars{EXIT_AFTER_MODULE} = '';
+    @autotest::testorder = ();
+};
+
+
 subtest 'test scheduling test modules at test runtime' => sub {
     $autotest::tests_running = 0;
     @autotest::testorder = ();
@@ -337,9 +406,9 @@ is(autotest::parse_test_path("$sharedir/tests/sle/tests/x11/toolkits/motif.pm"),
 is(autotest::parse_test_path("$sharedir/factory/other/sysrq.pm"), 'other');
 
 subtest 'load test successfully when CASEDIR is a relative path' => sub {
-    symlink($bmwqemu::vars{CASEDIR}, 'foo');
-    $bmwqemu::vars{CASEDIR} = 'foo';
-    like warning { loadtest 'start' }, qr{Subroutine run redefined}, 'We get a warning for loading a test a second time';
+    path($bmwqemu::vars{CASEDIR}, 'tests/start.pm')->copy_to(path('foo/tests')->make_path->child('start2.pm'));
+    local $bmwqemu::vars{CASEDIR} = 'foo';
+    loadtest 'start2';
 };
 
 my $has_python = eval { require Inline::Python };
@@ -392,7 +461,7 @@ subtest 'python with bad run method' => sub {
     my $p1 = $autotest::tests{'tests-pythontest_with_bad_run_fn'};
 
     stderr_like {
-        throws_ok { $p1->runtest } qr{test pythontest_with_bad_run_fn died}, "expected failure on python side";
+        throws_ok { $p1->runtest } qr{test pythontest_with_bad_run_fn died}, 'expected failure on python side';
     } qr{TypeError: run\(\) takes 0 positional arguments but 1 was given}, 'Expected output from pythontest_with_bad_runargs.py';
     is $bmwqemu::vars{PY_SUPPORT_FN_NOT_CALLED}, undef, 'set_var() was never called';
 };
@@ -450,10 +519,13 @@ subtest make_snapshot => sub {
 };
 
 subtest loadtestdir => sub {
+    my $autotest_mock = Test::MockModule->new('autotest');
+    $autotest_mock->redefine(loadtest => sub ($script, @args) {
+            # skip module containing non-strict code as provoking this kind of error is not helpful in this subtest
+            return ($script =~ m/non_strict/) || $autotest_mock->original('loadtest')->($script, @args);
+    });
     $bmwqemu::vars{CASEDIR} = 't/data/tests';
-    stderr_like {
-        autotest::loadtestdir('tests');
-    } qr/debug.*scheduling/, 'loadtestdir is scheduling successfully (perl)';
+    stderr_like { autotest::loadtestdir('tests') } qr/debug.*scheduling/, 'loadtestdir is scheduling successfully (perl)';
     ok exists $autotest::tests{'tests-boot'}, 'boot.pm loaded';
     if ($has_lua) {
         my $w = warning { stderr_like {
@@ -485,7 +557,7 @@ subtest 'test skipping tests' => sub {
 };
 
 subtest 'start_process' => sub {
-    my $fh = path(\"fake-file")->open('<');
+    my $fh = path(\'fake-file')->open('<');
     $autotest::isotovideo = $fh;
     # Test the start_process subroutine
     my ($process, $child) = autotest::start_process();
@@ -495,7 +567,7 @@ subtest 'start_process' => sub {
 
     ok $child->autoflush, 'autoflush was called on child handle';
     ok $fh->autoflush, 'autoflush was called on isotovideo handle';
-    $fh = path(\"fake-file")->open('<');
+    $fh = path(\'fake-file')->open('<');
     $autotest::isotovideo = $fh;
     stderr_like { $process->{code}->(); } qr/Snapshots are not supported/, 'run_all outputs status on stderr';
 };
@@ -526,10 +598,9 @@ subtest 'lua_runtest' => sub {
     like $out, qr{foo = bar}, 'hashes work';
 };
 
-
 done_testing();
 
 END {
-    unlink "vars.json", "base_state.json", "foo";
-    rmtree "testresults";
+    unlink qw(vars.json base_state.json);
+    rmtree $_ for qw(testresults foo);
 }

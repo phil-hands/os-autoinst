@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 use Test::Most;
-use Mojo::Base -strict, -signatures;
+use Mojo::Base -signatures;
 use Test::Mock::Time;
 use Feature::Compat::Try;
 use FindBin '$Bin';
@@ -23,21 +23,11 @@ use Test::Warnings qw(warning :report_warnings);
 my $toplevel_dir = abs_path(dirname(__FILE__) . '/..');
 my $data_dir = "$toplevel_dir/t/data";
 
-sub create_vars ($data) {
-    open(my $varsfh, '>', 'vars.json') || BAIL_OUT('can not create vars.json');
-    my $json = Cpanel::JSON::XS->new->pretty->canonical;
-    print $varsfh $json->encode($data);
-    close($varsfh);
-}
+sub create_vars ($data) { path('vars.json')->spew(Cpanel::JSON::XS->new->pretty->canonical->encode($data)) }
 
 sub read_vars () {
-    local $/;
-    open(my $varsfh, '<', 'vars.json') || BAIL_OUT('can not open vars.json for reading');
-    my $ret;
-    try { $ret = Cpanel::JSON::XS->new->relaxed->decode(<$varsfh>) }
+    try { return Cpanel::JSON::XS->new->relaxed->decode(path('vars.json')->slurp) }
     catch ($e) { die "parse error in vars.json:\n$e" }    # uncoverable statement
-    close($varsfh);
-    return $ret;
 }
 
 subtest 'log_call' => sub {
@@ -59,7 +49,7 @@ subtest 'log_call' => sub {
     stderr_like(\&log_call_test_single, qr{\Q<<< main::log_call_test_single("bar\tbaz\rboo\n")}, 'log_call escapes special characters');
 
     sub log_call_indent {
-        my $lines = ["a", ["b"]];
+        my $lines = ['a', ['b']];
         bmwqemu::log_call(test => $lines);
     }
     stderr_like(\&log_call_indent, qr{\Q<<< main::log_call_indent(test=[\E\n\Q    "a",\E\n\Q    [\E\n\Q      "b"\E\n\Q    ]\E\n\Q  ])}, 'log_call auto indentation');
@@ -77,9 +67,9 @@ subtest 'log_call' => sub {
     stderr_like { log_call_test_secret(text => $do_not_show_me, psk => $do_not_show_me, -masked => $do_not_show_me) } qr{\Q<<< main::log_call_test_secret(text="[masked]", psk="[masked]")}, 'Hide secrets with special regex chars';
     stderr_like { log_call_test_secret(text => "$do_not_show_me$do_not_show_me", -masked => $do_not_show_me) } qr{\Q<<< main::log_call_test_secret(text="[masked][masked]")}, 'Hide secrets if it occure multiple times';
 
-    stderr_like { log_call_test_secret(text => "a666b42c", -masked => ['666', '42']) } qr{\Q<<< main::log_call_test_secret(text="a[masked]b[masked]c")}, 'Hide multiple secrets given as array';
-    stderr_like { log_call_test_secret(text => "a666b42c", -masked => '666', -masked => '42') } qr{\Q<<< main::log_call_test_secret(text="a[masked]b[masked]c")}, 'Hide multiple secrets given as multiple arguments';
-    stderr_like { log_call_test_secret(text => "a666b42c5", -masked => ['666', '5'], -masked => '42') } qr{\Q<<< main::log_call_test_secret(text="a[masked]b[masked]c[masked]")}, 'Hide multiple secrets given in mixed format';
+    stderr_like { log_call_test_secret(text => 'a666b42c', -masked => ['666', '42']) } qr{\Q<<< main::log_call_test_secret(text="a[masked]b[masked]c")}, 'Hide multiple secrets given as array';
+    stderr_like { log_call_test_secret(text => 'a666b42c', -masked => '666', -masked => '42') } qr{\Q<<< main::log_call_test_secret(text="a[masked]b[masked]c")}, 'Hide multiple secrets given as multiple arguments';
+    stderr_like { log_call_test_secret(text => 'a666b42c5', -masked => ['666', '5'], -masked => '42') } qr{\Q<<< main::log_call_test_secret(text="a[masked]b[masked]c[masked]")}, 'Hide multiple secrets given in mixed format';
 
     my $super_long_partly_secret_string = "Hallo world my psk is $do_not_show_me";
     stderr_like { log_call_test_secret(output => $super_long_partly_secret_string, -masked => $do_not_show_me) } qr{\Q<<< main::log_call_test_secret(output="Hallo world my psk is [masked]")}, 'Hide secrets as part of a string';
@@ -130,12 +120,12 @@ subtest 'save_vars' => sub {
 
 subtest load_vars => sub {
     path('vars.json')->spew(']]]');
-    throws_ok { bmwqemu::load_vars() } qr/parse error in vars.json.*malformed/s, "load_vars dies on invalid vars.json";
+    throws_ok { bmwqemu::load_vars() } qr/parse error in vars.json.*malformed/s, 'load_vars dies on invalid vars.json';
 };
 
 subtest 'save_vars no_secret' => sub {
     my $dir = "$data_dir/tests";
-    create_vars({CASEDIR => $dir, _SECRET_TEST => 'my_credentials', MY_PASSWORD => 'secret'});
+    create_vars({CASEDIR => $dir, _SECRET_TEST => 'my_credentials', MY_PASSWORD => 'secret', SNEAKY_TEXT => 'secret', NOT_SECRET => 'SNEAKY_VAL'});
     $bmwqemu::openqa_default_share = $data_dir;
 
     lives_ok {
@@ -148,6 +138,16 @@ subtest 'save_vars no_secret' => sub {
     ok(!$vars{_SECRET_TEST}, '_SECRET_TEST not written to vars.json');
     ok(!$vars{MY_PASSWORD}, 'MY_PASSWORD not written to vars.json');
     is($vars{CASEDIR}, $dir, 'CASEDIR unchanged');
+    is($vars{SNEAKY_TEXT}, 'secret', 'custom text is included by default');
+    is($vars{NOT_SECRET}, 'SNEAKY_VAL', 'variable with matching value but non-matching name is included');
+
+    $bmwqemu::vars{_HIDE_SECRETS_REGEX} = '^SNEAKY_';
+    bmwqemu::save_vars(no_secret => 1);
+    %vars = %{read_vars()};
+    ok(!$vars{SNEAKY_TEXT}, 'custom text name matching regex is excluded');
+    is($vars{NOT_SECRET}, 'SNEAKY_VAL', 'matching value but non-matching name (due to anchor) is still included');
+    is($vars{CASEDIR}, $dir, 'CASEDIR unchanged if custom text matches secret');
+    is($vars{_HIDE_SECRETS_REGEX}, '^SNEAKY_', '_HIDE_SECRETS_REGEX itself is preserved');
 };
 
 subtest 'HDD variables sanity check' => sub {
@@ -168,7 +168,7 @@ subtest 'invalid vars characters' => sub {
     is exists $bmwqemu::vars{LOWERCASE_NOT_ACCEPTED}, 1, 'exists $vars{...} works';
 };
 
-my %new_json = (foo => 'bar', baz => 42, object => bless {this => "cannot be encoded"}, 'Foo');
+my %new_json = (foo => 'bar', baz => 42, object => bless {this => 'cannot be encoded'}, 'Foo');
 throws_ok { bmwqemu::save_json_file(\%new_json, 'new_json_file.json') } qr{Cannot encode input.*encountered object.*bless.*cannot be encoded}s;
 delete $new_json{object};
 ok bmwqemu::save_json_file(\%new_json, 'new_json_file.json'), 'JSON file can be saved with save_json_file';

@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 
 use Test::Most;
-use Mojo::Base -strict, -signatures;
+use Mojo::Base -signatures;
 use Test::Warnings ':report_warnings';
 use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
@@ -32,7 +32,7 @@ sub write_with_thumbnail (@) { }
 
 # Anything added to $serial_buffer will be returned by the next call
 # to read_serial, used e.g. by basetest::get_new_serial_output.
-my $serial_buffer = "";
+my $serial_buffer = '';
 # Mock the JSON call for read_serial
 my $cmds;
 my $jsonmod = Test::MockModule->new('myjsonrpc');
@@ -42,7 +42,7 @@ my $last_screenshot_data;
 my $fake_ignore_failure;
 my $suppress_match;
 my @selected_consoles;
-sub fake_send_json ($to_fd, $cmd) { push(@$cmds, $cmd) }
+sub fake_send_json ($to_fd, $cmd) { push @$cmds, $cmd }
 
 sub fake_read_json ($fd) {
     my $lcmd = $cmds->[-1];
@@ -75,11 +75,11 @@ $mock_bmwqemu->noop('log_call');
 
 subtest run_post_fail_test => sub {
     my $basetest_class = 'basetest';
-    Test::MockModule->new("autotest")->noop('set_current_test');
+    Test::MockModule->new('autotest')->noop('set_current_test');
     my $mock_basetest = Test::MockModule->new($basetest_class);
     $mock_basetest->noop('take_screenshot');
-    $mock_basetest->mock(run => sub { die(); });
-    my $basetest = bless({details => [], name => 'foo', category => 'category1', execute_time => 42}, $basetest_class);
+    $mock_basetest->mock(run => sub { die });
+    my $basetest = bless {details => [], name => 'foo', category => 'category1', execute_time => 42}, $basetest_class;
     my $logs = combined_from { dies_ok { $basetest->runtest } 'run_post_fail ends up with die (1)' };
     like $logs, qr/Test died/, 'test died';
     like $logs, qr/post fail hooks runtime:/, 'post fail hook ran and its runtime is logged';
@@ -115,17 +115,6 @@ subtest modules_test => sub {
     $basetest->{class} = 'foo';
     $basetest->{fullname} = 'installation-foo';
     ok($basetest->is_applicable, 'module is applicable by default');
-    $bmwqemu::vars{EXCLUDE_MODULES} = 'foo,bar';
-    ok(!$basetest->is_applicable, 'module can be excluded');
-    $bmwqemu::vars{EXCLUDE_MODULES} = 'installation-foo';
-    ok(!$basetest->is_applicable, 'model can be excluded by fullname');
-    $bmwqemu::vars{EXCLUDE_MODULES} = '';
-    $bmwqemu::vars{INCLUDE_MODULES} = 'bar,baz';
-    ok(!$basetest->is_applicable, 'modules can be excluded based on a passlist');
-    $bmwqemu::vars{INCLUDE_MODULES} = 'bar,baz,foo';
-    ok($basetest->is_applicable, 'a passlisted module shows up');
-    $bmwqemu::vars{EXCLUDE_MODULES} = 'foo';
-    ok(!$basetest->is_applicable, 'passlisted modules are overridden by blocklist');
 };
 
 subtest parse_serial_output => sub {
@@ -220,21 +209,21 @@ subtest parse_serial_output => sub {
 subtest get_new_serial_output => sub {
     my $mock_basetest = Test::MockModule->new('basetest');
     my $basetest = basetest->new('installation');
-    $serial_buffer = "Some serial string";
+    $serial_buffer = 'Some serial string';
     is($basetest->get_new_serial_output(), 'Some serial string', 'returns serial output');
     is($basetest->get_new_serial_output(), '', 'returns nothing if nothing got added');
-    $serial_buffer .= "Some more data";
+    $serial_buffer .= 'Some more data';
     is($basetest->get_new_serial_output(), 'Some more data', 'returns new serial output');
 };
 
 subtest record_testresult => sub {
     my $basetest_class = 'basetest';
-    my $basetest = bless({
-            result => undef,
-            details => [],
-            test_count => 0,
-            name => 'test',
-    }, $basetest_class);
+    my $basetest = bless {
+        result => undef,
+        details => [],
+        test_count => 0,
+        name => 'test',
+    }, $basetest_class;
 
     is_deeply($basetest->record_testresult(), {result => 'unk'}, 'adding unknown result');
     is($basetest->{result}, undef, 'test result unaffected');
@@ -272,10 +261,10 @@ subtest record_testresult => sub {
     my $res = $basetest->take_screenshot();
     is(ref delete $res->{frametime}, 'ARRAY', 'frametime returned');
 
-    is_deeply($res, {result => 'unk', screenshot => 'test-11.png'},
+    is_deeply($res, {result => 'unk', screenshot => 'test-10.png'},
         'mock image added to details');
 
-    is($basetest->{test_count}, 11, 'test_count accumulated');
+    is($basetest->{test_count}, 10, 'test_count accumulated');
     is(scalar @{$basetest->{details}}, 10, 'all details added');
 };
 
@@ -299,7 +288,7 @@ delete $bmwqemu::vars{MAX_TEST_STEPS};
 
 subtest record_screenmatch => sub {
     my $basetest = basetest->new();
-    my $image = bless({} => __PACKAGE__);
+    my $image = bless {} => __PACKAGE__;
     my %match = (
         area => [
             {x => 1, y => 2, w => 3, h => 4, similarity => 0, result => 'ok'},
@@ -371,7 +360,7 @@ subtest record_screenmatch => sub {
     # check a needle has workaround property
     my $basetest_for_workaround = basetest->new();
     my $misc_needles_dir = dirname(__FILE__) . '/misc_needles/';
-    my $needle_file = $misc_needles_dir . "check-workaround-hash-20190522.json";
+    my $needle_file = $misc_needles_dir . 'check-workaround-hash-20190522.json';
     my %workaround_match = (
         area => [
             {x => 1, y => 2, w => 3, h => 4, similarity => 0, result => 'ok'},

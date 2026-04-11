@@ -4,11 +4,11 @@
 
 
 use Test::Most;
-use Mojo::Base -strict, -signatures;
+use Mojo::Base -signatures;
 
 use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
-use OpenQA::Test::TimeLimit '450';
+use OpenQA::Test::TimeLimit '300';
 use Test::Warnings ':report_warnings';
 use File::Basename;
 use Cwd 'abs_path';
@@ -25,7 +25,7 @@ mkdir $pool_dir;
 note("data dir: $data_dir");
 note("pool dir: $pool_dir");
 
-chdir($pool_dir);
+chdir $pool_dir;
 my $cleanup = scope_guard sub { chdir $Bin; undef $dir };
 
 my $casedir = path($data_dir, 'tests');
@@ -43,17 +43,22 @@ path('vars.json')->spew(<<EOV);
    "VERSION" : "1",
    "SSH_CONNECT_RETRY"  : "2",
    "SSH_CONNECT_RETRY_INTERVAL"  : ".001",
+   "VNC_CONNECT_SLEEP" : "0",
+   "VNC_CONNECT_TIMEOUT_LOCAL" : "0.001",
+   "VNC_CONNECT_TIMEOUT_REMOTE" : "0.001",
    "NAME" : "00001-1-i386@32bit",
+   "TEST_NON_STRICT_MODULE": "1"
 }
 EOV
 # create screenshots
 path('live_log')->touch;
-system("cd $toplevel_dir && perl $toplevel_dir/isotovideo --workdir $pool_dir -d 2>&1 | tee $pool_dir/autoinst-log.txt");
+system "cd $toplevel_dir && perl $toplevel_dir/isotovideo --workdir $pool_dir -d 2>&1 | tee $pool_dir/autoinst-log.txt";
 my $log = path('autoinst-log.txt')->slurp;
 my $version = -e "$toplevel_dir/.git" ? qr/[a-f0-9]+/ : 'UNKNOWN';
 like $log, qr/Current version is $version [interface v[0-9]+]/, 'version read from git';
 like $log, qr/\d*: EXIT 0/, 'test executed fine';
 like $log, qr/Snapshots are supported/, 'Snapshots are enabled';
+like $log, qr/Bareword "FOO" not allowed.*non_strict_module/, 'error about test module violating strictness';
 unlike $log, qr/Tests died:/, 'Tests did not fail within modules' or diag "autoinst-log.txt: $log";
 unlike $log, qr/script_run: DEPRECATED call of script_run.+die_on_timeout/, 'no deprecation warning for script_run';
 like $log, qr/do not wait_still_screen/, 'test type string and do not wait';
@@ -69,12 +74,12 @@ like $log, qr/save_tmp_file returned expected file/, 'save_tmp_file test';
 unlike $log, qr/warn.*qemu-system.*terminating/, 'No warning about expected termination';
 
 my $ignore_results_re = qr/fail/;
-for my $result (grep { $_ !~ $ignore_results_re } glob("testresults/result*.json")) {
+for my $result (grep { $_ !~ $ignore_results_re } glob 'testresults/result*.json') {
     my $json = decode_json(path($result)->slurp);
     is($json->{result}, 'ok', "Result in $result is ok");
 }
 
-for my $result (glob("testresults/result*fail*.json")) {
+for my $result (glob 'testresults/result*fail*.json') {
     my $json = decode_json(path($result)->slurp);
     is($json->{result}, 'fail', "Result in $result is fail");
 }

@@ -14,7 +14,7 @@ use Mojo::Base -strict, -signatures;
 use feature 'say';
 
 sub new ($class, $console) {
-    my $self = bless({class => $class, console => $console}, $class);
+    my $self = bless {class => $class, console => $console}, $class;
     return $self;
 }
 
@@ -30,7 +30,7 @@ sub AUTOLOAD {    # no:style:signatures
     $function =~ s,.*::,,;
 
     # allow symbolic references
-    no strict 'refs';
+    no strict 'refs';    ## no critic (TestingAndDebugging::ProhibitNoStrict)
     *$AUTOLOAD = sub {    # no:style:signatures
         my $self = shift;
         my $args = \@_;

@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 
 use Test::Most;
-use Mojo::Base -strict, -signatures;
+use Mojo::Base -signatures;
 use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
 use OpenQA::Test::TimeLimit '5';
@@ -94,6 +94,50 @@ sub _is_xml ($actual_xml_data, $expected_xml_file_path) {
     ok 'XML looks as expected';
 }
 
+sub _mock_svirt_vmware ($cmds_ref, $ssh_cmds_ref) {
+    $bmwqemu::vars{VMWARE_HOST} = 'h';
+    $bmwqemu::vars{VMWARE_USERNAME} = 'u';
+    $bmwqemu::vars{VMWARE_PASSWORD} = 'p';
+
+    my $chan_mock = Test::MockObject->new->set_true(qw(write send_eof close read2 eof exit_status));
+    my $backend_mock = Test::MockModule->new('backend::svirt');
+    my $console_mock = Test::MockModule->new('consoles::sshVirtsh');
+    my $tmp_mock = Test::MockModule->new('File::Temp');
+    $console_mock->redefine(run_cmd => sub ($self, $cmd, %args) { push @$cmds_ref, $cmd; 0 });
+    $console_mock->redefine(get_cmd_output => sub ($self, $cmd, %args) { push @$cmds_ref, $cmd; 0 });
+    $backend_mock->redefine(run_ssh_cmd => sub ($self, $cmd, %args) { push @$cmds_ref, $cmd; 0 });
+    $backend_mock->redefine(run_ssh => sub ($self, $cmd, %args) { push @$ssh_cmds_ref, $cmd; (undef, $chan_mock) });
+    $backend_mock->redefine(start_serial_grab => 1);
+    $console_mock->redefine(get_ssh_credentials => sub { (hostname => 'foo', username => 'root', password => '123') });
+    $tmp_mock->redefine(tempfile => sub { (undef, '/t') });
+    return {backend => $backend_mock, console => $console_mock, tmp => $tmp_mock};
+}
+
+sub _check_vmware_cmds ($cmds, $extra_cmds = []) {
+    like shift @$cmds, qr/cat > \/t <<.*username=u.*password=p.*auth-esx-h/s, 'config written';
+    my $s = 'virsh -c esx://u@h/?no_verify=1\\&authfile=/t ';
+    my @expected = (
+        $s . ' destroy openQA-SUT-1',
+        $s . ' undefine --snapshots-metadata openQA-SUT-1',
+        $s . ' define /var/lib/libvirt/images/openQA-SUT-1.xml',
+        'echo \'bios.bootDelay = "10000"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
+        'test -e /vmfs/volumes/datastore1/openQA/openQA-SUT-1.nvram',
+        'echo \'nvram = "openQA-SUT-1.nvram"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
+        @$extra_cmds,
+        $s . ' start openQA-SUT-1 2> >(tee /tmp/os-autoinst-openQA-SUT-1-stderr.log >&2)',
+        $s . ' dumpxml openQA-SUT-1'
+    );
+    is_deeply $cmds, \@expected, 'expected commands invoked' or always_explain $cmds;
+}
+
+sub _new_svirt_console ($ssh_creds) {
+    my $svirt = consoles::sshVirtsh->new('svirt');
+    $svirt->backend(backend::baseclass->new);
+    $svirt->_init_ssh($ssh_creds);
+    $svirt->_init_xml();
+    return $svirt;
+}
+
 subtest 'XML config for VNC and serial console' => sub {
     $svirt_console->_init_xml();
     $testapi::password = 'secret';
@@ -144,18 +188,12 @@ subtest 'allow to add, remove elements and set attributes in the domain XML' => 
     like $svirt_console->{domainxml}->toString, qr/<funny><guy hello="world"\/><\/funny>/i, 'set attributes successfully in the domain XML';
 };
 
-subtest 'check virsh() method' => sub {
-    $bmwqemu::vars{VMWARE_REMOTE_VMM} = 'my_vmm';
-    my $virsh = consoles::sshVirtsh::virsh();
-    is $virsh, 'virsh my_vmm', 'correct output from virsh()';
-};
-
 subtest 'check suspend() method' => sub {
     my $console_mock = Test::MockModule->new('consoles::sshVirtsh');
     my @cmds;
     $console_mock->redefine(run_cmd => sub ($self, $cmd, %args) { push @cmds, $cmd; 0 });
     $svirt_console->suspend();
-    is_deeply \@cmds, ['virsh my_vmm suspend openQA-SUT-1'], 'correct command from suspend()';
+    is_deeply \@cmds, ['virsh suspend openQA-SUT-1'], 'correct command from suspend()';
 };
 
 subtest 'check resume() method' => sub {
@@ -163,7 +201,15 @@ subtest 'check resume() method' => sub {
     my @cmds;
     $console_mock->redefine(run_cmd => sub ($self, $cmd, %args) { push @cmds, $cmd; 0 });
     $svirt_console->resume();
-    is_deeply \@cmds, ['virsh my_vmm resume openQA-SUT-1'], 'correct command from suspend()';
+    is_deeply \@cmds, ['virsh resume openQA-SUT-1'], 'correct command from suspend()';
+};
+
+subtest 'check stop_vm() method' => sub {
+    my $backend_mock = Test::MockModule->new('backend::svirt');
+    my $called = 0;
+    $backend_mock->redefine(do_stop_vm_svirt => sub { $called = 1 });
+    $svirt_console->stop_vm();
+    is $called, 1, 'do_stop_vm_svirt called from stop_vm()';
 };
 
 subtest 'check get_remote_vmm() method' => sub {
@@ -189,35 +235,10 @@ subtest 'XML config with UEFI loader and VMware' => sub {
 };
 
 subtest 'starting VMware console' => sub {
-    $bmwqemu::vars{VMWARE_HOST} = 'h';
-    $bmwqemu::vars{VMWARE_USERNAME} = 'u';
-    $bmwqemu::vars{VMWARE_PASSWORD} = 'p';
-
-    my $chan_mock = Test::MockObject->new->set_true(qw(write send_eof close read2 eof exit_status));
-    my $backend_mock = Test::MockModule->new('backend::svirt');
-    my $console_mock = Test::MockModule->new('consoles::sshVirtsh');
-    my $tmp_mock = Test::MockModule->new('File::Temp');
     my (@cmds, @ssh_cmds);
-    $console_mock->redefine(run_cmd => sub ($self, $cmd, %args) { push @cmds, $cmd; 0 });
-    $console_mock->redefine(get_cmd_output => sub ($self, $cmd, %args) { push @cmds, $cmd; 0 });
-    $backend_mock->redefine(run_ssh => sub ($self, $cmd, %args) { push @ssh_cmds, $cmd; (undef, $chan_mock) });
-    $backend_mock->redefine(start_serial_grab => 1);
-    $console_mock->redefine(get_ssh_credentials => sub { (hostname => 'foo', username => 'root', password => '123') });
-    $tmp_mock->redefine(tempfile => sub { (undef, '/t') });
-
+    my $mocks = _mock_svirt_vmware(\@cmds, \@ssh_cmds);
     $svirt_console->define_and_start;
-    like shift @cmds, qr/cat > \/t <<.*username=u.*password=p.*auth-esx-h/s, 'config written';
-    my $s = 'virsh -c esx://u@h/?no_verify=1\\&authfile=/t ';
-    is_deeply \@cmds, [
-        $s . ' destroy openQA-SUT-1 |& grep -v "\\(failed to get domain\\|Domain not found\\)"',
-        $s . ' undefine --snapshots-metadata openQA-SUT-1 |& grep -v "\\(failed to get domain\\|Domain not found\\)"',
-        $s . ' define /var/lib/libvirt/images/openQA-SUT-1.xml',
-        'echo \'bios.bootDelay = "10000"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
-        'test -e /vmfs/volumes/datastore1/openQA/openQA-SUT-1.nvram',
-        'echo \'nvram = "openQA-SUT-1.nvram"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
-        $s . ' start openQA-SUT-1 2> >(tee /tmp/os-autoinst-openQA-SUT-1-stderr.log >&2)',
-        $s . ' dumpxml openQA-SUT-1'
-    ], 'expected commands invoked' or always_explain \@cmds;
+    _check_vmware_cmds(\@cmds);
 };
 
 subtest 'test config encoding' => sub {
@@ -238,139 +259,58 @@ subtest 'test config encoding' => sub {
 };
 
 subtest 'starting VMware console with InvalidConfig' => sub {
-    $bmwqemu::vars{VMWARE_HOST} = 'h';
-    $bmwqemu::vars{VMWARE_USERNAME} = 'u';
-    $bmwqemu::vars{VMWARE_PASSWORD} = 'p';
     $bmwqemu::vars{GUESTINFO_COMBUSTION} = 'someTestScript';
     $bmwqemu::vars{GUESTINFO_CONFIG} = 'NotValid';
 
-    my $chan_mock = Test::MockObject->new->set_true(qw(write send_eof close read2 eof exit_status));
-    my $backend_mock = Test::MockModule->new('backend::svirt');
-    my $console_mock = Test::MockModule->new('consoles::sshVirtsh');
-    my $tmp_mock = Test::MockModule->new('File::Temp');
     my (@cmds, @ssh_cmds);
-    $console_mock->redefine(run_cmd => sub ($self, $cmd, %args) { push @cmds, $cmd; 0 });
-    $console_mock->redefine(get_cmd_output => sub ($self, $cmd, %args) { push @cmds, $cmd; 0 });
-    $backend_mock->redefine(run_ssh => sub ($self, $cmd, %args) { push @ssh_cmds, $cmd; (undef, $chan_mock) });
-    $backend_mock->redefine(start_serial_grab => 1);
-    $console_mock->redefine(get_ssh_credentials => sub { (hostname => 'foo', username => 'root', password => '123') });
-    $tmp_mock->redefine(tempfile => sub { (undef, '/t') });
-
+    my $mocks = _mock_svirt_vmware(\@cmds, \@ssh_cmds);
     dies_ok { $svirt_console->define_and_start } 'Invalid GUESTINFO_CONFIG was passed';
 };
 
 subtest 'starting VMware console with combustion' => sub {
-    $bmwqemu::vars{VMWARE_HOST} = 'h';
-    $bmwqemu::vars{VMWARE_USERNAME} = 'u';
-    $bmwqemu::vars{VMWARE_PASSWORD} = 'p';
     $bmwqemu::vars{GUESTINFO_COMBUSTION} = 'someTestScript';
     $bmwqemu::vars{GUESTINFO_CONFIG} = 'combustion';
 
-    my $chan_mock = Test::MockObject->new->set_true(qw(write send_eof close read2 eof exit_status));
-    my $backend_mock = Test::MockModule->new('backend::svirt');
-    my $console_mock = Test::MockModule->new('consoles::sshVirtsh');
-    my $tmp_mock = Test::MockModule->new('File::Temp');
     my (@cmds, @ssh_cmds);
-    $console_mock->redefine(run_cmd => sub ($self, $cmd, %args) { push @cmds, $cmd; 0 });
-    $console_mock->redefine(get_cmd_output => sub ($self, $cmd, %args) { push @cmds, $cmd; 0 });
-    $backend_mock->redefine(run_ssh => sub ($self, $cmd, %args) { push @ssh_cmds, $cmd; (undef, $chan_mock) });
-    $backend_mock->redefine(start_serial_grab => 1);
-    $console_mock->redefine(get_ssh_credentials => sub { (hostname => 'foo', username => 'root', password => '123') });
-    $tmp_mock->redefine(tempfile => sub { (undef, '/t') });
-    $console_mock->redefine(_encode_config => sub ($self, $f, $k) { 'testingCombustion' });
+    my $mocks = _mock_svirt_vmware(\@cmds, \@ssh_cmds);
+    $mocks->{console}->redefine(_encode_config => sub ($self, $f, $k) { 'testingCombustion' });
 
     $svirt_console->define_and_start;
-    like shift @cmds, qr/cat > \/t <<.*username=u.*password=p.*auth-esx-h/s, 'config written';
-    my $s = 'virsh -c esx://u@h/?no_verify=1\\&authfile=/t ';
-    is_deeply \@cmds, [
-        $s . ' destroy openQA-SUT-1 |& grep -v "\\(failed to get domain\\|Domain not found\\)"',
-        $s . ' undefine --snapshots-metadata openQA-SUT-1 |& grep -v "\\(failed to get domain\\|Domain not found\\)"',
-        $s . ' define /var/lib/libvirt/images/openQA-SUT-1.xml',
-        'echo \'bios.bootDelay = "10000"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
-        'test -e /vmfs/volumes/datastore1/openQA/openQA-SUT-1.nvram',
-        'echo \'nvram = "openQA-SUT-1.nvram"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
-        'echo \'guestinfo.combustion.script = "testingCombustion"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
-        $s . ' start openQA-SUT-1 2> >(tee /tmp/os-autoinst-openQA-SUT-1-stderr.log >&2)',
-        $s . ' dumpxml openQA-SUT-1'
-    ], 'expected commands invoked' or always_explain \@cmds;
+    _check_vmware_cmds(\@cmds, ['echo \'guestinfo.combustion.script = "testingCombustion"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx']);
 };
 
 subtest 'starting VMware console with ignition' => sub {
-    $bmwqemu::vars{VMWARE_HOST} = 'h';
-    $bmwqemu::vars{VMWARE_USERNAME} = 'u';
-    $bmwqemu::vars{VMWARE_PASSWORD} = 'p';
     $bmwqemu::vars{GUESTINFO_IGNITION} = 'testing/config.ign';
     $bmwqemu::vars{GUESTINFO_CONFIG} = 'ignition';
     $bmwqemu::vars{GUESTINFO_COMBUSTION} = undef;
 
-    my $chan_mock = Test::MockObject->new->set_true(qw(write send_eof close read2 eof exit_status));
-    my $backend_mock = Test::MockModule->new('backend::svirt');
-    my $console_mock = Test::MockModule->new('consoles::sshVirtsh');
-    my $tmp_mock = Test::MockModule->new('File::Temp');
     my (@cmds, @ssh_cmds);
-    $console_mock->redefine(run_cmd => sub ($self, $cmd, %args) { push @cmds, $cmd; 0 });
-    $console_mock->redefine(get_cmd_output => sub ($self, $cmd, %args) { push @cmds, $cmd; 0 });
-    $backend_mock->redefine(run_ssh => sub ($self, $cmd, %args) { push @ssh_cmds, $cmd; (undef, $chan_mock) });
-    $backend_mock->redefine(start_serial_grab => 1);
-    $console_mock->redefine(get_ssh_credentials => sub { (hostname => 'foo', username => 'root', password => '123') });
-    $tmp_mock->redefine(tempfile => sub { (undef, '/t') });
-    $console_mock->redefine(_encode_config => sub ($self, $f, $k) { 'ignitionTEST' });
+    my $mocks = _mock_svirt_vmware(\@cmds, \@ssh_cmds);
+    $mocks->{console}->redefine(_encode_config => sub ($self, $f, $k) { 'ignitionTEST' });
 
     $svirt_console->define_and_start;
-    like shift @cmds, qr/cat > \/t <<.*username=u.*password=p.*auth-esx-h/s, 'config written';
-    my $s = 'virsh -c esx://u@h/?no_verify=1\\&authfile=/t ';
-    is_deeply \@cmds, [
-        $s . ' destroy openQA-SUT-1 |& grep -v "\\(failed to get domain\\|Domain not found\\)"',
-        $s . ' undefine --snapshots-metadata openQA-SUT-1 |& grep -v "\\(failed to get domain\\|Domain not found\\)"',
-        $s . ' define /var/lib/libvirt/images/openQA-SUT-1.xml',
-        'echo \'bios.bootDelay = "10000"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
-        'test -e /vmfs/volumes/datastore1/openQA/openQA-SUT-1.nvram',
-        'echo \'nvram = "openQA-SUT-1.nvram"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
-        'echo \'guestinfo.ignition.config.data.encoding = "gzip+base64"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
-        'echo \'guestinfo.ignition.config.data = "ignitionTEST"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
-        $s . ' start openQA-SUT-1 2> >(tee /tmp/os-autoinst-openQA-SUT-1-stderr.log >&2)',
-        $s . ' dumpxml openQA-SUT-1'
-    ], 'expected commands invoked' or always_explain \@cmds;
+    _check_vmware_cmds(\@cmds, [
+            'echo \'guestinfo.ignition.config.data.encoding = "gzip+base64"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
+            'echo \'guestinfo.ignition.config.data = "ignitionTEST"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx'
+    ]);
 };
 
 subtest 'starting VMware console with cloud-init' => sub {
-    $bmwqemu::vars{VMWARE_HOST} = 'h';
-    $bmwqemu::vars{VMWARE_USERNAME} = 'u';
-    $bmwqemu::vars{VMWARE_PASSWORD} = 'p';
     $bmwqemu::vars{GUESTINFO_CLOUD_INIT} = 'someCloud_init_file1, meta_data';
     $bmwqemu::vars{GUESTINFO_CONFIG} = 'cloud-init';
     $bmwqemu::vars{GUESTINFO_COMBUSTION} = undef;
 
-    my $chan_mock = Test::MockObject->new->set_true(qw(write send_eof close read2 eof exit_status));
-    my $backend_mock = Test::MockModule->new('backend::svirt');
-    my $console_mock = Test::MockModule->new('consoles::sshVirtsh');
-    my $tmp_mock = Test::MockModule->new('File::Temp');
     my (@cmds, @ssh_cmds);
-    $console_mock->redefine(run_cmd => sub ($self, $cmd, %args) { push @cmds, $cmd; 0 });
-    $console_mock->redefine(get_cmd_output => sub ($self, $cmd, %args) { push @cmds, $cmd; 0 });
-    $backend_mock->redefine(run_ssh => sub ($self, $cmd, %args) { push @ssh_cmds, $cmd; (undef, $chan_mock) });
-    $backend_mock->redefine(start_serial_grab => 1);
-    $console_mock->redefine(get_ssh_credentials => sub { (hostname => 'foo', username => 'root', password => '123') });
-    $tmp_mock->redefine(tempfile => sub { (undef, '/t') });
-    $console_mock->redefine(_encode_config => sub ($self, $f, $k) { 'CI_test_CONF' });
+    my $mocks = _mock_svirt_vmware(\@cmds, \@ssh_cmds);
+    $mocks->{console}->redefine(_encode_config => sub ($self, $f, $k) { 'CI_test_CONF' });
 
     $svirt_console->define_and_start;
-    like shift @cmds, qr/cat > \/t <<.*username=u.*password=p.*auth-esx-h/s, 'config written';
-    my $s = 'virsh -c esx://u@h/?no_verify=1\\&authfile=/t ';
-    is_deeply \@cmds, [
-        $s . ' destroy openQA-SUT-1 |& grep -v "\\(failed to get domain\\|Domain not found\\)"',
-        $s . ' undefine --snapshots-metadata openQA-SUT-1 |& grep -v "\\(failed to get domain\\|Domain not found\\)"',
-        $s . ' define /var/lib/libvirt/images/openQA-SUT-1.xml',
-        'echo \'bios.bootDelay = "10000"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
-        'test -e /vmfs/volumes/datastore1/openQA/openQA-SUT-1.nvram',
-        'echo \'nvram = "openQA-SUT-1.nvram"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
-        'echo \'guestinfo.userdata.encoding = "gzip+base64"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
-        'echo \'guestinfo.metadata.encoding = "gzip+base64"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
-        'echo \'guestinfo.userdata = "CI_test_CONF"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
-        'echo \'guestinfo.metadata = "CI_test_CONF"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
-        $s . ' start openQA-SUT-1 2> >(tee /tmp/os-autoinst-openQA-SUT-1-stderr.log >&2)',
-        $s . ' dumpxml openQA-SUT-1'
-    ], 'expected commands invoked' or always_explain \@cmds;
+    _check_vmware_cmds(\@cmds, [
+            'echo \'guestinfo.userdata.encoding = "gzip+base64"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
+            'echo \'guestinfo.metadata.encoding = "gzip+base64"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
+            'echo \'guestinfo.userdata = "CI_test_CONF"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx',
+            'echo \'guestinfo.metadata = "CI_test_CONF"\' >> /vmfs/volumes/datastore1/openQA/openQA-SUT-1.vmx'
+    ]);
 };
 
 subtest 'SSH credentials' => sub {
@@ -396,7 +336,7 @@ subtest 'SSH usage in console::sshVirtsh' => sub {
     my $mock_baseclass = Test::MockModule->new('backend::baseclass');
     $mock_baseclass->redefine('run_ssh_cmd' => sub ($self, $cmd, %args) {
             die 'Time out waiting for data (-9 LIBSSH2_ERROR_TIMEOUT)' if $fake_timeouts-- > 0;
-            for my $key (keys(%ssh_expect)) {
+            for my $key (keys %ssh_expect) {
                 is($args{$key}, $ssh_expect{$key}, "Correct $key for ssh connection") if $ssh_expect{$key};
             }
             if (ref($run_ssh_cmd_return) eq 'ARRAY') {
@@ -409,22 +349,22 @@ subtest 'SSH usage in console::sshVirtsh' => sub {
     # W/A cause $svirt_console->activate() didn't worked so far
     $svirt_console->_init_ssh($ssh_creds_svirt);
     $run_ssh_cmd_return = 0;
-    is($svirt_console->run_cmd('echo "BLAFAFU"'), 0, "sshVirtsh::run_cmd() test return value");
+    is($svirt_console->run_cmd('echo "BLAFAFU"'), 0, 'sshVirtsh::run_cmd() test return value');
 
     $run_ssh_cmd_return = [0, 'BLAFAFU', ''];
     $ssh_expect{wantarray} = 1;
-    is_deeply([$svirt_console->run_cmd('echo -n "BLAFAFU"', wantarray => 1)], $run_ssh_cmd_return, "sshVirtsh::run_cmd_(wantarray => 1) ");
+    is_deeply([$svirt_console->run_cmd('echo -n "BLAFAFU"', wantarray => 1)], $run_ssh_cmd_return, 'sshVirtsh::run_cmd_(wantarray => 1)');
 
     $run_ssh_cmd_return = [undef, 'BLAFAFU', undef];
-    is($svirt_console->get_cmd_output('echo -n "BLAFAFU"'), 'BLAFAFU', "sshVirtsh::get_cmd_output()");
+    is($svirt_console->get_cmd_output('echo -n "BLAFAFU"'), 'BLAFAFU', 'sshVirtsh::get_cmd_output()');
 
     $run_ssh_cmd_return = [undef, 'STDOUT', 'STDERR'];
-    is_deeply($svirt_console->get_cmd_output('echo -n "BLAFAFU"', {wantarray => 1}), ['STDOUT', 'STDERR'], "sshVirtsh::get_cmd_output(wantarray => 1 ");
+    is_deeply($svirt_console->get_cmd_output('echo -n "BLAFAFU"', {wantarray => 1}), ['STDOUT', 'STDERR'], 'sshVirtsh::get_cmd_output(wantarray => 1)');
     $ssh_expect{wantarray} = undef;
 
     $ssh_expect{keep_open} = 0;
     $run_ssh_cmd_return = 0;
-    is($svirt_console->run_cmd('echo "BLAFAFU"', keep_open => 0), 0, "sshVirtsh::run_cmd(keep_open=>0) test return value ");
+    is($svirt_console->run_cmd('echo "BLAFAFU"', keep_open => 0), 0, 'sshVirtsh::run_cmd(keep_open=>0) test return value ');
     $ssh_expect{keep_open} = undef;
 
     subtest 'SSH usage in consoles::sshVirtsh(vmware)' => sub {
@@ -436,18 +376,18 @@ subtest 'SSH usage in console::sshVirtsh' => sub {
         $svirt_vmware_console->_init_ssh($ssh_creds_svirt);
         $svirt_vmware_console->backend(backend::baseclass->new);
 
-        is($svirt_vmware_console->run_cmd('echo "BLAFAFU"'), 0, "sshVirtsh::run_cmd() Check use of `default` credentials");
+        is($svirt_vmware_console->run_cmd('echo "BLAFAFU"'), 0, 'sshVirtsh::run_cmd() Check use of `default` credentials');
 
         $run_ssh_cmd_return = [undef, 'STDOUT', undef];
-        is_deeply($svirt_console->get_cmd_output('echo -n "BLAFAFU"'), 'STDOUT', "sshVirtsh::get_cmd_output() Check use of `default` credentials");
+        is_deeply($svirt_console->get_cmd_output('echo -n "BLAFAFU"'), 'STDOUT', 'sshVirtsh::get_cmd_output() Check use of `default` credentials');
 
         $ssh_expect{hostname} = 'my_vmware_host';
         $ssh_expect{password} = 'my_vmware_password';
         $run_ssh_cmd_return = 0;
-        is($svirt_vmware_console->run_cmd('echo "BLAFAFU"', domain => 'sshVMwareServer'), 0, "sshVirtsh::run_cmd(domain => sshVMwareServer) check use of VMWARE credentials ");
+        is($svirt_vmware_console->run_cmd('echo "BLAFAFU"', domain => 'sshVMwareServer'), 0, 'sshVirtsh::run_cmd(domain => sshVMwareServer) check use of VMWARE credentials');
 
         $run_ssh_cmd_return = [undef, 'STDOUT', undef];
-        is_deeply($svirt_vmware_console->get_cmd_output('echo -n "BLAFAFU"', {domain => 'sshVMwareServer'}), 'STDOUT', "sshVirtsh::get_cmd_output() Check use of VMWARE credentials");
+        is_deeply($svirt_vmware_console->get_cmd_output('echo -n "BLAFAFU"', {domain => 'sshVMwareServer'}), 'STDOUT', 'sshVirtsh::get_cmd_output() Check use of VMWARE credentials');
     };
 
     subtest 'running command with retry on ssh timeout' => sub {
@@ -501,8 +441,8 @@ subtest 'Method backend::svirt::open_serial_console_via_ssh()' => sub {
             return !!($test_log_cnt > 0 ? --$test_log_cnt : 0) if ($cmd =~ m/^test -e/);
             return $grep_return if ($cmd =~ m/^grep -q/);
             push @deleted_logs, ($cmd =~ /(\S+)$/) if ($cmd =~ / && rm /);
-            return (0, "FOOBAR_OUTPUT", '') if ($cmd =~ m/^cat /);
-            die("Adopt test, unexpected call of run_ssh_cmd()");
+            return (0, 'FOOBAR_OUTPUT', '') if ($cmd =~ m/^cat /);
+            die 'Adopt test, unexpected call of run_ssh_cmd()';
     });
 
     my $run_ssh_expect = '$a';
@@ -562,8 +502,8 @@ sub svirt_xml_validate ($svirt, %args) {
     die 'missing bus' unless $args{bus};
     my $doc = $svirt->{domainxml};
 
-    my $xpath = sprintf('domain/devices/disk[@type="file" and @device="%s"]/target[@dev="%s" and @bus="%s"]',
-        $args{disk_device}, $args{dev}, $args{bus});
+    my $xpath = sprintf 'domain/devices/disk[@type="file" and @device="%s"]/target[@dev="%s" and @bus="%s"]',
+      $args{disk_device}, $args{dev}, $args{bus};
     my $target_nodelist = $doc->findnodes($xpath);
     is($target_nodelist->size, 1, 'Only one <target> with that dev ' . $args{dev} . ' exists');
     my $target_node = $target_nodelist->shift;
@@ -623,15 +563,12 @@ subtest 'Method consoles::sshVirtsh::add_disk()' => sub {
 
         my $vmware_openqa_datastore = '/vmfs/volumes/' . get_var('VMWARE_DATASTORE') . '/openQA/';
 
-        my $svirt = consoles::sshVirtsh->new('svirt');
-        $svirt->backend(backend::baseclass->new);
-        $svirt->_init_ssh($ssh_creds_svirt);
-        $svirt->_init_xml();
+        my $svirt = _new_svirt_console($ssh_creds_svirt);
 
         subtest 'family vmware only file=>"specified"' => sub {
             my $dev_id = 'device_id_101';
             my $exp_filename = $svirt->name . $dev_id . '.vmdk';
-            my $file_name_given = "/fo/bar/" . $exp_filename;
+            my $file_name_given = '/fo/bar/' . $exp_filename;
 
             $svirt->add_disk({dev_id => $dev_id, file => $file_name_given});
             is(scalar(@last_ssh_commands), 0, 'None command was triggered');
@@ -651,8 +588,8 @@ subtest 'Method consoles::sshVirtsh::add_disk()' => sub {
             my $cmd = shift @last_ssh_commands;
             is(defined($cmd), 1, 'Command was triggered');
 
-            like($cmd, qr/vmkfstools -v1 -U $exp_fullpath;/, "Check name");
-            like($cmd, qr/vmkfstools -v1 -c 66G --diskformat thin $exp_fullpath;/, "Check size");
+            like($cmd, qr/vmkfstools -v1 -U $exp_fullpath;/, 'Check name');
+            like($cmd, qr/vmkfstools -v1 -c 66G --diskformat thin $exp_fullpath;/, 'Check size');
 
             svirt_xml_validate($svirt,
                 dev => 'hd' . $dev_id,
@@ -668,7 +605,7 @@ subtest 'Method consoles::sshVirtsh::add_disk()' => sub {
             my $exp_filename = 'foo_file_' . $svirt->name . '_thinfile.vmdk';
             set_var(VMWARE_NFS_DATASTORE => 'nfs');
             $svirt->add_disk({backingfile => 1, size => '77G', dev_id => $dev_id, file => $filename});
-            like($last_ssh_commands[1], qr/vmkfstools -v1 -i $vmware_openqa_datastore$filename --diskformat thin $vmware_openqa_datastore$exp_filename;/, "Check size");
+            like($last_ssh_commands[1], qr/vmkfstools -v1 -i $vmware_openqa_datastore$filename --diskformat thin $vmware_openqa_datastore$exp_filename;/, 'Check size');
 
             svirt_xml_validate($svirt,
                 dev => 'hd' . $dev_id,
@@ -708,15 +645,12 @@ subtest 'Method consoles::sshVirtsh::add_disk()' => sub {
         set_var(VIRSH_VMM_TYPE => 'hvm');
         my $basedir = '/var/lib/libvirt/images/';
 
-        my $svirt = consoles::sshVirtsh->new('svirt');
-        $svirt->backend(backend::baseclass->new);
-        $svirt->_init_ssh($ssh_creds_svirt);
-        $svirt->_init_xml();
+        my $svirt = _new_svirt_console($ssh_creds_svirt);
 
         subtest 'family xcirt-xen-hvm only file=>"specified"' => sub {
             my $dev_id = 'device_id_105';
             my $exp_filename = $svirt->name . $dev_id . '.iso';
-            my $file_name_given = "/fo/bar/" . $exp_filename;
+            my $file_name_given = '/fo/bar/' . $exp_filename;
 
             @last_ssh_commands = ();
             $svirt->add_disk({dev_id => $dev_id, file => $file_name_given});
@@ -734,11 +668,11 @@ subtest 'Method consoles::sshVirtsh::add_disk()' => sub {
 
             my $dev_id = 'dev_id_005';
             my $exp_file = $svirt->name . $dev_id . '.img';
-            throws_ok { $svirt->add_disk({create => 1, size => '88G', dev_id => $dev_id}) } qr/Too many attempts to format HDD/, "Died after 5 retry attempts";
+            throws_ok { $svirt->add_disk({create => 1, size => '88G', dev_id => $dev_id}) } qr/Too many attempts to create disk/, 'Died after 5 retry attempts';
 
             @ssh_cmd_return = ([1, '', 'lock'], [1, '', 'lock'], [1, '', 'lock'], [1, '', 'lock'], [0, '', '']);
             $svirt->add_disk({create => 1, size => '88G', dev_id => $dev_id});
-            is($last_ssh_commands[-1], "qemu-img create $basedir$exp_file 88G -f qcow2", 'Triggered img creation, after 4 errors');
+            is($last_ssh_commands[-1], "qemu-img create '$basedir$exp_file' -f qcow2 88G", 'Triggered img creation, after 4 errors');
 
             @ssh_cmd_return = ([0, '', ''], [0, '', ''], [0, '', ''], [0, '', ''], [0, '', '']);
 
@@ -748,7 +682,7 @@ subtest 'Method consoles::sshVirtsh::add_disk()' => sub {
                     $exp_file = $svirt->name . $dev_id . '.img';
 
                     $svirt->add_disk({create => 1, size => $size, dev_id => $dev_id});
-                    is($last_ssh_commands[-1], "qemu-img create $basedir$exp_file $size -f qcow2", "Check different size type $size");
+                    is($last_ssh_commands[-1], "qemu-img create '$basedir$exp_file' -f qcow2 $size", "Check different size type $size");
                 }
             };
 
@@ -756,7 +690,7 @@ subtest 'Method consoles::sshVirtsh::add_disk()' => sub {
             $dev_id = 'dev_id_007_NO_SIZE';
             $exp_file = $svirt->name . $dev_id . '.img';
             $svirt->add_disk({create => 1, dev_id => $dev_id});
-            is($last_ssh_commands[-1], "qemu-img create $basedir$exp_file 20G -f qcow2", 'Check for default size 20G');
+            is($last_ssh_commands[-1], "qemu-img create '$basedir$exp_file' -f qcow2 20G", 'Check for default size 20G');
         };
 
         # Reset xml
@@ -768,7 +702,7 @@ subtest 'Method consoles::sshVirtsh::add_disk()' => sub {
             @ssh_cmd_return = ([0, '', '']);
             @last_ssh_commands = ();
             $svirt->add_disk({create => 1, size => '999G', dev_id => $dev_id});
-            is($last_ssh_commands[-1], "qemu-img create $basedir$exp_file 999G -f qcow2", 'Check create image was triggered');
+            is($last_ssh_commands[-1], "qemu-img create '$basedir$exp_file' -f qcow2 999G", 'Check create image was triggered');
 
             svirt_xml_validate($svirt,
                 dev => 'xvd' . $dev_id,
@@ -815,7 +749,7 @@ subtest 'Method consoles::sshVirtsh::add_disk()' => sub {
                 driver => {name => 'qemu', type => 'qcow2', cache => 'unsafe'}
             );
 
-            throws_ok { $svirt->add_disk({backingfile => 1, dev_id => $dev_id}) } qr/file/, "Die on missing file argument";
+            throws_ok { $svirt->add_disk({backingfile => 1, dev_id => $dev_id}) } qr/file/, 'Die on missing file argument';
         };
 
         subtest 'family svirt-xen-hvm cdrom=1' => sub {
@@ -838,7 +772,7 @@ subtest 'Method consoles::sshVirtsh::add_disk()' => sub {
                 driver => {name => 'qemu', type => 'raw', cache => undef}
             );
 
-            throws_ok { $svirt->add_disk({cdrom => 1, dev_id => $dev_id}) } qr/file/, "Die on missing file argument";
+            throws_ok { $svirt->add_disk({cdrom => 1, dev_id => $dev_id}) } qr/file/, 'Die on missing file argument';
         };
     };
 
@@ -847,14 +781,11 @@ subtest 'Method consoles::sshVirtsh::add_disk()' => sub {
         set_var(VIRSH_VMM_TYPE => undef);
         my $basedir = '/var/lib/libvirt/images/';
 
-        my $svirt = consoles::sshVirtsh->new('svirt');
-        $svirt->backend(backend::baseclass->new);
-        $svirt->_init_ssh($ssh_creds_svirt);
-        $svirt->_init_xml();
+        my $svirt = _new_svirt_console($ssh_creds_svirt);
 
         subtest 'family kvm create=1' => sub {
             my $dev_id = 'dev_id_012';
-            my $exp_file = $svirt->name . $dev_id . ".img";
+            my $exp_file = $svirt->name . $dev_id . '.img';
 
             @ssh_cmd_return = ([0, '', '']);
             $svirt->add_disk({create => 1, size => '778G', dev_id => $dev_id});
@@ -871,15 +802,15 @@ subtest 'Method consoles::sshVirtsh::add_disk()' => sub {
             @ssh_cmd_return = ([0, '', ''], [0, '', ''], [0, '', ''], [0, '', ''], [0, '', ''], [0, '', '']);
             foreach my $size (qw(666k 666K 666M 666G 666T)) {
                 my $dev_id = 'dev_id_013' . $size;
-                my $exp_file = $svirt->name . $dev_id . ".img";
+                my $exp_file = $svirt->name . $dev_id . '.img';
                 $svirt->add_disk({create => 1, size => $size, dev_id => $dev_id});
-                is($last_ssh_commands[-1], "qemu-img create $basedir$exp_file $size -f qcow2", "Check different size type $size");
+                is($last_ssh_commands[-1], "qemu-img create '$basedir$exp_file' -f qcow2 $size", "Check different size type $size");
             }
 
             my $dev_id = 'dev_id_014_NO_SIZE';
-            my $exp_file = $svirt->name . $dev_id . ".img";
+            my $exp_file = $svirt->name . $dev_id . '.img';
             $svirt->add_disk({create => 1, dev_id => $dev_id});
-            is($last_ssh_commands[-1], "qemu-img create $basedir$exp_file 20G -f qcow2", "Default size is 20G");
+            is($last_ssh_commands[-1], "qemu-img create '$basedir$exp_file' -f qcow2 20G", 'Default size is 20G');
         };
 
         subtest 'family svirt-xen-hvm backingfile=1' => sub {
@@ -992,15 +923,12 @@ subtest 'Method consoles::sshVirtsh::add_disk()' => sub {
         set_var(VIRSH_VMM_TYPE => 'linux');
         my $basedir = '/var/lib/libvirt/images/';
 
-        my $svirt = consoles::sshVirtsh->new('svirt');
-        $svirt->backend(backend::baseclass->new);
-        $svirt->_init_ssh($ssh_creds_svirt);
-        $svirt->_init_xml();
+        my $svirt = _new_svirt_console($ssh_creds_svirt);
 
         subtest 'family svirt-xen-pv only file=>"specified"' => sub {
             my $dev_id = 'device_id_105';
             my $exp_filename = $svirt->name . $dev_id . '.iso';
-            my $file_name_given = "/fo/bar/" . $exp_filename;
+            my $file_name_given = '/fo/bar/' . $exp_filename;
 
             @last_ssh_commands = ();
             $svirt->add_disk({dev_id => $dev_id, file => $file_name_given});

@@ -99,7 +99,8 @@ devel_requires:
   perl(Devel::Cover):
   perl(Module::CPANfile):
   perl(Template::Toolkit):
-  perl(Perl::Tidy): == 20250912.0.0
+  perl(Perl::Tidy): == 20260204.0.0
+  perl(PPI):
   perl(Test::CheckGitStatus):
   shfmt:
 
@@ -121,7 +122,10 @@ lint_requires:
   perl(Perl::Critic::Utils):
 
 python_style_requires:
-  python3-black:
+  python3-ruff:
+  python3-vulture:
+  python3-radon:
+  python3-ty:
 
 python_support_requires:
   perl(Inline::Python):
@@ -151,8 +155,9 @@ test_base_requires:
   perl(Test::Mojo):
   perl(Test::Most):
   perl(Test::Output):
+  perl(Test::Perl::Critic):
   perl(Test::Pod):
-  perl(Test::Strict):
+  perl(Test::Compile):
   perl(Test::Warnings): '>= 0.029'
   qemu: '>= 4.0'
   qemu-tools:
@@ -179,6 +184,11 @@ test_requires:
   '%test_non_s390_requires':
   '%python_support_requires':
   '%lua_support_requires':
+  python3-pytest:
+  python3-pytest-cov:
+  python3-pytest-mock:
+  python3-pytest-xdist:
+  python3-gitlint:
   python3-Pillow-tk:
   ffmpeg:
 

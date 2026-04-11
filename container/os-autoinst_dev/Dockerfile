@@ -44,8 +44,16 @@ RUN zypper in -y -C \
        pkg-config \
        procps \
        python3-Pillow-tk \
-       python3-black \
+       python3-gitlint \
+       python3-pytest \
+       python3-pytest-cov \
+       python3-pytest-mock \
+       python3-pytest-xdist \
+       python3-radon \
+       python3-ruff \
        python3-setuptools \
+       python3-ty \
+       python3-vulture \
        python3-yamllint \
        qemu \
        qemu-tools \
@@ -120,6 +128,7 @@ RUN zypper in -y -C \
        'perl(Net::SNMP)' \
        'perl(Net::SSH2)' \
        'perl(POSIX)' \
+       'perl(PPI)' \
        'perl(Perl::Critic)' \
        'perl(Perl::Critic::Community)' \
        'perl(Perl::Critic::Policy)' \
@@ -134,6 +143,7 @@ RUN zypper in -y -C \
        'perl(Template::Toolkit)' \
        'perl(Term::ANSIColor)' \
        'perl(Test::CheckGitStatus)' \
+       'perl(Test::Compile)' \
        'perl(Test::Mock::Time)' \
        'perl(Test::MockModule)' \
        'perl(Test::MockObject)' \
@@ -141,8 +151,8 @@ RUN zypper in -y -C \
        'perl(Test::Mojo)' \
        'perl(Test::Most)' \
        'perl(Test::Output)' \
+       'perl(Test::Perl::Critic)' \
        'perl(Test::Pod)' \
-       'perl(Test::Strict)' \
        'perl(Test::Warnings)' \
        'perl(Thread::Queue)' \
        'perl(Time::HiRes)' \

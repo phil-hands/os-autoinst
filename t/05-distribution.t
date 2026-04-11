@@ -4,8 +4,9 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 
 use Test::Most;
-use Mojo::Base -strict, -signatures;
+use Mojo::Base -signatures;
 use Test::Warnings qw(:all :report_warnings);
+use Test::Output qw(combined_like);
 use Test::MockModule;
 use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
@@ -34,8 +35,8 @@ subtest 'script_run' => sub {
     lives_ok { $d->script_run('foo\&') } 'escaped terminator is accepted';
     lives_ok { $d->script_run('foo && bar') } 'AND operator is accepted';
     lives_ok { $d->script_run('foo "x&"') } 'quoted & is accepted';
-    $mock_testapi->redefine(wait_serial => sub {
-            my $regexp = shift;
+    my $wait_serial_res = 1;
+    $mock_testapi->redefine(wait_serial => sub ($regexp, @args) {
             push @wait_serial_calls, {
                 regexp => $regexp,
                 timeout => 90,
@@ -44,8 +45,9 @@ subtest 'script_run' => sub {
                 no_regex => 0,
                 buffer_size => undef,
                 record_output => undef,
-                @_
+                @args
             };
+            return $wait_serial_res;
     });
     $mock_testapi->redefine(is_serial_terminal => 1);
     $d->script_run('short_command');
@@ -58,6 +60,132 @@ subtest 'script_run' => sub {
     $d->script_run('long_command' x 512);
     $cmdcall = $wait_serial_calls[1];
     is $cmdcall->{buffer_size}, 6272, 'appropriate buffer size used for long command';
+
+    $wait_serial_res = 0;
+    @wait_serial_calls = ();
+    throws_ok { $d->script_run('foo') } qr/typing command 'foo' timed out/, 'timeout while typing command handled';
+
+    @wait_serial_calls = ();
+    combined_like { $d->script_run('foo', check_typing_cmd => 0) }
+    qr/typing command 'foo' timed out/, 'timeout while typing command just logged when opted-out';
+};
+
+subtest 'pretty_serial_marker' => sub {
+    my $d = distribution->new;
+    my $mock_testapi = Test::MockModule->new('testapi');
+    my $mock_bmwqemu = Test::MockModule->new('bmwqemu');
+    $mock_bmwqemu->noop('log_call');
+    my $typed_string = '';
+    $mock_testapi->redefine(query_isotovideo => sub { });
+    $mock_testapi->redefine(type_string => sub { $typed_string .= $_[0] });
+    $mock_testapi->redefine(hashed_string => sub { return 'SR' . substr $_[0], 0, 8 });
+    $mock_testapi->redefine(is_serial_terminal => sub { 0 });
+    $mock_testapi->redefine(current_console => sub { 'test-console' });
+    $mock_testapi->redefine(get_var => sub { $_[0] eq 'PRETTY_SERIAL_MARKER' ? 1 : undef });
+    $testapi::serialdev = 'ttyS0';
+
+    $mock_testapi->redefine(wait_serial => sub {
+            my ($regexp) = @_;
+            return 'BASH:4.4:' if ref($regexp) eq 'Regexp' && 'BASH:4.4:' =~ $regexp;
+            return undef if ref($regexp) eq 'Regexp' && $regexp =~ /FC/;
+            return 'SRfoo-0-';
+    });
+
+    $typed_string = '';
+    $d->script_run('foo');
+    like $typed_string, qr/export __OA_MARK=.*; foo\n/, 'Level 2 uses export marker';
+
+    $mock_testapi->redefine(wait_serial => sub {
+            my ($regexp) = @_;
+            return 'BASH:4.4:' if ref($regexp) eq 'Regexp' && 'BASH:4.4:' =~ $regexp;
+            return 'FC:OK:' if ref($regexp) eq 'Regexp' && 'FC:OK:' =~ $regexp;
+            return 'OA:foo3foo-0-';
+    });
+
+    $d->{_serial_marker_level} = {};
+    $typed_string = '';
+    $d->script_run('foo');
+    like $typed_string, qr/foo\n$/, 'Level 3 ends with command + newline';
+    is substr($typed_string, -4), "foo\n", 'Level 3 uses clean command line';
+
+    $mock_testapi->redefine(wait_serial => sub { undef });
+    $d->{_serial_marker_level} = {};
+    $typed_string = '';
+    is $d->_detect_serial_marker_capability(), 1, 'Fallback to Level 1 if BASH detection fails';
+
+    $d->{_serial_marker_level}->{'test-console'} = 3;
+    $mock_testapi->redefine(wait_serial => sub { undef });
+    is $d->script_run('foo'), undef, 'script_run returns undef if wait_serial fails (Level 2)';
+
+    $d->{_serial_marker_level}->{'test-console'} = 1;
+    $mock_testapi->redefine(wait_serial => sub { 'SRfoo-0-' });
+
+    $mock_testapi->redefine(is_serial_terminal => sub { 0 });
+    $typed_string = '';
+    $d->script_run('foo');
+    like $typed_string, qr/foo; echo SR.*-.*- > \/dev\/ttyS0\n/, 'Level 1 uses classic marker with redirection';
+
+    $mock_testapi->redefine(is_serial_terminal => sub { 1 });
+    $typed_string = '';
+    $d->script_run('foo');
+    like $typed_string, qr/foo; echo SR.*-.*-\n/, 'Level 1 uses classic marker on serial terminal';
+
+    $mock_testapi->redefine(wait_serial => sub ($pat, %args) {
+            return 0 if $pat =~ /foo; echo SR.*-\$\?-/;
+            return 'SRfoo-0-';
+    });
+    throws_ok { $d->script_run('foo') } qr/typing command 'foo' timed out/, 'typing error handled in Level 1';
+};
+
+subtest 'reboot_safety' => sub {
+    my $d = distribution->new;
+    my $mock_testapi = Test::MockModule->new('testapi');
+    my $mock_bmwqemu = Test::MockModule->new('bmwqemu');
+    $mock_bmwqemu->noop('log_call');
+    my $typed_string = '';
+    $mock_testapi->redefine(query_isotovideo => sub { });
+    $mock_testapi->redefine(type_string => sub { $typed_string .= $_[0] });
+    $mock_testapi->redefine(hashed_string => sub { return 'SR' . substr $_[0], 0, 8 });
+    $mock_testapi->redefine(is_serial_terminal => sub { 0 });
+    $mock_testapi->redefine(current_console => sub { 'test-console' });
+    $mock_testapi->redefine(get_var => sub { $_[0] eq 'PRETTY_SERIAL_MARKER' ? 1 : undef });
+    $testapi::serialdev = 'ttyS0';
+
+    # Initial detection (Level 3)
+    $mock_testapi->redefine(wait_serial => sub {
+            my ($regexp) = @_;
+            return 'BASH:4.4:' if ref($regexp) eq 'Regexp' && 'BASH:4.4:' =~ $regexp;
+            return 'FC:OK:' if ref($regexp) eq 'Regexp' && 'FC:OK:' =~ $regexp;
+            return 'OA:DONE-0-';
+    });
+
+    $d->script_run('foo');
+    like $typed_string, qr/PROMPT_COMMAND=.*OA:DONE/, 'Initial install';
+    like $typed_string, qr/\.bashrc/, 'Persistence added';
+    $typed_string = '';
+
+    # Simulate console selection (e.g. after reboot/login)
+    $d->console_selected('test-console');
+
+    # Case 1: still there (e.g. persistent)
+    $typed_string = '';
+    $d->script_run('bar');
+    unlike $typed_string, qr/PROMPT_COMMAND=.*OA:DONE/, 'No re-install if still there';
+    like $typed_string, qr/bar\n/, 'Command typed';
+
+    # Case 2: manual clear (e.g. if we know it was lost)
+    delete $d->{_serial_marker_hook_installed}->{'test-console'};
+    $typed_string = '';
+    $d->script_run('baz');
+    like $typed_string, qr/PROMPT_COMMAND=.*OA:DONE/, 'Re-install if missing';
+    like $typed_string, qr/baz\n/, 'Command typed after re-install';
+};
+
+subtest 'sut_marker' => sub {
+    my $d = distribution->new;
+    is $d->sut_marker('ls -la /tmp'), 'OA:ls -11/tmp', 'sut_marker for normal command';
+    is $d->sut_marker('  ls  '), 'OA:ls2ls', 'sut_marker trims and handles short command';
+    is $d->sut_marker('a'), 'OA:a1a', 'sut_marker for very short command';
 };
 
 subtest 'set expected serial and autoinst failures' => sub {

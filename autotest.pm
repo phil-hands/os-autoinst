@@ -17,6 +17,7 @@ use Carp qw();
 use cv;
 use signalblocker;
 use Scalar::Util 'blessed';
+use List::Util 'any';
 use Mojo::IOLoop::ReadWriteProcess 'process';
 use Mojo::IOLoop::ReadWriteProcess::Session 'session';
 use Mojo::File qw(path);
@@ -54,12 +55,12 @@ sub find_script ($script) {
         return $wheel;
     }
     my $casedir = $bmwqemu::vars{CASEDIR};
-    my $script_override_path = join('/', $bmwqemu::vars{ASSETDIR} // '', 'other', $script);
+    my $script_override_path = join '/', $bmwqemu::vars{ASSETDIR} // '', 'other', $script;
     if (-f $script_override_path) {
         bmwqemu::diag("Found override test module for $script: $script_override_path");
         return path($script_override_path)->to_rel($casedir);
     }
-    elsif (!-f join('/', $casedir, $script)) {
+    elsif (!-f join '/', $casedir, $script) {
         warn "loadtest needs a script below $casedir - $script is not\n";
         return path($script)->to_rel($casedir);
     }
@@ -106,7 +107,7 @@ sub _debug_python_version () {
     return Inline::Python::py_eval('__import__("sys").version', 0);
     EOM
     my $debug = eval $code;
-    bmwqemu::diag "Using python version " . $debug;
+    bmwqemu::diag 'Using python version ' . $debug;
 }
 
 
@@ -128,7 +129,7 @@ sub _lua_use ($perlmod, $import = undef) {
     eval "use $perlmod ()";
     if ($@) { die "Could not load '$perlmod': $@" }
     my %exports;
-    no strict 'refs';
+    no strict 'refs';    ## no critic (TestingAndDebugging::ProhibitNoStrict, TestingAndDebugging::ProhibitProlongedStrictureOverride)
     my @export = @{"${perlmod}::EXPORT"};
     my @export_ok = @{"${perlmod}::EXPORT_OK"};
     @exports{@export, @export_ok} = ();
@@ -175,27 +176,25 @@ sub _load_lua () {
     EOM
     my $debug = eval $code;
     bmwqemu::diag "Using Lua version $debug";
-    lua_set("use", \&_lua_use);
+    lua_set('use', \&_lua_use);
 }
 
-sub loadtest ($script, %args) {
-    no utf8;    # Inline Python fails on utf8, so let's exclude it here
+sub _make_test_code_to_eval ($script_path, $script, $name, $is_python) {
     my $casedir = $bmwqemu::vars{CASEDIR};
-    my $script_path = find_script($script);
-    my ($name, $category) = parse_test_path($script_path);
-    my $test;
-    my $fullname = "$category-$name";
-    # perl code generating perl code is overcool
     my $code = "package $name;";
+    my $module_code;
+    if ($bmwqemu::vars{ENABLE_MODERN_PERL_FEATURES}) {
+        $code .= 'use Mojo::Base -strict, -signatures;';
+        $module_code = "# line 1 $script_path\n";
+        $module_code .= path($script_path)->slurp;
+    }
     $code .= "use lib '.';" unless path($casedir)->is_abs;
     $code .= "use lib '$casedir/lib';";
     my $basename = dirname($script_path);
-    $code .= "use lib '$basename';";
+    $code .= "use lib '$basename';\n";
     die "Unsupported file extension for '$script'" unless $script =~ /\.(p[my]|lua)/;
-    my $is_python = 0;
-    my $is_lua = 0;
     if ($script =~ m/\.pm$/) {
-        $code .= "require '$script_path';";
+        $code .= $module_code // "require '$script_path';";
     }
     elsif ($script =~ m/\.py$/) {
         _debug_python_version();
@@ -217,7 +216,7 @@ sub loadtest ($script, %args) {
                 py_bind_func("${name}::\$func", "$name", \$func);
             }
             EOM
-        $is_python = 1;
+        $$is_python = 1;
     }
     elsif ($script =~ m/\.lua$/) {
         _load_lua();    # this loads (actually defines) lua_eval()
@@ -244,9 +243,57 @@ sub loadtest ($script, %args) {
                 return autotest::lua_eval('_G["post_fail_hook"] and post_fail_hook() or 1')
             }
             EOM
-        $is_lua = 1;
     }
-    eval $code;
+    return $code;
+}
+
+=head2 _should_schedule
+
+Return false if the test should be skipped.
+
+It checks the test name and fullname against a comma-separated blocklist in
+C<EXCLUDE_MODULES> variable and returns false if it is found there.
+
+If C<INCLUDE_MODULES> is set it will only return true for modules matching the
+passlist specified in a comma-separated list in C<INCLUDE_MODULES> matching
+either test name or fullname.
+
+C<EXCLUDE_MODULES> has precedence over C<INCLUDE_MODULES> and can be combined
+to blocklist test modules from the passlist specified in C<INCLUDE_MODULES>.
+
+If C<EXIT_AFTER_MODULE> is set it will return false for all modules scheduled
+after the module matching the specified name or fullname.
+
+Finally it calls C<is_applicable> on the test module itself which can e.g.
+check C<vars{BIGTEST}> or C<vars{LIVETEST}>.
+
+=cut
+
+sub _should_schedule ($test) {
+    if ($bmwqemu::vars{EXCLUDE_MODULES}) {
+        my %excluded = map { $_ => 1 } split /\s*,\s*/, $bmwqemu::vars{EXCLUDE_MODULES};
+        return 0 if $excluded{$test->{class}} || $excluded{$test->{fullname}};
+    }
+    if ($bmwqemu::vars{INCLUDE_MODULES}) {
+        my %included = map { $_ => 1 } split /\s*,\s*/, $bmwqemu::vars{INCLUDE_MODULES};
+        return 0 unless $included{$test->{class}} || $included{$test->{fullname}};
+    }
+    if (my $exit_after = $bmwqemu::vars{EXIT_AFTER_MODULE}) {
+        return 0 if any { $_->{class} eq $exit_after || $_->{fullname} eq $exit_after } @testorder;
+    }
+    return $test->is_applicable;
+}
+
+sub loadtest ($script, %args) {
+    no utf8;    # Inline Python fails on utf8, so let's exclude it here
+    my $script_path = find_script($script);
+    my ($name, $category) = parse_test_path($script_path);
+    my ($test, $is_python);
+    my $fullname = "$category-$name";
+    state %loaded;    # keep track of loaded packages
+                      # note: Never load a test module that would result in the same package twice as this would only lead to warnings
+                      #       like "Subroutine run redefined at …".
+    eval _make_test_code_to_eval($script_path, $script, $name, \$is_python) unless $loaded{$script_path}++;
     if (my $err = $@) {
         if ($is_python) {
             try { require Inline; import Inline Python => 'sys.stderr.flush()'; }
@@ -276,7 +323,7 @@ sub loadtest ($script, %args) {
 
     my $nr = '';
     while (exists $tests{$fullname . $nr}) {
-        my $new_name = join "#", $name, ++$nr;
+        my $new_name = join '#', $name, ++$nr;
         $test->{name} = $new_name;
         $test->{fullname} = "$category-$new_name";
     }
@@ -284,7 +331,7 @@ sub loadtest ($script, %args) {
 
     $tests{$fullname . $nr} = $test;
 
-    return unless $test->is_applicable;
+    return unless _should_schedule($test);
     push @testorder, $test;
 
     # Test schedule may change at runtime. Update test_order.json to notify
@@ -329,15 +376,14 @@ sub set_current_test ($test) {
 sub write_test_order () {
     my @result;
     for my $t (@testorder) {
-        push(
-            @result,
-            {
-                name => $t->{name},
-                category => $t->{category},
-                flags => $t->test_flags(),
-                script => $t->{script}});
+        push @result,
+          {
+            name => $t->{name},
+            category => $t->{category},
+            flags => $t->test_flags(),
+            script => $t->{script}};
     }
-    bmwqemu::save_json_file(\@result, bmwqemu::result_dir . "/test_order.json");
+    bmwqemu::save_json_file(\@result, bmwqemu::result_dir . '/test_order.json');
 }
 
 sub make_snapshot ($sname) {
@@ -374,7 +420,7 @@ sub run_all () {
     }
     try {
         bmwqemu::save_vars(no_secret => 1);
-        bmwqemu::diag("Sending tests_done");
+        bmwqemu::diag('Sending tests_done');
         my $token = myjsonrpc::send_json($isotovideo, {cmd => 'tests_done', died => $died, completed => $completed});
         myjsonrpc::read_json($isotovideo, $token);    # wait for response from isotovideo before exiting
     }
@@ -394,7 +440,7 @@ sub handle_sigterm ($sig) {    # uncoverable statement
 
 sub start_process () {
     my $child;
-    socketpair($child, $isotovideo, AF_UNIX, SOCK_STREAM, PF_UNSPEC)
+    socketpair $child, $isotovideo, AF_UNIX, SOCK_STREAM, PF_UNSPEC
       or die "socketpair: $!";
 
     $child->autoflush(1);
@@ -416,7 +462,7 @@ sub start_process () {
             $0 = "$0: autotest";
             my $line = <$isotovideo>;
             _exit(0) unless $line;    # uncoverable statement
-            chomp($line);
+            chomp $line;
             bmwqemu::diag "GOT $line";
             # the backend process might have added some defaults for the backend
             bmwqemu::load_vars();
@@ -429,7 +475,7 @@ sub start_process () {
         separate_err => 0,
         set_pipes => 0,
         internal_pipes => 0)->start;
-    $process->on(collected => sub { bmwqemu::diag "[" . __PACKAGE__ . "] process exited: " . shift->exit_status; });
+    $process->on(collected => sub { bmwqemu::diag '[' . __PACKAGE__ . '] process exited: ' . shift->exit_status; });
 
     close $isotovideo;
     return ($process, $child);
@@ -477,14 +523,15 @@ sub pause_on_failure ($reason, $command = undef) {
 }
 
 sub runalltests () {
-    die "ERROR: no tests loaded" unless @testorder;
+    die 'ERROR: no tests loaded' unless @testorder;
 
     my $firsttest = $bmwqemu::vars{SKIPTO} || $testorder[0]->{fullname};
     my $vmloaded = 0;
     my $snapshots_supported = query_isotovideo('backend_can_handle', {function => 'snapshots'});
-    bmwqemu::diag "Snapshots are " . ($snapshots_supported ? '' : 'not ') . "supported";
+    bmwqemu::diag 'Snapshots are ' . ($snapshots_supported ? '' : 'not ') . 'supported';
 
     write_test_order();
+    my $fatal_reason;
 
     for (my $testindex = 0; $testindex <= $#testorder; $testindex++) {
         my $t = $testorder[$testindex];
@@ -495,8 +542,8 @@ sub runalltests () {
             load_snapshot($bmwqemu::vars{TESTDEBUG} ? 'lastgood' : $firsttest) if $bmwqemu::vars{SKIPTO};
             $vmloaded = 1;
         }
-        if (!$vmloaded) {
-            bmwqemu::diag "skipping $fullname";
+        if (!$vmloaded || ($fatal_reason && !$flags->{always_run})) {
+            bmwqemu::diag "skipping $fullname" . ($vmloaded ? ' (after fatal failure)' : '');
             $t->skip_if_not_running();
             $t->save_test_result();
             next;
@@ -523,22 +570,23 @@ sub runalltests () {
             bmwqemu::diag $msg if $msg !~ /^test.*died/;
             query_isotovideo('backend_save_memory_dump', {filename => $fullname}) if $bmwqemu::vars{DUMP_MEMORY_ON_FAIL};
             if ($t->{fatal_failure} || $flags->{fatal} || (!exists $flags->{fatal} && !$snapshots_supported) || $bmwqemu::vars{TESTDEBUG}) {
-                my $reason = ($t->{fatal_failure} || $flags->{fatal})
-                  ? 'after a fatal test failure'
-                  : ($bmwqemu::vars{TESTDEBUG}
-                    ? 'because TESTDEBUG has been set'
-                    : 'because snapshotting is disabled/unavailable and "fatal => 0" has NOT been set explicitly');
-                bmwqemu::diag "stopping overall test execution $reason";
-                bmwqemu::stop_vm();
-                return 0;
+                unless ($fatal_reason) {
+                    $fatal_reason = ($t->{fatal_failure} || $flags->{fatal})
+                      ? 'after a fatal test failure'
+                      : ($bmwqemu::vars{TESTDEBUG}
+                        ? 'because TESTDEBUG has been set'
+                        : 'because snapshotting is disabled/unavailable and "fatal => 0" has NOT been set explicitly');
+                    bmwqemu::diag "scheduled stop of overall test execution $fatal_reason";
+                }
             }
-            elsif (defined $next_test && !$flags->{no_rollback} && $last_milestone) {
+            elsif (defined $next_test && !$flags->{no_rollback} && $last_milestone && !$fatal_reason) {
                 load_snapshot('lastgood');
                 $next_test->record_resultfile('Snapshot', "Loaded snapshot because '$name' failed", result => 'ok');
                 rollback_activated_consoles();
             }
         }
         else {
+            next if $fatal_reason;
             if (defined $next_test && !$flags->{no_rollback} && $last_milestone && $flags->{always_rollback}) {
                 load_snapshot('lastgood');
                 $next_test->record_resultfile('Snapshot', "Loaded snapshot after '$name' (always_rollback)", result => 'ok') if $next_test;
@@ -558,13 +606,18 @@ sub runalltests () {
             }
         }
     }
+    if ($fatal_reason) {
+        bmwqemu::diag "stopping overall test execution $fatal_reason";
+        bmwqemu::stop_vm();
+        return 0;
+    }
     return 1;
 }
 
 sub loadtestdir ($dir) {
-    die "need argument \$dir" unless $dir;
+    die 'need argument $dir' unless $dir;
     $dir =~ s/^\Q$bmwqemu::vars{CASEDIR}\E\/?//;    # legacy where absolute path is specified
-    $dir = join('/', $bmwqemu::vars{CASEDIR}, $dir);    # always load from casedir
+    $dir = join '/', $bmwqemu::vars{CASEDIR}, $dir;    # always load from casedir
     die "'$dir' does not exist!\n" unless -d $dir;
     loadtest($_) for map { s{^\Q$bmwqemu::vars{CASEDIR}/}{}r } (glob "$dir/*.{pm,py,lua}");
 }
@@ -578,7 +631,7 @@ sub rollback_activated_consoles () {
         autotest::query_isotovideo('backend_reset_console', {testapi_console => $console});
     }
     $activated_consoles = [];
-    if (defined($last_milestone_console)) {
+    if (defined $last_milestone_console) {
         my $ret = autotest::query_isotovideo('backend_select_console',
             {testapi_console => $last_milestone_console});
         die $ret->{error} if $ret->{error};

@@ -35,7 +35,7 @@ sub get_cmd ($self, $cmd) {
         'GENERAL_HW_EJECT_CMD' => 'GENERAL_HW_EJECT_ARGS',
         'GENERAL_HW_IS_SHUTDOWN_CMD' => 'GENERAL_HW_IS_SHUTDOWN_ARGS',
     );
-    my $args = $bmwqemu::vars{$GENERAL_HW_ARG_VARIABLES_BY_CMD{$cmd}} if $bmwqemu::vars{$GENERAL_HW_ARG_VARIABLES_BY_CMD{$cmd}};
+    my $args = $bmwqemu::vars{$GENERAL_HW_ARG_VARIABLES_BY_CMD{$cmd}};
 
     $cmd = $bmwqemu::vars{$cmd} or die "Need test variable '$cmd'";
     $cmd = "$dir/" . basename($cmd);
@@ -55,11 +55,11 @@ sub run_cmd_retcode ($self, $cmd, @extra_args) {
 
 sub run_cmd ($self, $cmd, @extra_args) {
     my $ret = $self->run_cmd_retcode($cmd, @extra_args);
-    die "Failed to run command '" . $self->get_cmd($cmd) . join(" ", @extra_args) . "' (deduced from test variable $cmd): $ret\n" if ($ret != 0);
+    die q{Failed to run command '} . $self->get_cmd($cmd) . join(' ', @extra_args) . "' (deduced from test variable $cmd): $ret\n" if ($ret != 0);
 }
 
 # wrapper to be mocked in os-autoinst unit tests as it is hard to mock system()
-sub _system (@cmd) { system(@cmd) }    # uncoverable statement
+sub _system (@cmd) { system @cmd }    # uncoverable statement
 
 sub is_shutdown ($self, @) {
     return -1 unless defined $bmwqemu::vars{GENERAL_HW_IS_SHUTDOWN_CMD};
@@ -73,7 +73,7 @@ sub poweroff_host ($self) {
 
 sub restart_host ($self) {
     $self->poweroff_host;
-    sleep(3);
+    sleep 3;
     $self->run_cmd('GENERAL_HW_POWERON_CMD');
     return;
 }
@@ -88,17 +88,17 @@ sub power ($self, $args) {
     }
 }
 
-sub eject_cd($self, $args = {}) {
+sub eject_cd ($self, $args = {}) {
     my @extra_args;
     push @extra_args, "--id=$args->{id}" if ($args->{id});
-    push @extra_args, "--force" if ($args->{force});
+    push @extra_args, '--force' if ($args->{force});
     $self->run_cmd('GENERAL_HW_EJECT_CMD', @extra_args);
 }
 
 sub relogin_vnc ($self) {
     if ($self->{vnc}) {
-        close($self->{vnc}->socket);
-        sleep(1);
+        close $self->{vnc}->socket;
+        sleep 1;
     }
 
     my $vnc = $testapi::distri->add_console(
@@ -187,13 +187,13 @@ sub check_socket ($self, $fh, $write = undef) {
 # serial grab
 
 sub start_serial_grab ($self) {
-    $self->{serialpid} = fork();
+    $self->{serialpid} = fork;
     return unless $self->{serialpid} == 0;
     setpgrp 0, 0;    # uncoverable statement
-    open(my $serial, '>', $self->{serialfile});    # uncoverable statement
-    open(STDOUT, ">&", $serial);    # uncoverable statement
-    open(STDERR, ">&", $serial);    # uncoverable statement
-    exec($self->get_cmd('GENERAL_HW_SOL_CMD'));    # uncoverable statement
+    open my $serial, '>', $self->{serialfile};    # uncoverable statement
+    open STDOUT, '>&', $serial;    # uncoverable statement
+    open STDERR, '>&', $serial;    # uncoverable statement
+    exec $self->get_cmd('GENERAL_HW_SOL_CMD');    # uncoverable statement
     die "exec failed $!";    # uncoverable statement
 }
 
@@ -204,7 +204,7 @@ sub stop_serial_grab ($self, @) {
         return -1 if $e =~ qr/No such process/i;
         die "$e\n";    # uncoverable statement
     }
-    return waitpid($self->{serialpid}, 0);
+    return waitpid $self->{serialpid}, 0;
 }
 
 # serial grab end
@@ -213,7 +213,7 @@ sub do_extract_assets ($self, $args) {
     my $name = $args->{name};
     my $img_dir = $args->{dir};
     my $hdd_num = $args->{hdd_num} - 1;
-    die "extracting pflash vars not supported" if $args->{pflash_vars};
+    die 'extracting pflash vars not supported' if $args->{pflash_vars};
 
     $self->run_cmd('GENERAL_HW_IMAGE_CMD', ($hdd_num, "$img_dir/$name"));
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/perl
 
 use Test::Most;
-use Mojo::Base -strict, -signatures;
+use Mojo::Base -signatures;
 
 use Test::Output;
 use FindBin '$Bin';
@@ -26,7 +26,7 @@ require tinycv;
 
 unless (which('tesseract')) {
     plan skip_all => 'No tesseract installed';    # uncoverable statement
-    exit(0);    # uncoverable statement
+    exit 0;    # uncoverable statement
 }
 
 stderr_like { needle::init } qr/loaded.*needles/, 'log output for needle init';

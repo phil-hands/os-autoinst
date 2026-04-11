@@ -1,6 +1,6 @@
 #!/usr/bin/perl
 use Test::Most;
-use Mojo::Base -strict, -signatures;
+use Mojo::Base -signatures;
 use FindBin '$Bin';
 use lib "$Bin/../external/os-autoinst-common/lib";
 use OpenQA::Test::TimeLimit '5';
@@ -25,7 +25,7 @@ my $result_dir = "$data_dir/results";
 
 make_path($result_dir);
 
-opendir(my $dir, $data_dir) or die("Cannot read directories: $data_dir");
+opendir my $dir, $data_dir or die "Cannot read directories: $data_dir";
 
 my @all_images = grep { /\.png$/ } readdir $dir;
 

@@ -85,6 +85,7 @@ on 'test' => sub {
     requires 'Perl::Critic::Policy';
     requires 'Perl::Critic::Utils';
     requires 'Pod::Coverage';
+    requires 'Test::Compile';
     requires 'Test::Mock::Time';
     requires 'Test::MockModule';
     requires 'Test::MockObject';
@@ -92,8 +93,8 @@ on 'test' => sub {
     requires 'Test::Mojo';
     requires 'Test::Most';
     requires 'Test::Output';
+    requires 'Test::Perl::Critic';
     requires 'Test::Pod';
-    requires 'Test::Strict';
     requires 'Test::Warnings', '>= 0.029';
 
 };
@@ -102,7 +103,8 @@ on 'develop' => sub {
     requires 'Code::TidyAll';
     requires 'Devel::Cover';
     requires 'Module::CPANfile';
-    requires 'Perl::Tidy', '== 20250912.0.0';
+    requires 'PPI';
+    requires 'Perl::Tidy', '== 20260204.0.0';
     requires 'Template::Toolkit';
     requires 'Test::CheckGitStatus';
 

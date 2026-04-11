@@ -7,6 +7,8 @@ env:
   PERL_TEST_WARNINGS_ONLY_REPORT_WARNINGS: 0
 jobs:
   test:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,6 +30,8 @@ jobs:
           path: coverage.tar
           retention-days: 15
   static-check-containers:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

@@ -27,7 +27,7 @@ sub new ($class, $testapi_console = undef, $args = {}) {
 
     $self->instance($bmwqemu::vars{VIRSH_INSTANCE} // 1);
     # default name
-    $self->name("openQA-SUT-" . $self->instance);
+    $self->name('openQA-SUT-' . $self->instance);
     $self->vmm_family($bmwqemu::vars{VIRSH_VMM_FAMILY} // 'kvm');
     $self->vmm_type($bmwqemu::vars{VIRSH_VMM_TYPE} // 'hvm');
     $self->vmm_firmware($bmwqemu::vars{VIRSH_VMM_FIRMWARE} // 'efi');
@@ -300,6 +300,26 @@ sub add_interface ($self, $args) {
     return;
 }
 
+sub _do_create_disk ($self, $file, $size, $args = undef) {
+    my $bucket = 5;
+    my @cmd = "qemu-img create '$file' -f qcow2";
+    push @cmd, $args->{additional_args} if $args->{additional_args};
+    push @cmd, $size;
+
+    # Avoid qemu-img's failure to get a write lock to be the reason for a job to fail
+    while (1) {
+        my ($ret, $stdout, $stderr) = $self->run_cmd((join ' ', @cmd), wantarray => 1);
+        if (($stderr // '') =~ /lock/i) {
+            $bucket--;
+            die 'Too many attempts to create disk' unless $bucket;
+            bmwqemu::diag("Resource is still not free, waiting a bit more. $bucket attempts left");
+            sleep 5;
+            next;
+        }
+        last unless $ret;
+    }
+}
+
 sub _create_disk ($self, $args, $vmware_openqa_datastore, $file, $name, $basedir) {
     my $size = $args->{size} || '20G';
     if ($self->vmm_family eq 'vmware') {
@@ -319,19 +339,7 @@ sub _create_disk ($self, $args, $vmware_openqa_datastore, $file, $name, $basedir
     }
     else {
         $file = $basedir . $file;
-        my $bucket = 5;
-        # Avoid qemu-img's failure to get a write lock to be the reason for a job to fail
-        while (1) {
-            my ($ret, $stdout, $stderr) = $self->run_cmd("qemu-img create $file $size -f qcow2", wantarray => 1);
-            if ($stderr =~ /lock/i) {
-                $bucket--;
-                die "Too many attempts to format HDD" unless $bucket;
-                bmwqemu::diag("Resource is still not free, waiting a bit more. $bucket attempts left");
-                sleep 5;
-                next;
-            }
-            last unless $ret;
-        }
+        $self->_do_create_disk($file, $size);
     }
     return $file;
 }
@@ -379,7 +387,7 @@ sub _copy_image_vmware ($self, $name, $backingfile, $file_basename, $vmware_open
     my $nfs_dir = $backingfile ? 'hdd' : 'iso';
     my $vmware_nfs_datastore = $bmwqemu::vars{VMWARE_NFS_DATASTORE} or die 'Need variable VMWARE_NFS_DATASTORE';
     # cmd debugging activable by setting VMWARE_NFS_DATASTORE_DEBUG=1
-    my $ds_debug = ($bmwqemu::vars{VMWARE_NFS_DATASTORE_DEBUG} // 0) ? "set -x;" : "";
+    my $ds_debug = ($bmwqemu::vars{VMWARE_NFS_DATASTORE_DEBUG} // 0) ? 'set -x;' : '';
     my $cmd =
       "$ds_debug if test -e $vmware_openqa_datastore$file_basename; then " .
       "while lsof | grep 'cp.*$file_basename'; do " .
@@ -401,7 +409,7 @@ sub _copy_image_vmware ($self, $name, $backingfile, $file_basename, $vmware_open
       "vmkfstools -v1 -U $vmware_disk_path_thinfile;" .
       "vmkfstools -v1 -i $vmware_disk_path --diskformat thin $vmware_disk_path_thinfile; sleep 10 ) 2>&1";
     $retval = $self->run_cmd($cmd, domain => 'sshVMwareServer');
-    die "Can't create thin VMware image" if $retval;
+    die q{Can't create thin VMware image} if $retval;
 }
 
 sub _copy_nvram_vmware ($self, $name, $vmware_openqa_datastore, $vmware_disk_path) {
@@ -412,7 +420,7 @@ sub _copy_nvram_vmware ($self, $name, $vmware_openqa_datastore, $vmware_disk_pat
       "set -x; if [ -e $vmware_vmx_path ] && [ -e $vmware_nvram_path ]; then " .
       "cp -f $vmware_nvram_path ${vmware_openqa_datastore}${name}.nvram; fi;";
     my $retval = $self->run_cmd($cmd, domain => 'sshVMwareServer');
-    die "No nvram was set in the source vmx file" if $retval;
+    die 'No nvram was set in the source vmx file' if $retval;
 }
 
 sub _system (@cmd) { system @cmd }    # uncoverable statement
@@ -469,8 +477,7 @@ sub _copy_image_to_vm_host ($self, $args, $vmware_openqa_datastore, $file, $name
         my (undef, $json) = $self->run_cmd("qemu-img info --output=json $args->{file}", wantarray => 1);
         my $image_vsize = decode_json($json)->{'virtual-size'};
         $size = (($size * 1024 * 1024 * 1024) <= $image_vsize) ? $image_vsize : $size . 'G';
-        $self->run_cmd(sprintf("qemu-img create '${file}' -f qcow2 -F qcow2 -b '$basedir/%s' ${size}", $file_basename))
-          && die 'qemu-img create with backing file failed';
+        $self->_do_create_disk($file, $size, {additional_args => "-F qcow2 -b '$basedir/$file_basename'"});
     }
     return $file;
 }
@@ -542,20 +549,14 @@ sub add_disk ($self, $args) {
     return;
 }
 
-sub virsh () {
-    my $virsh = 'virsh';
-    $virsh .= ' ' . $bmwqemu::vars{VMWARE_REMOTE_VMM} if $bmwqemu::vars{VMWARE_REMOTE_VMM};
-    return $virsh;
-}
-
 sub suspend ($self) {
-    $self->run_cmd(virsh() . " suspend " . $self->name) && die "Can't suspend VM ";
-    bmwqemu::diag "VM " . $self->name . " suspended";
+    $self->run_cmd(backend::svirt::virsh() . ' suspend ' . $self->name) && die q{Can't suspend VM };
+    bmwqemu::diag 'VM ' . $self->name . ' suspended';
 }
 
 sub resume ($self) {
-    $self->run_cmd(virsh() . " resume " . $self->name) && die "Can't resume VM ";
-    bmwqemu::diag "VM " . $self->name . " resumed";
+    $self->run_cmd(backend::svirt::virsh() . ' resume ' . $self->name) && die q{Can't resume VM };
+    bmwqemu::diag 'VM ' . $self->name . ' resumed';
 }
 
 sub get_remote_vmm ($self) { $bmwqemu::vars{VMWARE_REMOTE_VMM} // '' }
@@ -574,21 +575,22 @@ sub _encode_config ($self, $config, $key) {
     return $encoded_config;
 }
 
-sub define_and_start ($self) {
-    my $remote_vmm = "";
+sub define_and_start ($self, %args) {
+    $args{pre_cleanup} //= 1;
+    my $remote_vmm;
     if ($self->vmm_family eq 'vmware') {
-        my ($fh, $libvirtauthfilename) = File::Temp::tempfile('libvirtauth-XXXX', DIR => "/tmp/");
+        my ($fh, $libvirtauthfilename) = File::Temp::tempfile('libvirtauth-XXXX', DIR => '/tmp/');
 
         # The libvirt esx driver supports connection over HTTP(S) only. When
         # asked to authenticate we provide the password via 'authfile'.
         $self->run_cmd(
-            "cat > $libvirtauthfilename <<__END
+            qq{cat > $libvirtauthfilename <<__END
 [credentials-vmware]
-username=" . ($bmwqemu::vars{VMWARE_USERNAME} or die 'Need variable VMWARE_USERNAME') . "
-password=" . ($bmwqemu::vars{VMWARE_PASSWORD} or die 'Need variable VMWARE_PASSWORD') . "
-[auth-esx-" . ($bmwqemu::vars{VMWARE_HOST} or die 'Need variable VMWARE_HOST') . "]
+username=} . ($bmwqemu::vars{VMWARE_USERNAME} or die 'Need variable VMWARE_USERNAME') . '
+password=' . ($bmwqemu::vars{VMWARE_PASSWORD} or die 'Need variable VMWARE_PASSWORD') . '
+[auth-esx-' . ($bmwqemu::vars{VMWARE_HOST} or die 'Need variable VMWARE_HOST') . ']
 credentials=vmware
-__END"
+__END'
         );
         my $user = $bmwqemu::vars{VMWARE_USERNAME} or die 'Need variable VMWARE_USERNAME';
         my $host = $bmwqemu::vars{VMWARE_HOST} or die 'Need variable VMWARE_HOST';
@@ -598,7 +600,7 @@ __END"
 
     my $instance = $self->instance;
     my $xmldata = $self->{domainxml}->toString(2);
-    my $xmlfilename = "/var/lib/libvirt/images/" . $self->name . ".xml";
+    my $xmlfilename = '/var/lib/libvirt/images/' . $self->name . '.xml';
     my $ret;
     bmwqemu::diag("Creating libvirt configuration file $xmlfilename:\n$xmldata");
     my ($ssh, $chan) = $self->backend->run_ssh("cat > $xmlfilename", $self->get_ssh_credentials(), keep_open => 1);
@@ -607,22 +609,19 @@ __END"
     $chan->send_eof();
     $chan->close();
 
-    # shut down possibly running previous test (just to be sure) - ignore errors
-    # just making sure we continue after the command finished
-    my $ignore = ' |& grep -v "\(failed to get domain\|Domain not found\)"';
-    $self->run_cmd("virsh $remote_vmm destroy " . $self->name . $ignore);
-    $self->run_cmd("virsh $remote_vmm undefine --snapshots-metadata " . $self->name . $ignore);
+    # shut down possibly running previous test (just to be sure)
+    $self->backend->do_stop_vm_svirt() if $args{pre_cleanup};
 
     # define the new domain
-    $self->run_cmd("virsh $remote_vmm define $xmlfilename") && die "virsh define failed";
+    $self->run_cmd(backend::svirt::virsh() . " define $xmlfilename") && die 'virsh define failed';
     if ($self->vmm_family eq 'vmware') {
-        my $vmx = sprintf('/vmfs/volumes/%s/openQA/%s.vmx', $bmwqemu::vars{VMWARE_DATASTORE} // 'datastore1', $self->name);
+        my $vmx = sprintf '/vmfs/volumes/%s/openQA/%s.vmx', $bmwqemu::vars{VMWARE_DATASTORE} // 'datastore1', $self->name;
 
         # set default boot delay
         $self->run_cmd(qq{echo 'bios.bootDelay = "10000"' >> $vmx}, domain => 'sshVMwareServer');
         # set default nvram
         my $nvram = $self->name . '.nvram';
-        my $nvram_path = sprintf('/vmfs/volumes/%s/openQA/%s', $bmwqemu::vars{VMWARE_DATASTORE} // 'datastore1', $nvram);
+        my $nvram_path = sprintf '/vmfs/volumes/%s/openQA/%s', $bmwqemu::vars{VMWARE_DATASTORE} // 'datastore1', $nvram;
         $ret = $self->run_cmd("test -e $nvram_path", domain => 'sshVMwareServer');
         $self->run_cmd(qq{echo 'nvram = "$nvram"' >> $vmx}, domain => 'sshVMwareServer') unless ($ret);
 
@@ -641,9 +640,9 @@ __END"
                     $self->run_cmd(qq{echo 'guestinfo.ignition.config.data = "$conf"' >> $vmx}, domain => 'sshVMwareServer');
                 }
             } elsif ($fb_tool eq 'cloud-init') {
-                croak "GUESTINFO_CLOUD_INIT is unset, or does not contain user-data and meta-data configs" unless ($bmwqemu::vars{GUESTINFO_CLOUD_INIT});
+                croak 'GUESTINFO_CLOUD_INIT is unset, or does not contain user-data and meta-data configs' unless ($bmwqemu::vars{GUESTINFO_CLOUD_INIT});
 
-                my ($conf, $meta) = split(',', $bmwqemu::vars{GUESTINFO_CLOUD_INIT});
+                my ($conf, $meta) = split ',', $bmwqemu::vars{GUESTINFO_CLOUD_INIT};
                 $self->run_cmd(qq{echo 'guestinfo.userdata.encoding = "$encoding"' >> $vmx}, domain => 'sshVMwareServer');
                 $self->run_cmd(qq{echo 'guestinfo.metadata.encoding = "$encoding"' >> $vmx}, domain => 'sshVMwareServer');
                 $conf = $self->_encode_config($conf, 'GUESTINFO_CLOUD_INIT');
@@ -656,9 +655,9 @@ __END"
         }
     }
 
-    $ret = $self->run_cmd("virsh $remote_vmm start " . $self->name . ' 2> >(tee /tmp/os-autoinst-' . $self->name . '-stderr.log >&2)');
-    bmwqemu::diag("Dump actually used libvirt configuration file " . ($ret ? "(broken)" : "(working)"));
-    my $config = $self->get_cmd_output("virsh $remote_vmm dumpxml " . $self->name);
+    $ret = $self->run_cmd(backend::svirt::virsh() . ' start ' . $self->name . ' 2> >(tee /tmp/os-autoinst-' . $self->name . '-stderr.log >&2)');
+    bmwqemu::diag('Dump actually used libvirt configuration file ' . ($ret ? '(broken)' : '(working)'));
+    my $config = $self->get_cmd_output(backend::svirt::virsh() . ' dumpxml ' . $self->name);
     die "virsh start failed: $ret\n\nvirsh domain XML:\n$config" if $ret;
     my $config_domain = Mojo::DOM->new($config)->at('domain');
     my $vm_id = $config_domain ? $config_domain->attr('id') : '';
@@ -668,6 +667,10 @@ __END"
     $self->backend->start_serial_grab($self->name);
 
     return;
+}
+
+sub stop_vm ($self) {
+    $self->backend->do_stop_vm_svirt();
 }
 
 sub attach_to_running ($self, $args = undef) {
