@@ -1,8 +1,31 @@
-os-autoinst (5.1775744546.1ee50c6b-1) UNRELEASED; urgency=medium
+os-autoinst (5.1775744546.1ee50c6b-1) unstable; urgency=medium
 
+  [ Roland Clobus ]
   * Update to new upstream version 5.1775744546.1ee50c6b.
+  * t/00: Ignore files deleted from git
+  * debian: Upstream renamed the README file
+  * debian: More packages needed for the tests to pass
+  * debian: OCR is not used in openqa-tests-debian
+  * Commit patch queue (exported by git-debrebase)
 
- -- Roland Clobus <rclobus@rclobus.nl>  Sat, 11 Apr 2026 10:47:03 +0200
+  [ Frédéric Bonnard ]
+  * fix python shebang
+
+  [ Hideki Yamane ]
+  * fix perl shebang
+  * adjust to avoid ocr test failure
+
+  [ Philip Hands ]
+  * avoid installing another copy of GPLv2
+  * refer to openvswitch-switch.service (Closes: #983097)
+  * cope with a test env. that has echo in /bin (closes: #1024240)
+  * disable failing needle comparison on i386
+  * skip tests that depend on git if not in a repo.
+  * skip ustreamer video test on arch's where it fails
+  * on ppc64el cache cleanup test fails - disable
+  * disable PODSPELL test that fails on salsa
+
+ -- Roland Clobus <rclobus@rclobus.nl>  Sat, 11 Apr 2026 12:24:58 +0200
 
 os-autoinst (5.1768577300.b85e4864-1) unstable; urgency=medium
 
