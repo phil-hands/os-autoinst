@@ -1,0 +1,21 @@
+From: =?utf-8?b?RnLDqWTDqXJpYyBCb25uYXJk?= <frediz@debian.org>
+Date: Thu, 5 Nov 2020 15:34:35 +0100
+Subject: fix python shebang
+
+According to https://www.debian.org/doc/packaging-manuals/python-policy/#interpreter-name
+
+Forwarded: not-needed
+---
+ script/crop.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/script/crop.py b/script/crop.py
+index 267cc06..84c96eb 100755
+--- a/script/crop.py
++++ b/script/crop.py
+@@ -1,4 +1,4 @@
+-#!/usr/bin/env python3
++#!/usr/bin/python3
+ # Copyright SUSE LLC
+ # SPDX-License-Identifier: MIT
+ 
