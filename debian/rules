@@ -63,3 +63,8 @@ execute_before_dh_auto_clean:
 
 override_dh_installdocs:
 	dh_installdocs --exclude CMakeLists.txt
+
+override_dh_installman:
+	pod2man $(CURDIR)/script/isotovideo isotovideo.1
+	pod2man $(CURDIR)/script/os-autoinst-generate-needle-preview os-autoinst-generate-needle-preview.1
+	dh_installman isotovideo.1 os-autoinst-generate-needle-preview.1
