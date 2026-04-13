@@ -12,3 +12,4 @@
 0012-disable-PODSPELL-test-that-fails-on-salsa.patch
 0013-t-08-Fix-FTBFS-for-reproducible-builds.patch
 0014-fix-manpages-Fix-the-output-of-pod2man.patch
+0015-feat-edid-Add-virtio-vga-gl-support.patch
