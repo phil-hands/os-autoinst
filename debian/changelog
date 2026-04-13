@@ -1,3 +1,9 @@
+os-autoinst (5.1775744546.1ee50c6b-1) UNRELEASED; urgency=medium
+
+  * Update to new upstream version 5.1775744546.1ee50c6b.
+
+ -- Roland Clobus <rclobus@rclobus.nl>  Mon, 13 Apr 2026 11:00:28 +0200
+
 os-autoinst (5.1775744546.1ee50c6b-1) unstable; urgency=medium
 
   [ Roland Clobus ]
