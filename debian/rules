@@ -57,8 +57,12 @@ endif
 execute_before_dh_auto_clean:
 	cd $(CURDIR) && rm -f snd2png/snd2png ppmclibs/blib/arch/auto/tinycv/tinycv.so \
 	       	ppmclibs/blib/lib/tinycv.pm debugviewer/debugviewer videoencoder \
-	       	doc/backend_vars.asciidoc.newvars
+	       	doc/backend_vars.md.newvars \
+		coverage.xml .coverage \
+		lockapi.py mmapi.py testapi.py \
+	       	isotovideo.1 os-autoinst-generate-needle-preview.1
 	-rm -r _Inline
+	-rm -r .pytest_cache
 	if [ -f $(CURDIR)/isotovideo.orig ]; then mv $(CURDIR)/isotovideo.orig $(CURDIR)/isotovideo; fi
 
 override_dh_installdocs:
