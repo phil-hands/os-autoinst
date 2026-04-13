@@ -1,0 +1,27 @@
+From: Roland Clobus <rclobus@rclobus.nl>
+Date: Mon, 13 Apr 2026 09:29:35 +0200
+Subject: t/08: Fix FTBFS for reproducible builds
+
+When $HOME is set to a non-existent directory, a spurious warning is
+shown. Suppress this warning if it occurs.
+
+Forwarded: https://github.com/os-autoinst/os-autoinst/pull/2868
+---
+ t/08-autotest.t | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/t/08-autotest.t b/t/08-autotest.t
+index 4abc1f0..f7cdde6 100755
+--- a/t/08-autotest.t
++++ b/t/08-autotest.t
+@@ -430,7 +430,9 @@ subtest python => sub {
+     is $bmwqemu::vars{HELP}, 'I am a python script trapped in a perl script!', 'set_var() works';
+ 
+     stderr_like {
+-        throws_ok { autotest::loadtest 'tests/faulty.py' } qr/py_eval raised an exception/, 'dies on Python exception';
++        warning {
++            throws_ok { autotest::loadtest 'tests/faulty.py' } qr/py_eval raised an exception/, 'dies on Python exception';
++        }
+     } qr/Traceback.*No module named.*thismoduleshouldnotexist.*/s, 'Python traceback logged';
+ };
+ 
