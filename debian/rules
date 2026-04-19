@@ -31,10 +31,9 @@ tests_excl += t/22-svirt.t t/27-consoles-s3270.t t/27-consoles-sshXtermIPMI.t t/
 
 
 override_dh_auto_configure:
-	cp -a $(CURDIR)/isotovideo $(CURDIR)/isotovideo.orig
-	sed -i 's/my $$thisversion =.*/my $$thisversion = "$(DEB_VERSION)";/' $(CURDIR)/isotovideo
 	rm -f $(tests_excl)
 	dh_auto_configure -- -DOS_AUTOINST_DOC_DIR=/usr/share/doc/$(DEB_SOURCE) \
+		-DOS_AUTOINST_VERSION=$(DEB_VERSION) \
 		-DSYSTEMD_SERVICE_DIR=/lib/systemd/system -DCMAKE_BUILD_TYPE=RelWithDebInfo
 
 execute_after_dh_auto_install:
@@ -63,7 +62,6 @@ execute_before_dh_auto_clean:
 	       	isotovideo.1 os-autoinst-generate-needle-preview.1
 	-rm -r _Inline
 	-rm -r .pytest_cache
-	if [ -f $(CURDIR)/isotovideo.orig ]; then mv $(CURDIR)/isotovideo.orig $(CURDIR)/isotovideo; fi
 
 override_dh_installdocs:
 	dh_installdocs --exclude CMakeLists.txt
