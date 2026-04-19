@@ -1,0 +1,49 @@
+From: Roland Clobus <rclobus@rclobus.nl>
+Date: Fri, 17 Apr 2026 14:39:25 +0200
+Subject: feat(debugviewer): Move to /usr/lib
+
+Move this helper program out of the public namespace for executables
+This fixes the lintian warning about missing manpages
+
+Forwarded: https://github.com/os-autoinst/os-autoinst/pull/2881
+---
+ OpenQA/Isotovideo/Utils.pm | 2 +-
+ debugviewer/CMakeLists.txt | 2 +-
+ dist/rpm/os-autoinst.spec  | 1 +
+ 3 files changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/OpenQA/Isotovideo/Utils.pm b/OpenQA/Isotovideo/Utils.pm
+index abea0d1..c27655a 100644
+--- a/OpenQA/Isotovideo/Utils.pm
++++ b/OpenQA/Isotovideo/Utils.pm
+@@ -439,7 +439,7 @@ sub _store_asset ($index, $name, $dir) {
+ sub spawn_debuggers () {
+     my %debugging_tools;
+     $debugging_tools{vncviewer} = ['vncviewer', '-viewonly', '-shared', "localhost:$bmwqemu::vars{VNC}"] if $ENV{RUN_VNCVIEWER};
+-    $debugging_tools{debugviewer} = ["$bmwqemu::topdir/debugviewer/debugviewer", 'qemuscreenshot/last.png'] if $ENV{RUN_DEBUGVIEWER};
++    $debugging_tools{debugviewer} = ["$bmwqemu::topdir/debugviewer", 'qemuscreenshot/last.png'] if $ENV{RUN_DEBUGVIEWER};
+     for my $tool (keys %debugging_tools) {
+         my ($stdin, $stdout, $stderr, $ret);
+         IPC::Run::run(\@{$debugging_tools{$tool}}, \$stdin, \$stdout, \$stderr);
+diff --git a/debugviewer/CMakeLists.txt b/debugviewer/CMakeLists.txt
+index 1f9ad83..6dee140 100644
+--- a/debugviewer/CMakeLists.txt
++++ b/debugviewer/CMakeLists.txt
+@@ -4,4 +4,4 @@ cmake_minimum_required(VERSION 3.17.0)
+ add_executable(${PROJECT_NAME} ${PROJECT_NAME}.cpp)
+ target_link_libraries(${PROJECT_NAME} PRIVATE opencv_core opencv_imgcodecs opencv_highgui)
+ target_compile_options(${PROJECT_NAME} PRIVATE ${PRIVATE_COMPILE_OPTIONS})
+-install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
++install(TARGETS ${PROJECT_NAME} RUNTIME DESTINATION "${OS_AUTOINST_DATA_DIR}")
+diff --git a/dist/rpm/os-autoinst.spec b/dist/rpm/os-autoinst.spec
+index da74248..e601e4c 100644
+--- a/dist/rpm/os-autoinst.spec
++++ b/dist/rpm/os-autoinst.spec
+@@ -326,6 +326,7 @@ fi
+ %defattr(-,root,root)
+ %{_docdir}/os-autoinst
+ %dir %{_prefix}/lib/os-autoinst
++%{_prefix}/lib/os-autoinst/debugviewer
+ %{_prefix}/lib/os-autoinst/snd2png
+ %{_prefix}/lib/os-autoinst/videoencoder
+ %{_prefix}/lib/os-autoinst/basetest.pm

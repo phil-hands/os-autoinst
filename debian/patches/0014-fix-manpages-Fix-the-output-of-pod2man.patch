@@ -1,0 +1,46 @@
+From: Roland Clobus <rclobus@rclobus.nl>
+Date: Mon, 13 Apr 2026 10:48:25 +0200
+Subject: fix(manpages): Fix the output of pod2man
+
+The output of pod2man can be used by lexgrog, which is used by e.g.
+apropos.
+
+Forwarded: https://github.com/os-autoinst/os-autoinst/pull/2869
+---
+ script/isotovideo                          | 6 +++++-
+ script/os-autoinst-generate-needle-preview | 3 ++-
+ 2 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/script/isotovideo b/script/isotovideo
+index 567803e..8519c89 100755
+--- a/script/isotovideo
++++ b/script/isotovideo
+@@ -4,9 +4,13 @@
+ # SPDX-License-Identifier: GPL-2.0-or-later
+ #
+ 
++=head1 NAME
++
++isotovideo - test the given assets/ISOs
++
+ =head1 SYNOPSIS
+ 
+-isotovideo [OPTIONS] [TEST PARAMETER]
++isotovideo [OPTIONS] [TEST PARAMETERS]
+ 
+ Parses command line parameters, vars.json and tests the given assets/ISOs.
+ 
+diff --git a/script/os-autoinst-generate-needle-preview b/script/os-autoinst-generate-needle-preview
+index a2d4c7f..f48f046 100755
+--- a/script/os-autoinst-generate-needle-preview
++++ b/script/os-autoinst-generate-needle-preview
+@@ -3,7 +3,8 @@
+ # SPDX-License-Identifier: GPL-2.0-or-later
+ #
+ 
+-=head1 os-autoinst-generate-needle-preview
++
++=head1 NAME
+ 
+ os-autoinst-generate-needle-preview - generate an .svg file with the needle information as an overlay
+ 

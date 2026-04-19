@@ -1,0 +1,22 @@
+From: Philip Hands <phil@hands.com>
+Date: Sun, 15 Jun 2025 20:00:13 +0200
+Subject: disable PODSPELL test that fails on salsa
+
+Forwarded: not-needed
+---
+ cmake/test-targets.cmake | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/cmake/test-targets.cmake b/cmake/test-targets.cmake
+index 27e59b2..70321e7 100644
+--- a/cmake/test-targets.cmake
++++ b/cmake/test-targets.cmake
+@@ -127,7 +127,7 @@ else ()
+ endif ()
+ 
+ # add spell checking for test API documentation
+-find_program(PODSPELL_PATH podspell)
++#find_program(PODSPELL_PATH podspell)
+ find_program(SPELL_PATH spell)
+ if (PODSPELL_PATH AND SPELL_PATH)
+     add_test(

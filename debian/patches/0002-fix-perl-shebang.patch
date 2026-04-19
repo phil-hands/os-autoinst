@@ -1,0 +1,21 @@
+From: Hideki Yamane <henrich@debian.org>
+Date: Mon, 24 Sep 2018 20:46:18 +0900
+Subject: fix perl shebang
+
+According to: https://www.debian.org/doc/packaging-manuals/perl-policy/ch-programs.html#s-hash-bang
+
+Forwarded: not-needed
+---
+ tools/check_coverage | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tools/check_coverage b/tools/check_coverage
+index 0f5abf7..57634ed 100755
+--- a/tools/check_coverage
++++ b/tools/check_coverage
+@@ -1,4 +1,4 @@
+-#!/usr/bin/env perl
++#!/usr/bin/perl
+ 
+ use Mojo::Base -strict, -signatures;
+ use autodie;
