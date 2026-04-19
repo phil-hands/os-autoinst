@@ -1,0 +1,11 @@
+Test-Command: isotovideo --help
+Features: test-name=isotovideo-help
+Restrictions: superficial
+
+Test-Command: isotovideo --version
+Features: test-name=isotovideo-version
+Restrictions: superficial
+
+Test-Command: os-autoinst-generate-needle-preview --help
+Features: test-name=os-autoinst-generate-needle-preview-help
+Restrictions: superficial
